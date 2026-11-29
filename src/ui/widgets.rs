@@ -22,11 +22,18 @@ pub enum ActiveTab {
     Hardware,
     MediaNet,
     System,
+    Processes,
 }
 
 impl ActiveTab {
-    pub fn all() -> [Self; 4] {
-        [Self::Overview, Self::Hardware, Self::MediaNet, Self::System]
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Overview,
+            Self::Hardware,
+            Self::MediaNet,
+            Self::System,
+            Self::Processes,
+        ]
     }
 
     pub fn index(self) -> usize {
@@ -35,6 +42,7 @@ impl ActiveTab {
             Self::Hardware => 1,
             Self::MediaNet => 2,
             Self::System => 3,
+            Self::Processes => 4,
         }
     }
 
@@ -44,16 +52,17 @@ impl ActiveTab {
             1 => Self::Hardware,
             2 => Self::MediaNet,
             3 => Self::System,
+            4 => Self::Processes,
             _ => Self::Overview,
         }
     }
 
     pub fn next(self) -> Self {
-        Self::from_index((self.index() + 1) % 4)
+        Self::from_index((self.index() + 1) % 5)
     }
 
     pub fn prev(self) -> Self {
-        Self::from_index((self.index() + 3) % 4)
+        Self::from_index((self.index() + 4) % 5)
     }
 
     pub fn label(self) -> &'static str {
@@ -62,6 +71,17 @@ impl ActiveTab {
             Self::Hardware => "Hardware",
             Self::MediaNet => "Media & Net",
             Self::System => "System",
+            Self::Processes => "Processes",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Overview => "Over",
+            Self::Hardware => "Hw",
+            Self::MediaNet => "Net",
+            Self::System => "Sys",
+            Self::Processes => "Proc",
         }
     }
 
@@ -71,6 +91,7 @@ impl ActiveTab {
             Self::Hardware => "󰍛",
             Self::MediaNet => "󰕾",
             Self::System => "󰨇",
+            Self::Processes => "󰒓",
         }
     }
 }
@@ -102,7 +123,7 @@ impl FanCurveTarget {
 /// Clickable layout areas populated during render for mouse interaction
 #[derive(Debug, Clone, Default)]
 pub struct LayoutHitboxes {
-    pub tab_rects: [Rect; 4],
+    pub tab_rects: [Rect; 5],
     pub panel_rects: Vec<Rect>,
     pub header_area: Rect,
     pub content_area: Rect,
@@ -243,6 +264,30 @@ pub const COMMANDS: &[CommandEntry] = &[
         label: "Refresh All Hardware & CLI",
         hint: "Re-poll all backends",
     },
+    CommandEntry {
+        id: "tab_processes",
+        category: "PROC",
+        label: "Open Processes Monitor (btop)",
+        hint: "Switch to Tab 5",
+    },
+    CommandEntry {
+        id: "proc_tree",
+        category: "PROC",
+        label: "Processes: Toggle Tree Mode",
+        hint: "Hierarchical process view",
+    },
+    CommandEntry {
+        id: "proc_pause",
+        category: "PROC",
+        label: "Processes: Pause / Resume Sampling",
+        hint: "Freeze live PID table",
+    },
+    CommandEntry {
+        id: "proc_filter",
+        category: "PROC",
+        label: "Processes: Filter Processes",
+        hint: "Search PID/Name/Cmd/!Neg",
+    },
 ];
 
 /// Case-insensitive fuzzy/subsequence + substring filter for Command Palette
@@ -373,14 +418,14 @@ pub struct HeaderBar<'a> {
 }
 
 impl HeaderBar<'_> {
-    pub fn render_with_hitboxes(self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; 4]) {
+    pub fn render_with_hitboxes(self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; 5]) {
         if area.width < 20 || area.height < 2 {
             return;
         }
 
         buf.set_style(area, Style::default().bg(self.palette.bg));
 
-        let compact = area.height < 6 || area.width < 78;
+        let compact = area.height < 8 || area.width < 82;
         let top_height = area.height.saturating_sub(1);
         let top_area = Rect::new(area.x, area.y, area.width, top_height);
         let tab_area = Rect::new(area.x, area.y + top_height, area.width, 1);
@@ -390,7 +435,7 @@ impl HeaderBar<'_> {
             let (left_wing, right_wing) = bee_badge(self.phase_secs, self.reduced_motion);
             let logo = Line::from(vec![
                 Span::styled(
-                    format!(" {left_wing}蜂{right_wing} "),
+                    format!("{left_wing}蜂{right_wing} "),
                     Style::default()
                         .fg(self.palette.accent)
                         .add_modifier(Modifier::BOLD),
@@ -409,20 +454,20 @@ impl HeaderBar<'_> {
                         .add_modifier(Modifier::BOLD),
                 ),
             ]);
+            let logo_y = top_area.y + top_height / 2;
             buf.set_line(
-                top_area.x + 1,
-                top_area.y,
+                top_area.x + 2,
+                logo_y,
                 &logo,
-                top_area.width.saturating_sub(2),
+                top_area.width.saturating_sub(4),
             );
         } else {
-            // Left: Big animated HACHI logo
-            let logo_area = Rect::new(
-                top_area.x + 2,
-                top_area.y,
-                38.min(top_area.width.saturating_sub(2)),
-                top_area.height.min(5),
-            );
+            // Left: Big animated HACHI logo with breathing padding on all sides
+            let pad_left = 4u16;
+            let logo_x = top_area.x + pad_left;
+            let logo_y = top_area.y + top_height.saturating_sub(5) / 2;
+            let logo_w = 36u16.min(top_area.width.saturating_sub(pad_left));
+            let logo_area = Rect::new(logo_x, logo_y, logo_w, 5.min(top_height));
             render_animated_header_logo(
                 buf,
                 logo_area,
@@ -431,11 +476,12 @@ impl HeaderBar<'_> {
                 self.reduced_motion,
             );
 
-            // Right: Live Hardware HUD summary pills
-            let hud_x = top_area.x + 42;
+            // Right: Live Hardware HUD summary pills aligned vertically with padded logo
+            let hud_x = logo_x + 42;
+            let hud_y = top_area.y + top_height.saturating_sub(4) / 2;
             if top_area.right() > hud_x + 18 {
-                let hud_w = top_area.right().saturating_sub(hud_x + 1);
-                self.render_hud_pills(Rect::new(hud_x, top_area.y, hud_w, top_area.height), buf);
+                let hud_w = top_area.right().saturating_sub(hud_x + 2);
+                self.render_hud_pills(Rect::new(hud_x, hud_y, hud_w, 4.min(top_height)), buf);
             }
         }
 
@@ -587,13 +633,20 @@ impl HeaderBar<'_> {
         }
     }
 
-    fn render_tabs(&self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; 4]) {
+    fn render_tabs(&self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; 5]) {
         buf.set_style(area, Style::default().bg(self.palette.surface));
 
-        let mut x = area.x + 2;
+        let compact_tabs = area.width < 96;
+        let gap = if compact_tabs { 1 } else { 2 };
+        let mut x = area.x + if compact_tabs { 1 } else { 2 };
+
         for (idx, tab) in ActiveTab::all().iter().enumerate() {
             let is_active = *tab == self.active_tab;
-            let text = format!(" [{}] {} {} ", idx + 1, tab.icon(), tab.label());
+            let text = if compact_tabs {
+                format!(" [{}]{} ", idx + 1, tab.short_label())
+            } else {
+                format!(" [{}] {} {} ", idx + 1, tab.icon(), tab.label())
+            };
             let w = text.chars().count() as u16;
             if x >= area.right() {
                 tab_rects[idx] = Rect::ZERO;
@@ -626,7 +679,7 @@ impl HeaderBar<'_> {
 
             let clipped = truncate_chars(&text, avail_w as usize);
             buf.set_string(x, area.y, &clipped, style);
-            x += avail_w + 2;
+            x += avail_w + gap;
         }
 
         // Right-aligned quick command hint
@@ -1837,7 +1890,7 @@ impl Widget for StatusBar<'_> {
         ]);
         buf.set_line(area.x, area.y, &left_line, area.width);
 
-        let hint = " 1-4:tabs  Tab:panel  ::cmd  s:fx  t:theme  r:refresh  ?:help  q:quit ";
+        let hint = " 1-5:tabs  Tab:panel  ::cmd  s:fx  t:theme  r:refresh  ?:help  q:quit ";
         let left_len = left_line.width() as u16;
         let hint_len = hint.chars().count() as u16;
         if area.width > left_len + hint_len + 2 {
@@ -1960,15 +2013,24 @@ impl Widget for HelpPopup<'_> {
                 "Tabs & Navigation",
                 self.palette.highlight_style(),
             )),
-            Line::from("  1 - 4          Switch Tab directly"),
+            Line::from("  1 - 5          Switch Tab directly"),
             Line::from("  [ / ]          Previous / Next Tab"),
             Line::from("  Tab / S-Tab    Cycle panels in tab"),
             Line::from("  H / L          Previous / Next panel"),
             Line::from("  j / k / ↑ / ↓  Navigate items"),
             Line::from("  ← / → / h / l  Adjust slider / node"),
             Line::from("  Enter / Space  Confirm / Toggle / Edit"),
-            Line::from("  Mouse Click    Focus tab or panel"),
+            Line::from("  Mouse Click    Focus tab, row, or sort"),
             Line::from("  Scroll Wheel   Scroll or adjust gauge"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Tab 5: Processes (btop)",
+                self.palette.highlight_style(),
+            )),
+            Line::from("  f / /          Filter (!term negates)"),
+            Line::from("  e / Space      Tree mode / Collapse node"),
+            Line::from("  ← / → / r      Sort column / Reverse"),
+            Line::from("  c / M / A / u  Core%, Mem%, Aggr, Mine"),
         ];
 
         let right_text = vec![
@@ -1985,12 +2047,14 @@ impl Widget for HelpPopup<'_> {
             Line::from("  q / Ctrl+C     Quit"),
             Line::from(""),
             Line::from(Span::styled(
-                "Tab Quick Actions",
+                "Processes & Quick Actions",
                 self.palette.highlight_style(),
             )),
-            Line::from("  a / b          Cycle AC / Bat profile"),
-            Line::from("  o              One-Shot 100% Charge"),
-            Line::from("  c / p / e      CPU/GPU, Preset, Toggle fan"),
+            Line::from("  Enter (Proc)   Detailed Inspector"),
+            Line::from("  t / K / s / n  TERM, KILL, Sig, Nice/IO"),
+            Line::from("  p / F          Pause / Follow PID"),
+            Line::from("  a / b / o      AC/Bat profile, 100% Once"),
+            Line::from("  c / p / e      Fan CPU/GPU, Preset, En"),
             Line::from("  R (MediaNet)   Rescan Wi-Fi networks"),
         ];
 

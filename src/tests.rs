@@ -12,6 +12,11 @@ use crate::cli_tools::{
 use crate::daemon::{
     format_fan_curve_data, parse_asusctl_fan_curve, FanCurve, FanPoint, PowerProfile,
 };
+use crate::processes::{
+    build_visible_rows, format_bytes, format_cpu_time, parse_etc_passwd, parse_pid_io,
+    parse_pid_stat, parse_pid_status, IoNiceClass, ProcessInfo, ProcessSnapshot, ProcessSortBy,
+    ProcessSummary, ProcessViewOptions,
+};
 use crate::telemetry::{
     parse_proc_meminfo, parse_proc_net_dev, parse_proc_stat, TelemetryHistory, TelemetrySnapshot,
 };
@@ -19,6 +24,7 @@ use crate::ui::animation::{
     format_rate_kbs, format_uptime, lerp_rgb, rotor_glyph, truncate_chars, SpringValue,
 };
 use crate::ui::theme::{ThemePalette, ThemePreset};
+use crate::ui::views_processes::ProcessModal;
 use crate::ui::widgets::{filter_commands, ActiveTab};
 use crate::ui::AmbientMode;
 
@@ -411,4 +417,275 @@ fn test_app_interactions_and_shader_completion() {
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
+}
+
+#[test]
+fn test_proc_stat_parser_with_spaces_and_parens() {
+    let line = "4201 (Web Content (foo)) R 1638 1638 1638 0 -1 4194304 120 0 0 0 150 45 0 0 15 -5 12 0 987654 1073741824 25600 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n";
+    let parsed = parse_pid_stat(line).unwrap();
+    assert_eq!(parsed.pid, 4201);
+    assert_eq!(parsed.comm, "Web Content (foo)");
+    assert_eq!(parsed.state, 'R');
+    assert_eq!(parsed.ppid, 1638);
+    assert_eq!(parsed.utime, 150);
+    assert_eq!(parsed.stime, 45);
+    assert_eq!(parsed.priority, 15);
+    assert_eq!(parsed.nice, -5);
+    assert_eq!(parsed.threads, 12);
+    assert_eq!(parsed.starttime, 987654);
+    assert_eq!(parsed.vsize_bytes, 1073741824);
+    assert_eq!(parsed.rss_pages, 25600);
+}
+
+#[test]
+fn test_proc_status_io_passwd_parsers() {
+    let status = "\
+Name:\tfirefox
+State:\tS (sleeping)
+Uid:\t1000\t1000\t1000\t1000
+VmRSS:\t204800 kB
+VmSwap:\t1024 kB
+RssAnon:\t150000 kB
+RssFile:\t50000 kB
+RssShmem:\t4800 kB
+voluntary_ctxt_switches:\t512
+nonvoluntary_ctxt_switches:\t34
+";
+    let st = parse_pid_status(status);
+    assert_eq!(st.uid, 1000);
+    assert_eq!(st.vm_rss_bytes, Some(204800 * 1024));
+    assert_eq!(st.vm_swap_bytes, 1024 * 1024);
+    assert_eq!(st.rss_anon_bytes, 150000 * 1024);
+    assert_eq!(st.rss_file_bytes, 50000 * 1024);
+    assert_eq!(st.rss_shmem_bytes, 4800 * 1024);
+    assert_eq!(st.voluntary_ctxt_switches, 512);
+    assert_eq!(st.nonvoluntary_ctxt_switches, 34);
+
+    let io_txt = "rchar: 1000\nwchar: 500\nread_bytes: 8192\nwrite_bytes: 4096\n";
+    assert_eq!(parse_pid_io(io_txt), (8192, 4096));
+
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nlxrdxe7o:x:1000:1000::/home/lxrdxe7o:/bin/zsh\n";
+    let uids = parse_etc_passwd(passwd);
+    assert_eq!(uids.get(&0).map(String::as_str), Some("root"));
+    assert_eq!(uids.get(&1000).map(String::as_str), Some("lxrdxe7o"));
+}
+
+#[test]
+fn test_process_filter_sort_and_tree_aggregation() {
+    let snapshot = ProcessSnapshot {
+        processes: vec![
+            ProcessInfo {
+                pid: 1,
+                ppid: 0,
+                name: "init".into(),
+                cmdline: "/sbin/init".into(),
+                user: "root".into(),
+                threads: 1,
+                cpu_pct_total: 1.0,
+                mem_rss_bytes: 10 * 1024 * 1024,
+                mem_pct: 1.0,
+                ..Default::default()
+            },
+            ProcessInfo {
+                pid: 100,
+                ppid: 1,
+                name: "browser".into(),
+                cmdline: "/usr/bin/browser".into(),
+                user: "alice".into(),
+                threads: 8,
+                cpu_pct_total: 5.0,
+                mem_rss_bytes: 200 * 1024 * 1024,
+                mem_pct: 20.0,
+                ..Default::default()
+            },
+            ProcessInfo {
+                pid: 101,
+                ppid: 100,
+                name: "tab-worker".into(),
+                cmdline: "/usr/bin/browser --type=tab".into(),
+                user: "alice".into(),
+                threads: 4,
+                cpu_pct_total: 20.0,
+                mem_rss_bytes: 300 * 1024 * 1024,
+                mem_pct: 30.0,
+                ..Default::default()
+            },
+            ProcessInfo {
+                pid: 102,
+                ppid: 100,
+                name: "gpu-helper".into(),
+                cmdline: "/usr/bin/browser --type=gpu".into(),
+                user: "alice".into(),
+                threads: 2,
+                cpu_pct_total: 3.0,
+                mem_rss_bytes: 50 * 1024 * 1024,
+                mem_pct: 5.0,
+                ..Default::default()
+            },
+        ],
+        summary: ProcessSummary {
+            total: 4,
+            num_cores: 4,
+            mem_total_bytes: 1000 * 1024 * 1024,
+            current_user: "alice".into(),
+            ..Default::default()
+        },
+        detail: None,
+    };
+
+    // Filter with positive + !negated term
+    let mut opts = ProcessViewOptions {
+        filter: "browser !gpu".into(),
+        ..Default::default()
+    };
+    let rows = build_visible_rows(&snapshot, &opts);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].info.pid, 101); // Highest CPU first
+
+    // Reverse sort + per-core scaling
+    opts.filter.clear();
+    opts.user_only = true;
+    opts.per_core_cpu = true;
+    opts.sort_by = ProcessSortBy::Pid;
+    opts.reverse = true;
+    let rows = build_visible_rows(&snapshot, &opts);
+    assert_eq!(
+        rows.iter().map(|r| r.info.pid).collect::<Vec<_>>(),
+        vec![102, 101, 100]
+    );
+    assert!((rows[1].display_cpu - 80.0).abs() < 0.01); // 20% * 4 cores = 80%
+
+    // Tree mode with subtree aggregation and branch collapse
+    let mut tree_opts = ProcessViewOptions {
+        tree_mode: true,
+        tree_aggregate: true,
+        sort_by: ProcessSortBy::Cpu,
+        ..Default::default()
+    };
+    let tree_rows = build_visible_rows(&snapshot, &tree_opts);
+    assert_eq!(tree_rows.len(), 4);
+    assert_eq!(tree_rows[1].info.pid, 100);
+    assert!((tree_rows[1].display_cpu - 28.0).abs() < 0.01); // 5 + 20 + 3
+    assert!(tree_rows[2].tree_prefix.contains("├─") || tree_rows[2].tree_prefix.contains("└─"));
+
+    // Collapse pid 100 hides 101 & 102
+    tree_opts.collapsed_pids.insert(100);
+    let collapsed = build_visible_rows(&snapshot, &tree_opts);
+    assert_eq!(collapsed.len(), 2);
+    assert!(collapsed[1].is_collapsed);
+}
+
+#[test]
+fn test_process_formatting_helpers() {
+    assert_eq!(format_bytes(512), "512B");
+    assert_eq!(format_bytes(4096), "4K");
+    assert_eq!(format_bytes(15 * 1024 * 1024), "15.0M");
+    assert_eq!(format_bytes(256 * 1024 * 1024), "256M");
+    assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0G");
+
+    assert_eq!(format_cpu_time(75.0), "01:15");
+    assert_eq!(format_cpu_time(3725.0), "1h02m");
+}
+
+#[test]
+fn test_processes_tab_renders_all_modes_modals_and_interactions() {
+    let mut app = App::new_detached();
+    let sizes = [(140, 42), (100, 30), (80, 24), (40, 12)];
+
+    // Render Tab 5 in flat, tree, filter, inspected, and all 3 modals across all terminal sizes
+    app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Processes);
+
+    for (w, h) in sizes {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        app.resize(w, h);
+
+        // Flat + Inspected PID 4200
+        app.proc_tab.options.tree_mode = false;
+        app.proc_tab.inspected_pid = Some(4200);
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+
+        // Tree + Filter Editing
+        app.proc_tab.options.tree_mode = true;
+        app.proc_tab.filter_editing = true;
+        app.proc_tab.options.filter = "rust".into();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.proc_tab.filter_editing = false;
+        app.proc_tab.options.filter.clear();
+
+        // All 3 Modals
+        for modal in [
+            ProcessModal::ConfirmSignal {
+                pid: 4200,
+                name: "rust-analyzer".into(),
+                signal: 15,
+                signal_name: "SIGTERM",
+            },
+            ProcessModal::SignalPicker {
+                pid: 4200,
+                name: "rust-analyzer".into(),
+                selected: 1,
+                custom_input: "15".into(),
+            },
+            ProcessModal::PriorityEditor {
+                pid: 4200,
+                name: "rust-analyzer".into(),
+                nice: -5,
+                ionice_class: IoNiceClass::BestEffort,
+                ionice_level: 3,
+                active_row: 0,
+            },
+        ] {
+            app.proc_tab.modal = modal;
+            terminal
+                .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                .unwrap();
+        }
+        app.proc_tab.modal = ProcessModal::None;
+    }
+
+    // Interactive key flow on Tab 5
+    app.proc_tab.inspected_pid = None;
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.proc_tab.filter_editing);
+    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.proc_tab.filter_editing);
+    assert_eq!(app.proc_tab.options.filter, "h");
+
+    app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    assert!(app.proc_tab.options.filter.is_empty());
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(!app.proc_tab.options.tree_mode);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(app.proc_tab.options.per_core_cpu);
+    app.handle_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT));
+    assert!(app.proc_tab.options.mem_as_percent);
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(app.proc_tab.paused);
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(!app.proc_tab.paused);
+
+    // Open and close signal picker & priority editor via keys
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.proc_tab.modal,
+        ProcessModal::SignalPicker { .. }
+    ));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.proc_tab.modal, ProcessModal::None);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.proc_tab.modal,
+        ProcessModal::PriorityEditor { .. }
+    ));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.proc_tab.modal, ProcessModal::None);
 }

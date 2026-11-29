@@ -1,8 +1,4 @@
 <p align="center">
-  <img src="./assets/header.svg" alt="Hachi Header" width="100%"/>
-</p>
-
-<p align="center">
   <a href="#features">Features</a> •
   <a href="#tabs--utilities">Tabs & Utilities</a> •
   <a href="#installation">Installation</a> •
@@ -11,7 +7,6 @@
 </p>
 
 ---
-
 ## Overview
 
 **Hachi** (八 / 蜂, Japanese for "eight" and "bee") is a 60 FPS Ronin Cyberpunk Terminal User Interface (TUI) control center for ASUS laptops on Linux. Built in Rust with `ratatui`, `tachyonfx`, `tokio`, and `zbus`, it combines direct D-Bus hardware integration (`asusd` + `UPower`), native `/proc` & `/sys` telemetry, and non-blocking system CLI utilities (`asusctl`, `supergfxctl`, `wpctl`, `nmcli`, `bluetoothctl`, `tuned-adm`, `rfkill`, `upower`, `systemctl`) into a fluid multi-tab dashboard.
@@ -33,6 +28,7 @@
 | **Hardware** | `2` | **Display & Keyboard Backlight** sliders (`asusd` / `UPower` / `brightnessctl`), **GPU Mode** switcher (`supergfxctl`), **CPU Scaling & `tuned-adm`** profile selector, and scrollable **`hwmon` Thermal & Fan Sensor Matrix** |
 | **Media & Net** | `3` | **PipeWire Audio Deck** (`wpctl`) with animated spectrum bars, output/mic volume, mute & default sink switching; **Wi-Fi Manager** (`nmcli`) with live RX sparkline, signal bars, rescan (`R`), and connect; **Bluetooth & RFKill** (`bluetoothctl` / `rfkill`) power & device connection toggle |
 | **System** | `4` | High-res Braille `Canvas` **CPU% + Temp°C** live plot, per-core bars, **Memory/Swap & Net RX/TX** sparklines, **Systemd Service Monitor** (`systemctl`), **CLI Backend Matrix**, and Quick Actions |
+| **Processes** | `5` | Full `btop`-grade live `/proc` process monitor: flat & hierarchical **Tree View** (`e`) with subtree rollup (`A`), live substring/`!negation` filter (`/` or `f`), clickable 7-column sorting, **Per-Core CPU% & Memory%** toggles (`c` / `M`), **Process Inspector** (`Enter`) with 60-sample Braille CPU/Mem graph, disk I/O, FDs, OOM & context switches, plus interactive **POSIX Signal Picker** (`t` / `K` / `s`) and **Nice / IONice Editor** (`n`) |
 
 ## Installation
 
@@ -59,7 +55,7 @@ cargo build --release
 
 | Key | Action |
 | --- | --- |
-| `1` – `4` / `[` `]` | Switch tabs (Overview / Hardware / Media & Net / System) |
+| `1` – `5` / `[` `]` | Switch tabs (Overview / Hardware / Media & Net / System / Processes) |
 | `Tab` / `Shift+Tab` / `H` / `L` | Cycle panels within the current tab |
 | `j` / `k` / `↑` / `↓` | Navigate options or scroll lists |
 | `←` / `→` / `h` / `l` | Adjust sliders, volume, brightness, or curve points |
@@ -73,6 +69,11 @@ cargo build --release
 | `o` (Overview Battery) | Enable One-Shot 100% charge |
 | `c` / `p` / `e` (Overview Fan) | Switch CPU/GPU curve / Cycle preset / Toggle fan curves |
 | `R` (Media & Net Wi-Fi) | Rescan Wi-Fi networks |
+| `/` or `f` / `Del` (Processes) | Live filter (`!term` negates) / clear filter |
+| `e` / `Space` / `A` (Processes) | Toggle Tree view / collapse branch / toggle subtree aggregation |
+| `←` `→` / `r` / `c` / `M` / `u` (Processes) | Sort column / reverse / Per-Core CPU% / Mem% / Mine-only |
+| `Enter` / `p` / `F` (Processes) | Toggle Detailed Inspector / Pause sampling / Follow PID |
+| `t` / `K` / `s` / `n` (Processes) | Send SIGTERM / SIGKILL / Signal Picker / Nice & IONice editor |
 | `?` / `Esc` | Toggle Help / Cancel edit or close modal |
 | `q` / `Ctrl+C` | Quit |
 
@@ -84,6 +85,7 @@ src/
 ├── app.rs               # Multi-tab state, spring animations, command palette & mouse/key handling
 ├── daemon.rs            # Pure-Rust D-Bus actor (xyz.ljones.Platform/Backlight & UPower KbdBacklight)
 ├── telemetry.rs         # Async /proc & /sys poller (CPU, per-core, mem, hwmon, battery, net)
+├── processes.rs         # Pure-Rust /proc process scanner, tree/sort/filter engine & kill/renice/ionice actor
 ├── cli_tools.rs         # Async CLI integration actor (supergfxctl, wpctl, nmcli, bluetoothctl, tuned-adm, rfkill, systemctl)
 ├── error.rs             # Typed application error definitions
 ├── tests.rs             # Unit, parser, and ratatui TestBackend render tests
@@ -96,7 +98,8 @@ src/
     ├── widgets.rs       # HeaderBar, PowerProfileSelector, BatteryKatana, FanCurveGraph, StatusBar, Toasts & Modals
     ├── views_hardware.rs    # Tab 2: Backlight, GPU, CPU/Tuned & Sensor Matrix
     ├── views_media_net.rs   # Tab 3: PipeWire Audio + EQ, Wi-Fi & Bluetooth/RFKill
-    └── views_system.rs      # Tab 4: Braille Telemetry Canvas, Sparklines, Services & CLI Matrix
+    ├── views_system.rs      # Tab 4: Braille Telemetry Canvas, Sparklines, Services & CLI Matrix
+    └── views_processes.rs   # Tab 5: btop-grade Process Table, Tree, Inspector & Signal/Priority Modals
 ```
 
 ## License
@@ -104,7 +107,3 @@ src/
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ---
-
-<p align="center">
-  <img src="./assets/footer.svg" alt="Hachi Footer" width="100%"/>
-</p>

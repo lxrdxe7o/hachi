@@ -3,6 +3,7 @@ mod app;
 mod cli_tools;
 mod daemon;
 mod error;
+mod processes;
 mod telemetry;
 mod ui;
 
@@ -26,6 +27,7 @@ use tokio::time::{interval, MissedTickBehavior};
 use crate::app::App;
 use crate::cli_tools::CliToolsHandle;
 use crate::daemon::DaemonHandle;
+use crate::processes::ProcessHandle;
 use crate::telemetry::TelemetryHandle;
 
 /// Target 60 FPS frame interval (~16.67ms)
@@ -58,8 +60,9 @@ async fn main() -> Result<()> {
     daemon.refresh();
     let telemetry = TelemetryHandle::spawn();
     let cli_tools = CliToolsHandle::spawn();
+    let processes = ProcessHandle::spawn();
 
-    let mut app = App::new(daemon, telemetry, cli_tools);
+    let mut app = App::new(daemon, telemetry, cli_tools, processes);
 
     let size = terminal.size()?;
     app.init_ambient(size.width, size.height);

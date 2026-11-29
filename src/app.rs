@@ -9,11 +9,18 @@ use ratatui::{
 
 use crate::cli_tools::{CliToolsHandle, ToolIntent, ToolUpdate, ToolsState};
 use crate::daemon::{DaemonHandle, FanPreset, HardwareState, HardwareUpdate, PowerProfile};
+use crate::processes::{
+    build_visible_rows, IoNiceClass, ProcessDetail, ProcessHandle, ProcessInfo, ProcessSnapshot,
+    ProcessSummary, ProcessUpdate, ProcessViewOptions, VisibleProcessRow, COMMON_SIGNALS,
+};
 use crate::telemetry::{TelemetryHandle, TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::SpringValue;
 use crate::ui::theme::{ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
 use crate::ui::views_media_net::{render_media_net_view, MediaNetViewProps};
+use crate::ui::views_processes::{
+    render_processes_view, ProcessHitboxes, ProcessModal, ProcessesViewProps,
+};
 use crate::ui::views_system::{render_system_view, SystemViewProps, SYSTEM_ACTIONS};
 use crate::ui::widgets::{
     filter_commands, render_toast_banner, ActiveTab, BatteryKatana, CommandPalettePopup,
@@ -104,19 +111,114 @@ struct ToastState {
 
 const TOAST_LIFETIME_SECS: f32 = 4.0;
 
+/// State for Tab 5: btop-style Processes Monitor
+pub struct ProcessTabState {
+    pub snapshot: ProcessSnapshot,
+    pub frozen_snapshot: Option<ProcessSnapshot>,
+    pub options: ProcessViewOptions,
+    pub filter_editing: bool,
+    pub selected_pid: Option<u32>,
+    pub selected_idx: usize,
+    pub scroll_offset: usize,
+    pub follow_pid: bool,
+    pub inspected_pid: Option<u32>,
+    pub paused: bool,
+    pub modal: ProcessModal,
+    pub hitboxes: ProcessHitboxes,
+    pub detail_cpu_spring: SpringValue,
+    pub detail_mem_spring: SpringValue,
+}
+
+impl Default for ProcessTabState {
+    fn default() -> Self {
+        Self {
+            snapshot: ProcessSnapshot::default(),
+            frozen_snapshot: None,
+            options: ProcessViewOptions::default(),
+            filter_editing: false,
+            selected_pid: None,
+            selected_idx: 0,
+            scroll_offset: 0,
+            follow_pid: false,
+            inspected_pid: None,
+            paused: false,
+            modal: ProcessModal::None,
+            hitboxes: ProcessHitboxes::default(),
+            detail_cpu_spring: SpringValue::standard(0.0),
+            detail_mem_spring: SpringValue::standard(0.0),
+        }
+    }
+}
+
+impl ProcessTabState {
+    pub fn active_snapshot(&self) -> &ProcessSnapshot {
+        if self.paused {
+            self.frozen_snapshot.as_ref().unwrap_or(&self.snapshot)
+        } else {
+            &self.snapshot
+        }
+    }
+
+    pub fn visible_rows(&self) -> Vec<VisibleProcessRow> {
+        build_visible_rows(self.active_snapshot(), &self.options)
+    }
+
+    pub fn sync_selection(&mut self) {
+        let rows = self.visible_rows();
+        let len = rows.len();
+        if len == 0 {
+            self.selected_idx = 0;
+            self.scroll_offset = 0;
+            if !self.follow_pid {
+                self.selected_pid = None;
+            }
+            return;
+        }
+
+        if self.follow_pid {
+            if let Some(pid) = self.selected_pid {
+                if let Some(pos) = rows.iter().position(|r| r.info.pid == pid) {
+                    self.selected_idx = pos;
+                } else {
+                    self.selected_idx = self.selected_idx.min(len - 1);
+                    self.selected_pid = Some(rows[self.selected_idx].info.pid);
+                }
+            }
+        } else {
+            self.selected_idx = self.selected_idx.min(len - 1);
+            self.selected_pid = Some(rows[self.selected_idx].info.pid);
+        }
+
+        let page_h = self.hitboxes.visible_data_rows.max(1);
+        if self.selected_idx < self.scroll_offset {
+            self.scroll_offset = self.selected_idx;
+        } else if self.selected_idx >= self.scroll_offset + page_h {
+            self.scroll_offset = self.selected_idx.saturating_sub(page_h - 1);
+        }
+        self.scroll_offset = self.scroll_offset.min(len.saturating_sub(page_h));
+    }
+
+    pub fn selected_process(&self) -> Option<ProcessInfo> {
+        let rows = self.visible_rows();
+        rows.get(self.selected_idx).map(|r| r.info.clone())
+    }
+}
+
 /// Main application state
 pub struct App {
     daemon: DaemonHandle,
     telemetry_handle: TelemetryHandle,
     cli_tools: CliToolsHandle,
+    processes: ProcessHandle,
 
     pub state: HardwareState,
     pub telemetry: TelemetrySnapshot,
     pub history: TelemetryHistory,
     pub tools: ToolsState,
+    pub proc_tab: ProcessTabState,
 
     pub active_tab: ActiveTab,
-    pub panel_focus: [usize; 4],
+    pub panel_focus: [usize; 5],
     pub selected_profile: usize,
     pub fan_target: FanCurveTarget,
     pub fan_preset: FanPreset,
@@ -154,17 +256,20 @@ impl App {
         daemon: DaemonHandle,
         telemetry_handle: TelemetryHandle,
         cli_tools: CliToolsHandle,
+        processes: ProcessHandle,
     ) -> Self {
         Self {
             daemon,
             telemetry_handle,
             cli_tools,
+            processes,
             state: HardwareState::default(),
             telemetry: TelemetrySnapshot::default(),
             history: TelemetryHistory::new(),
             tools: ToolsState::default(),
+            proc_tab: ProcessTabState::default(),
             active_tab: ActiveTab::Overview,
-            panel_focus: [0; 4],
+            panel_focus: [0; 5],
             selected_profile: 1,
             fan_target: FanCurveTarget::Cpu,
             fan_preset: FanPreset::Balanced,
@@ -199,6 +304,7 @@ impl App {
             DaemonHandle::detached(),
             TelemetryHandle::detached(),
             CliToolsHandle::detached(),
+            ProcessHandle::detached(),
         );
         app.state.connected = true;
         app.state.charge_limit = 80;
@@ -216,6 +322,8 @@ impl App {
         app.telemetry.battery.status = "Not charging".into();
         app.telemetry.battery.ac_online = true;
         app.telemetry.battery.health_pct = 70.0;
+        app.proc_tab.snapshot = sample_process_snapshot();
+        app.proc_tab.sync_selection();
         app.init_ambient(120, 40);
         app
     }
@@ -327,9 +435,45 @@ impl App {
             }
         }
 
+        while let Some(update) = self.processes.try_recv() {
+            match update {
+                ProcessUpdate::Snapshot(snap) => {
+                    self.proc_tab.snapshot = *snap;
+                    if !self.proc_tab.paused {
+                        self.proc_tab.sync_selection();
+                        self.sync_process_detail_springs();
+                    }
+                }
+                ProcessUpdate::ActionResult { message, is_error } => {
+                    self.set_toast(message, is_error);
+                }
+            }
+        }
+
         if let Some(ref t) = self.toast {
             if t.created_at.elapsed().as_secs_f32() > TOAST_LIFETIME_SECS {
                 self.toast = None;
+            }
+        }
+    }
+
+    fn sync_process_detail_springs(&mut self) {
+        if let Some(pid) = self.proc_tab.inspected_pid {
+            let targets = {
+                let snap = self.proc_tab.active_snapshot();
+                let cores = snap.summary.num_cores.max(1) as f32;
+                snap.processes.iter().find(|p| p.pid == pid).map(|p| {
+                    let cpu_val = if self.proc_tab.options.per_core_cpu {
+                        p.cpu_pct_total * cores
+                    } else {
+                        p.cpu_pct_total
+                    };
+                    (cpu_val, p.mem_pct)
+                })
+            };
+            if let Some((cpu_val, mem_pct)) = targets {
+                self.proc_tab.detail_cpu_spring.set_target(cpu_val);
+                self.proc_tab.detail_mem_spring.set_target(mem_pct);
             }
         }
     }
@@ -390,6 +534,12 @@ impl App {
         let dt = delta.as_secs_f32().clamp(0.0, 0.05);
         self.phase_secs += dt;
         self.springs.update_all(dt, self.reduced_motion);
+        self.proc_tab
+            .detail_cpu_spring
+            .update_or_snap(dt, self.reduced_motion);
+        self.proc_tab
+            .detail_mem_spring
+            .update_or_snap(dt, self.reduced_motion);
 
         let rpm = self.springs.fan_rpm.value();
         let spin_rate = if rpm > 50.0 {
@@ -416,6 +566,7 @@ impl App {
         self.daemon.shutdown();
         self.telemetry_handle.shutdown();
         self.cli_tools.shutdown();
+        self.processes.shutdown();
     }
 
     // =========================================================================
@@ -429,10 +580,12 @@ impl App {
             return;
         }
 
-        // Ctrl+P toggles Command Palette globally (unless editing)
+        // Ctrl+P toggles Command Palette globally (unless editing or inside process modals)
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && key.code == KeyCode::Char('p')
             && self.edit_mode == EditMode::None
+            && !self.proc_tab.filter_editing
+            && self.proc_tab.modal == ProcessModal::None
         {
             self.toggle_command_palette();
             return;
@@ -444,6 +597,18 @@ impl App {
             return;
         }
 
+        // Processes tab modals & inline filter capture priority
+        if self.active_tab == ActiveTab::Processes {
+            if self.proc_tab.modal != ProcessModal::None {
+                self.handle_process_modal_key(key);
+                return;
+            }
+            if self.proc_tab.filter_editing {
+                self.handle_process_filter_key(key);
+                return;
+            }
+        }
+
         // Global shortcuts when not in active edit mode
         match key.code {
             KeyCode::Esc => {
@@ -451,6 +616,10 @@ impl App {
                     self.show_help = false;
                 } else if self.edit_mode != EditMode::None {
                     self.edit_mode = EditMode::None;
+                } else if self.active_tab == ActiveTab::Processes
+                    && self.proc_tab.inspected_pid.is_some()
+                {
+                    self.set_inspected_process(None);
                 }
                 return;
             }
@@ -551,7 +720,7 @@ impl App {
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
-        // Tab switches & global toggles
+        // Tab switches (1-5, [, ]) always work in normal mode
         match key.code {
             KeyCode::Char('1') => {
                 self.switch_tab(ActiveTab::Overview);
@@ -569,6 +738,10 @@ impl App {
                 self.switch_tab(ActiveTab::System);
                 return;
             }
+            KeyCode::Char('5') => {
+                self.switch_tab(ActiveTab::Processes);
+                return;
+            }
             KeyCode::Char(']') => {
                 self.switch_tab(self.active_tab.next());
                 return;
@@ -577,11 +750,33 @@ impl App {
                 self.switch_tab(self.active_tab.prev());
                 return;
             }
-            KeyCode::Tab | KeyCode::Char('L') => {
+            KeyCode::Tab => {
                 self.cycle_panel(true);
                 return;
             }
-            KeyCode::BackTab | KeyCode::Char('H') => {
+            KeyCode::BackTab => {
+                self.cycle_panel(false);
+                return;
+            }
+            KeyCode::Char('m') => {
+                self.execute_command("motion_toggle");
+                return;
+            }
+            _ => {}
+        }
+
+        // Processes tab owns btop single-letter shortcuts (t, s, r, h, l, etc.)
+        if self.active_tab == ActiveTab::Processes {
+            self.handle_processes_key(key);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('L') => {
+                self.cycle_panel(true);
+                return;
+            }
+            KeyCode::Char('H') => {
                 self.cycle_panel(false);
                 return;
             }
@@ -591,10 +786,6 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.execute_command("theme_cycle");
-                return;
-            }
-            KeyCode::Char('m') => {
-                self.execute_command("motion_toggle");
                 return;
             }
             KeyCode::Char('r') => {
@@ -610,6 +801,7 @@ impl App {
             ActiveTab::Hardware => self.handle_hardware_key(key),
             ActiveTab::MediaNet => self.handle_media_net_key(key),
             ActiveTab::System => self.handle_system_key(key),
+            ActiveTab::Processes => {}
         }
     }
 
@@ -619,6 +811,7 @@ impl App {
         }
         let going_right = next.index() > self.active_tab.index();
         self.active_tab = next;
+        self.processes.set_active(next == ActiveTab::Processes);
         self.effects
             .trigger_tab_transition(self.hitboxes.content_area, going_right, self.theme.bg);
         if let Some(ref mut amb) = self.ambient {
@@ -632,6 +825,7 @@ impl App {
             ActiveTab::Hardware => 4,
             ActiveTab::MediaNet => 3,
             ActiveTab::System => 4,
+            ActiveTab::Processes => 1,
         }
     }
 
@@ -1008,8 +1202,412 @@ impl App {
         }
     }
 
+    fn set_inspected_process(&mut self, pid: Option<u32>) {
+        self.proc_tab.inspected_pid = pid;
+        self.processes.set_inspected_pid(pid);
+        if let Some(target_pid) = pid {
+            let snap_vals = {
+                let snap = self.proc_tab.active_snapshot();
+                let cores = snap.summary.num_cores.max(1) as f32;
+                snap.processes
+                    .iter()
+                    .find(|p| p.pid == target_pid)
+                    .map(|p| {
+                        let cpu_val = if self.proc_tab.options.per_core_cpu {
+                            p.cpu_pct_total * cores
+                        } else {
+                            p.cpu_pct_total
+                        };
+                        (cpu_val, p.mem_pct)
+                    })
+            };
+            if let Some((cpu_val, mem_pct)) = snap_vals {
+                self.proc_tab.detail_cpu_spring.snap(cpu_val);
+                self.proc_tab.detail_mem_spring.snap(mem_pct);
+            }
+            self.effects.trigger_modal_open(self.hitboxes.content_area);
+        }
+    }
+
+    fn handle_process_filter_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.proc_tab.filter_editing = false;
+                self.proc_tab.options.filter.clear();
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Enter => {
+                self.proc_tab.filter_editing = false;
+            }
+            KeyCode::Backspace => {
+                self.proc_tab.options.filter.pop();
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Delete => {
+                self.proc_tab.options.filter.clear();
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.proc_tab.options.filter.push(c);
+                self.proc_tab.selected_idx = 0;
+                self.proc_tab.scroll_offset = 0;
+                self.proc_tab.sync_selection();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_process_modal_key(&mut self, key: KeyEvent) {
+        let modal = self.proc_tab.modal.clone();
+        match modal {
+            ProcessModal::None => {}
+            ProcessModal::ConfirmSignal { pid, signal, .. } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.proc_tab.modal = ProcessModal::None;
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.processes.send_signal(pid, signal);
+                    self.proc_tab.modal = ProcessModal::None;
+                    self.effects
+                        .trigger_action_pulse(self.hitboxes.content_area, self.theme.warning);
+                }
+                _ => {}
+            },
+            ProcessModal::SignalPicker {
+                pid,
+                name,
+                mut selected,
+                mut custom_input,
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.proc_tab.modal = ProcessModal::None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    custom_input.clear();
+                    selected = selected.saturating_sub(1);
+                    self.proc_tab.modal = ProcessModal::SignalPicker {
+                        pid,
+                        name,
+                        selected,
+                        custom_input,
+                    };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    custom_input.clear();
+                    selected = (selected + 1).min(COMMON_SIGNALS.len().saturating_sub(1));
+                    self.proc_tab.modal = ProcessModal::SignalPicker {
+                        pid,
+                        name,
+                        selected,
+                        custom_input,
+                    };
+                }
+                KeyCode::Backspace => {
+                    custom_input.pop();
+                    self.proc_tab.modal = ProcessModal::SignalPicker {
+                        pid,
+                        name,
+                        selected,
+                        custom_input,
+                    };
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && custom_input.len() < 2 => {
+                    custom_input.push(c);
+                    self.proc_tab.modal = ProcessModal::SignalPicker {
+                        pid,
+                        name,
+                        selected,
+                        custom_input,
+                    };
+                }
+                KeyCode::Enter => {
+                    let sig = if !custom_input.is_empty() {
+                        custom_input
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|&n| (1..=64).contains(&n))
+                    } else {
+                        COMMON_SIGNALS.get(selected).map(|s| s.num)
+                    };
+                    if let Some(sig_num) = sig {
+                        self.processes.send_signal(pid, sig_num);
+                        self.proc_tab.modal = ProcessModal::None;
+                        self.effects
+                            .trigger_action_pulse(self.hitboxes.content_area, self.theme.secondary);
+                    } else {
+                        self.set_toast("Signal must be between 1 and 64", true);
+                    }
+                }
+                _ => {}
+            },
+            ProcessModal::PriorityEditor {
+                pid,
+                name,
+                mut nice,
+                mut ionice_class,
+                mut ionice_level,
+                mut active_row,
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.proc_tab.modal = ProcessModal::None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    active_row = active_row.saturating_sub(1);
+                    self.proc_tab.modal = ProcessModal::PriorityEditor {
+                        pid,
+                        name,
+                        nice,
+                        ionice_class,
+                        ionice_level,
+                        active_row,
+                    };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    active_row = (active_row + 1).min(2);
+                    self.proc_tab.modal = ProcessModal::PriorityEditor {
+                        pid,
+                        name,
+                        nice,
+                        ionice_class,
+                        ionice_level,
+                        active_row,
+                    };
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    match active_row {
+                        0 => nice = (nice - 1).clamp(-20, 19),
+                        1 => ionice_class = ionice_class.prev(),
+                        _ => ionice_level = ionice_level.saturating_sub(1),
+                    }
+                    self.proc_tab.modal = ProcessModal::PriorityEditor {
+                        pid,
+                        name,
+                        nice,
+                        ionice_class,
+                        ionice_level,
+                        active_row,
+                    };
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    match active_row {
+                        0 => nice = (nice + 1).clamp(-20, 19),
+                        1 => ionice_class = ionice_class.next(),
+                        _ => ionice_level = (ionice_level + 1).min(7),
+                    }
+                    self.proc_tab.modal = ProcessModal::PriorityEditor {
+                        pid,
+                        name,
+                        nice,
+                        ionice_class,
+                        ionice_level,
+                        active_row,
+                    };
+                }
+                KeyCode::Enter => {
+                    if active_row == 0 {
+                        self.processes.set_nice(pid, nice);
+                    } else {
+                        self.processes.set_ionice(pid, ionice_class, ionice_level);
+                    }
+                    self.proc_tab.modal = ProcessModal::None;
+                    self.effects
+                        .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn handle_processes_key(&mut self, key: KeyEvent) {
+        let rows = self.proc_tab.visible_rows();
+        let len = rows.len();
+        let page = self.proc_tab.hitboxes.visible_data_rows.max(10);
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.proc_tab.selected_idx = self.proc_tab.selected_idx.saturating_sub(1);
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.proc_tab.selected_idx = (self.proc_tab.selected_idx + 1).min(len - 1);
+                }
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::PageUp => {
+                self.proc_tab.selected_idx = self.proc_tab.selected_idx.saturating_sub(page);
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.proc_tab.selected_idx = (self.proc_tab.selected_idx + page).min(len - 1);
+                }
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.proc_tab.selected_idx = 0;
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if len > 0 {
+                    self.proc_tab.selected_idx = len - 1;
+                }
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.proc_tab.options.sort_by = self.proc_tab.options.sort_by.prev();
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.proc_tab.options.sort_by = self.proc_tab.options.sort_by.next();
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.processes.refresh_now();
+                self.set_toast("Refreshing /proc snapshot...", false);
+            }
+            KeyCode::F(5) => {
+                self.processes.refresh_now();
+                self.set_toast("Refreshing /proc snapshot...", false);
+            }
+            KeyCode::Char('r') => {
+                self.proc_tab.options.reverse = !self.proc_tab.options.reverse;
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Char('f') | KeyCode::Char('/') => {
+                self.proc_tab.filter_editing = true;
+            }
+            KeyCode::Delete => {
+                if !self.proc_tab.options.filter.is_empty() {
+                    self.proc_tab.options.filter.clear();
+                    self.proc_tab.sync_selection();
+                }
+            }
+            KeyCode::Char('e') => {
+                self.proc_tab.options.tree_mode = !self.proc_tab.options.tree_mode;
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Char(' ') => {
+                if self.proc_tab.options.tree_mode {
+                    if let Some(row) = rows.get(self.proc_tab.selected_idx) {
+                        if row.has_children {
+                            let pid = row.info.pid;
+                            if !self.proc_tab.options.collapsed_pids.remove(&pid) {
+                                self.proc_tab.options.collapsed_pids.insert(pid);
+                            }
+                            self.proc_tab.sync_selection();
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('c') => {
+                self.proc_tab.options.per_core_cpu = !self.proc_tab.options.per_core_cpu;
+                self.sync_process_detail_springs();
+            }
+            KeyCode::Char('M') => {
+                self.proc_tab.options.mem_as_percent = !self.proc_tab.options.mem_as_percent;
+            }
+            KeyCode::Char('A') => {
+                self.proc_tab.options.tree_aggregate = !self.proc_tab.options.tree_aggregate;
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Char('u') => {
+                self.proc_tab.options.user_only = !self.proc_tab.options.user_only;
+                self.proc_tab.selected_idx = 0;
+                self.proc_tab.sync_selection();
+            }
+            KeyCode::Char('F') => {
+                self.proc_tab.follow_pid = !self.proc_tab.follow_pid;
+                self.set_toast(
+                    if self.proc_tab.follow_pid {
+                        "Following selected PID"
+                    } else {
+                        "Follow PID disabled"
+                    },
+                    false,
+                );
+            }
+            KeyCode::Char('p') => {
+                self.toggle_process_pause();
+            }
+            KeyCode::Enter => {
+                if let Some(proc_info) = self.proc_tab.selected_process() {
+                    let next = if self.proc_tab.inspected_pid == Some(proc_info.pid) {
+                        None
+                    } else {
+                        Some(proc_info.pid)
+                    };
+                    self.set_inspected_process(next);
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some(proc_info) = self.proc_tab.selected_process() {
+                    self.proc_tab.modal = ProcessModal::ConfirmSignal {
+                        pid: proc_info.pid,
+                        name: proc_info.name,
+                        signal: 15,
+                        signal_name: "SIGTERM",
+                    };
+                    self.effects.trigger_modal_open(self.hitboxes.content_area);
+                }
+            }
+            KeyCode::Char('K') => {
+                if let Some(proc_info) = self.proc_tab.selected_process() {
+                    self.proc_tab.modal = ProcessModal::ConfirmSignal {
+                        pid: proc_info.pid,
+                        name: proc_info.name,
+                        signal: 9,
+                        signal_name: "SIGKILL",
+                    };
+                    self.effects.trigger_modal_open(self.hitboxes.content_area);
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(proc_info) = self.proc_tab.selected_process() {
+                    self.proc_tab.modal = ProcessModal::SignalPicker {
+                        pid: proc_info.pid,
+                        name: proc_info.name,
+                        selected: 0,
+                        custom_input: String::new(),
+                    };
+                    self.effects.trigger_modal_open(self.hitboxes.content_area);
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some(proc_info) = self.proc_tab.selected_process() {
+                    self.proc_tab.modal = ProcessModal::PriorityEditor {
+                        pid: proc_info.pid,
+                        name: proc_info.name,
+                        nice: proc_info.nice,
+                        ionice_class: IoNiceClass::BestEffort,
+                        ionice_level: 4,
+                        active_row: 0,
+                    };
+                    self.effects.trigger_modal_open(self.hitboxes.content_area);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_process_pause(&mut self) {
+        self.proc_tab.paused = !self.proc_tab.paused;
+        if self.proc_tab.paused {
+            self.proc_tab.frozen_snapshot = Some(self.proc_tab.snapshot.clone());
+            self.set_toast("Process sampling paused", false);
+        } else {
+            self.proc_tab.frozen_snapshot = None;
+            self.processes.refresh_now();
+            self.set_toast("Process sampling resumed", false);
+        }
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.show_help || self.palette_modal.open || self.edit_mode != EditMode::None {
+        if self.show_help
+            || self.palette_modal.open
+            || self.edit_mode != EditMode::None
+            || self.proc_tab.modal != ProcessModal::None
+        {
             return;
         }
         let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
@@ -1018,6 +1616,45 @@ impl App {
                 for (i, rect) in self.hitboxes.tab_rects.iter().enumerate() {
                     if rect.contains(pos) {
                         self.switch_tab(ActiveTab::from_index(i));
+                        return;
+                    }
+                }
+                if self.active_tab == ActiveTab::Processes {
+                    for (sort_col, rect) in &self.proc_tab.hitboxes.col_rects {
+                        if rect.contains(pos) {
+                            if self.proc_tab.options.sort_by == *sort_col {
+                                self.proc_tab.options.reverse = !self.proc_tab.options.reverse;
+                            } else {
+                                self.proc_tab.options.sort_by = *sort_col;
+                                self.proc_tab.options.reverse = false;
+                            }
+                            self.proc_tab.sync_selection();
+                            return;
+                        }
+                    }
+                    let clicked_pid = self
+                        .proc_tab
+                        .hitboxes
+                        .row_pids
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                        .map(|(_, pid)| *pid);
+                    if let Some(pid) = clicked_pid {
+                        let rows = self.proc_tab.visible_rows();
+                        if let Some(idx) = rows.iter().position(|r| r.info.pid == pid) {
+                            if self.proc_tab.selected_pid == Some(pid) {
+                                let next = if self.proc_tab.inspected_pid == Some(pid) {
+                                    None
+                                } else {
+                                    Some(pid)
+                                };
+                                self.set_inspected_process(next);
+                            } else {
+                                self.proc_tab.selected_idx = idx;
+                                self.proc_tab.selected_pid = Some(pid);
+                                self.proc_tab.sync_selection();
+                            }
+                        }
                         return;
                     }
                 }
@@ -1046,6 +1683,10 @@ impl App {
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
                 }
+                ActiveTab::Processes => {
+                    self.proc_tab.selected_idx = self.proc_tab.selected_idx.saturating_sub(3);
+                    self.proc_tab.sync_selection();
+                }
                 _ => {}
             },
             MouseEventKind::ScrollDown => match self.active_tab {
@@ -1062,6 +1703,11 @@ impl App {
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
+                }
+                ActiveTab::Processes => {
+                    let max_idx = self.proc_tab.visible_rows().len().saturating_sub(1);
+                    self.proc_tab.selected_idx = (self.proc_tab.selected_idx + 3).min(max_idx);
+                    self.proc_tab.sync_selection();
                 }
                 _ => {}
             },
@@ -1179,7 +1825,26 @@ impl App {
                 self.daemon.refresh();
                 self.telemetry_handle.refresh();
                 self.cli_tools.send(ToolIntent::RefreshAll);
+                if self.active_tab == ActiveTab::Processes {
+                    self.processes.refresh_now();
+                }
                 self.set_toast("Refreshing all hardware & CLI backends...", false);
+            }
+            "tab_processes" => {
+                self.switch_tab(ActiveTab::Processes);
+            }
+            "proc_tree" => {
+                self.switch_tab(ActiveTab::Processes);
+                self.proc_tab.options.tree_mode = !self.proc_tab.options.tree_mode;
+                self.proc_tab.sync_selection();
+            }
+            "proc_pause" => {
+                self.switch_tab(ActiveTab::Processes);
+                self.toggle_process_pause();
+            }
+            "proc_filter" => {
+                self.switch_tab(ActiveTab::Processes);
+                self.proc_tab.filter_editing = true;
             }
             _ => {}
         }
@@ -1206,10 +1871,10 @@ impl App {
         }
 
         // 2. Top-level Layout: Header + Main Tab Body + Status Bar
-        let header_h = if area.height >= 28 && area.width >= 78 {
-            6
+        let header_h = if area.height >= 28 && area.width >= 82 {
+            8 // 1 row top pad + 5 rows HACHI logo + 1 row bottom pad + 1 row tab bar
         } else if area.height >= 16 {
-            3
+            4 // 1 row top pad + 1 row compact title + 1 row bottom pad + 1 row tab bar
         } else {
             2
         };
@@ -1233,7 +1898,7 @@ impl App {
         }
 
         // 3. Render Header + Tab Bar
-        let mut tab_rects = [Rect::ZERO; 4];
+        let mut tab_rects = [Rect::ZERO; 5];
         HeaderBar {
             active_tab: self.active_tab,
             hardware: &self.state,
@@ -1316,6 +1981,37 @@ impl App {
                     palette: &self.theme,
                 },
             ),
+            ActiveTab::Processes => {
+                let visible = self.proc_tab.visible_rows();
+                let snap = self.proc_tab.active_snapshot();
+                let p_hits = render_processes_view(
+                    content_inner,
+                    buf,
+                    &ProcessesViewProps {
+                        snapshot: snap,
+                        visible_rows: &visible,
+                        options: &self.proc_tab.options,
+                        telemetry: &self.telemetry,
+                        selected_idx: self.proc_tab.selected_idx,
+                        scroll_offset: self.proc_tab.scroll_offset,
+                        inspected_pid: self.proc_tab.inspected_pid,
+                        filter_editing: self.proc_tab.filter_editing,
+                        paused: self.proc_tab.paused,
+                        follow_pid: self.proc_tab.follow_pid,
+                        modal: &self.proc_tab.modal,
+                        cpu_anim: self.springs.cpu_pct.value(),
+                        mem_anim: self.springs.mem_pct.value(),
+                        detail_cpu_anim: self.proc_tab.detail_cpu_spring.value(),
+                        detail_mem_anim: self.proc_tab.detail_mem_spring.value(),
+                        phase_secs: self.phase_secs,
+                        reduced_motion: self.reduced_motion,
+                        palette: &self.theme,
+                    },
+                );
+                let panels = p_hits.panel_rects.clone();
+                self.proc_tab.hitboxes = p_hits;
+                panels
+            }
         };
 
         // 5. Render Status Bar
@@ -1471,4 +2167,124 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+fn sample_process_snapshot() -> ProcessSnapshot {
+    use std::collections::VecDeque;
+
+    let procs = vec![
+        ProcessInfo {
+            pid: 1,
+            ppid: 0,
+            name: "systemd".into(),
+            cmdline: "/sbin/init".into(),
+            user: "root".into(),
+            uid: 0,
+            state: 'S',
+            threads: 1,
+            nice: 0,
+            priority: 20,
+            cpu_pct_total: 0.4,
+            cpu_time_secs: 42.0,
+            mem_rss_bytes: 16 * 1024 * 1024,
+            mem_vsize_bytes: 180 * 1024 * 1024,
+            mem_swap_bytes: 0,
+            mem_pct: 0.1,
+            ..Default::default()
+        },
+        ProcessInfo {
+            pid: 1638,
+            ppid: 1,
+            name: "gnome-shell".into(),
+            cmdline: "/usr/bin/gnome-shell".into(),
+            user: "lxrdxe7o".into(),
+            uid: 1000,
+            state: 'R',
+            threads: 12,
+            nice: 0,
+            priority: 20,
+            cpu_pct_total: 12.5,
+            cpu_time_secs: 920.0,
+            mem_rss_bytes: 420 * 1024 * 1024,
+            mem_vsize_bytes: 4 * 1024 * 1024 * 1024,
+            mem_swap_bytes: 0,
+            mem_pct: 2.6,
+            io_read_bps: Some(1024.0),
+            io_write_bps: Some(512.0),
+            io_read_total: Some(64 * 1024 * 1024),
+            io_write_total: Some(12 * 1024 * 1024),
+        },
+        ProcessInfo {
+            pid: 4200,
+            ppid: 1638,
+            name: "rust-analyzer".into(),
+            cmdline: "/usr/bin/rust-analyzer --stdio".into(),
+            user: "lxrdxe7o".into(),
+            uid: 1000,
+            state: 'R',
+            threads: 16,
+            nice: 5,
+            priority: 25,
+            cpu_pct_total: 35.0,
+            cpu_time_secs: 310.0,
+            mem_rss_bytes: 1280 * 1024 * 1024,
+            mem_vsize_bytes: 2 * 1024 * 1024 * 1024,
+            mem_swap_bytes: 0,
+            mem_pct: 7.8,
+            io_read_bps: Some(4096.0),
+            io_write_bps: Some(256.0),
+            io_read_total: Some(120 * 1024 * 1024),
+            io_write_total: Some(8 * 1024 * 1024),
+        },
+        ProcessInfo {
+            pid: 9001,
+            ppid: 1638,
+            name: "hachi".into(),
+            cmdline: "./target/release/hachi".into(),
+            user: "lxrdxe7o".into(),
+            uid: 1000,
+            state: 'S',
+            threads: 4,
+            nice: 0,
+            priority: 20,
+            cpu_pct_total: 1.8,
+            cpu_time_secs: 4.5,
+            mem_rss_bytes: 24 * 1024 * 1024,
+            mem_vsize_bytes: 120 * 1024 * 1024,
+            mem_swap_bytes: 0,
+            mem_pct: 0.2,
+            ..Default::default()
+        },
+    ];
+
+    ProcessSnapshot {
+        processes: procs,
+        summary: ProcessSummary {
+            total: 4,
+            running: 2,
+            sleeping: 2,
+            idle: 0,
+            stopped: 0,
+            zombie: 0,
+            total_threads: 33,
+            num_cores: 16,
+            mem_total_bytes: 16 * 1024 * 1024 * 1024,
+            current_user: "lxrdxe7o".into(),
+        },
+        detail: Some(ProcessDetail {
+            pid: 4200,
+            parent_name: "gnome-shell".into(),
+            exe_path: "/usr/bin/rust-analyzer".into(),
+            cwd: "/home/lxrdxe7o/Dev/Personal/hachi".into(),
+            fd_count: Some(42),
+            oom_score: Some(320),
+            rss_anon_bytes: 1100 * 1024 * 1024,
+            rss_file_bytes: 180 * 1024 * 1024,
+            rss_shmem_bytes: 0,
+            voluntary_ctxt_switches: 14200,
+            nonvoluntary_ctxt_switches: 830,
+            cpu_history: VecDeque::from(vec![18.0, 24.0, 40.0, 52.0, 35.0]),
+            mem_mb_history: VecDeque::from(vec![980.0, 1050.0, 1180.0, 1250.0, 1280.0]),
+        }),
+    }
 }
