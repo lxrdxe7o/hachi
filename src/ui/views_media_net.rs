@@ -1,0 +1,671 @@
+use ratatui::{
+    buffer::Buffer,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Sparkline, Widget},
+};
+
+use crate::cli_tools::ToolsState;
+use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
+use crate::ui::animation::{draw_smooth_bar, format_rate_kbs, lerp_rgb, truncate_chars};
+use crate::ui::theme::ThemePalette;
+use crate::ui::widgets::render_panel_block;
+
+pub struct MediaNetViewProps<'a> {
+    pub tools: &'a ToolsState,
+    pub telemetry: &'a TelemetrySnapshot,
+    pub history: &'a TelemetryHistory,
+    pub focused_panel: usize,
+    pub audio_idx: usize,
+    pub wifi_idx: usize,
+    pub bt_idx: usize,
+    pub sink_vol_anim: f32,
+    pub source_vol_anim: f32,
+    pub phase_secs: f32,
+    pub reduced_motion: bool,
+    pub palette: &'a ThemePalette,
+}
+
+/// Render Tab 3 (Media & Net) as a 3-column interactive deck and return panel Rects.
+pub fn render_media_net_view(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+) -> Vec<Rect> {
+    if area.width < 18 || area.height < 6 {
+        return Vec::new();
+    }
+
+    let cols = if area.width >= 90 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(33),
+                Constraint::Percentage(35),
+                Constraint::Percentage(32),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Percentage(33),
+                Constraint::Percentage(33),
+            ])
+            .split(area)
+    };
+
+    render_audio_panel(cols[0], buf, props, props.focused_panel == 0);
+    render_wifi_panel(cols[1], buf, props, props.focused_panel == 1);
+    render_bluetooth_panel(cols[2], buf, props, props.focused_panel == 2);
+
+    vec![cols[0], cols[1], cols[2]]
+}
+
+fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>, focused: bool) {
+    let hint = focused.then(|| {
+        Line::from(vec![
+            Span::styled(" [←/→]", props.palette.highlight_style()),
+            Span::styled(" Vol  ", props.palette.dim_style()),
+            Span::styled("[Enter]", props.palette.highlight_style()),
+            Span::styled(" Mute/Sink ", props.palette.dim_style()),
+        ])
+    });
+
+    let inner = render_panel_block(
+        buf,
+        area,
+        "¹ PipeWire Audio (wpctl)",
+        hint,
+        focused,
+        false,
+        props.phase_secs,
+        props.reduced_motion,
+        props.palette,
+    );
+    if inner.height < 6 || inner.width < 18 {
+        return;
+    }
+
+    let audio = &props.tools.audio;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Animated harmonic spectrum visualizer
+            Constraint::Length(2), // Speaker slider
+            Constraint::Length(2), // Mic slider
+            Constraint::Min(0),    // Output sinks list
+        ])
+        .split(inner);
+
+    // 1) Animated live harmonic spectrum canvas
+    render_audio_equalizer(
+        chunks[0],
+        buf,
+        props.sink_vol_anim,
+        audio.sink_muted,
+        props.phase_secs,
+        props.reduced_motion,
+        props.palette,
+    );
+
+    // 2) Speaker output volume
+    let sel_spk = props.audio_idx == 0;
+    let spk_status = if audio.sink_muted {
+        Span::styled(
+            "MUTED",
+            Style::default()
+                .fg(props.palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!("{}%", audio.sink_volume),
+            Style::default()
+                .fg(props.palette.primary)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let spk_line = Line::from(vec![
+        Span::styled(
+            if sel_spk && focused { " ▶ " } else { "   " },
+            props.palette.highlight_style(),
+        ),
+        Span::styled(
+            "󰕾 Output  ",
+            if sel_spk {
+                props.palette.text_style().add_modifier(Modifier::BOLD)
+            } else {
+                props.palette.dim_style()
+            },
+        ),
+        spk_status,
+    ]);
+    buf.set_line(chunks[1].x, chunks[1].y, &spk_line, chunks[1].width);
+    if chunks[1].height >= 2 && chunks[1].width > 5 {
+        let bar = Rect::new(
+            chunks[1].x + 3,
+            chunks[1].y + 1,
+            chunks[1].width.saturating_sub(5),
+            1,
+        );
+        draw_smooth_bar(
+            buf,
+            bar,
+            if audio.sink_muted {
+                0.0
+            } else {
+                (props.sink_vol_anim / 100.0).clamp(0.0, 1.0)
+            },
+            props.palette.primary,
+            props.palette.secondary,
+            props.palette.text_dim,
+            props.palette.surface,
+            None,
+        );
+    }
+
+    // 3) Mic input volume
+    let sel_mic = props.audio_idx == 1;
+    let mic_status = if audio.source_muted {
+        Span::styled(
+            "MUTED",
+            Style::default()
+                .fg(props.palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!("{}%", audio.source_volume),
+            Style::default()
+                .fg(props.palette.success)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let mic_line = Line::from(vec![
+        Span::styled(
+            if sel_mic && focused { " ▶ " } else { "   " },
+            props.palette.highlight_style(),
+        ),
+        Span::styled(
+            "󰍬 Mic     ",
+            if sel_mic {
+                props.palette.text_style().add_modifier(Modifier::BOLD)
+            } else {
+                props.palette.dim_style()
+            },
+        ),
+        mic_status,
+    ]);
+    buf.set_line(chunks[2].x, chunks[2].y, &mic_line, chunks[2].width);
+    if chunks[2].height >= 2 && chunks[2].width > 5 {
+        let bar = Rect::new(
+            chunks[2].x + 3,
+            chunks[2].y + 1,
+            chunks[2].width.saturating_sub(5),
+            1,
+        );
+        draw_smooth_bar(
+            buf,
+            bar,
+            if audio.source_muted {
+                0.0
+            } else {
+                (props.source_vol_anim / 100.0).clamp(0.0, 1.0)
+            },
+            props.palette.success,
+            props.palette.primary,
+            props.palette.text_dim,
+            props.palette.surface,
+            None,
+        );
+    }
+
+    // 4) Output sinks list
+    let sink_area = chunks[3];
+    if sink_area.height >= 2 {
+        buf.set_string(
+            sink_area.x + 1,
+            sink_area.y,
+            "Output Devices:",
+            props.palette.dim_style(),
+        );
+        for (i, sink) in audio.sinks.iter().enumerate() {
+            let y = sink_area.y + 1 + i as u16;
+            if y >= sink_area.bottom() {
+                break;
+            }
+            let is_sel = props.audio_idx == 2 + i;
+            let line = Line::from(vec![
+                Span::styled(
+                    if is_sel && focused { " ▶ " } else { "   " },
+                    props.palette.highlight_style(),
+                ),
+                Span::styled(
+                    if sink.is_default { "● " } else { "○ " },
+                    Style::default().fg(if sink.is_default {
+                        props.palette.success
+                    } else {
+                        props.palette.text_dim
+                    }),
+                ),
+                Span::styled(
+                    truncate_chars(&sink.name, sink_area.width.saturating_sub(7) as usize),
+                    if sink.is_default || is_sel {
+                        props.palette.text_style().add_modifier(Modifier::BOLD)
+                    } else {
+                        props.palette.dim_style()
+                    },
+                ),
+            ]);
+            buf.set_line(sink_area.x, y, &line, sink_area.width);
+        }
+    }
+}
+
+fn render_audio_equalizer(
+    area: Rect,
+    buf: &mut Buffer,
+    vol_anim: f32,
+    muted: bool,
+    phase_secs: f32,
+    reduced_motion: bool,
+    palette: &ThemePalette,
+) {
+    if area.width < 8 || area.height < 2 {
+        return;
+    }
+    const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    let amp = if muted {
+        0.05
+    } else {
+        (vol_anim / 100.0).clamp(0.1, 1.2)
+    };
+
+    let cols = (area.width.saturating_sub(2) / 2).clamp(4, 20) as usize;
+    let rows = area.height as usize;
+
+    for i in 0..cols {
+        let u = i as f32 / cols.max(1) as f32;
+        let level = if muted {
+            0.05
+        } else if reduced_motion {
+            amp * (0.4 + 0.4 * (u * std::f32::consts::PI).sin())
+        } else {
+            let h1 = (phase_secs * 5.2 + i as f32 * 0.55).sin();
+            let h2 = (phase_secs * 8.7 - i as f32 * 0.9).cos();
+            let h3 = (phase_secs * 3.1 + i as f32 * 1.4).sin();
+            let env = 0.55 + 0.45 * (h1 * 0.5 + h2 * 0.3 + h3 * 0.2);
+            (amp * env).clamp(0.08, 1.0)
+        };
+
+        let col_color = if muted {
+            palette.text_dim
+        } else {
+            lerp_rgb(palette.primary, palette.secondary, u)
+        };
+
+        let total_units = (level * rows as f32 * 8.0).round() as usize;
+        let x = area.x + 1 + (i as u16) * 2;
+        for r in 0..rows {
+            let row_from_bottom = rows - 1 - r;
+            let row_base = row_from_bottom * 8;
+            let y = area.y + r as u16;
+            let sym = if total_units >= row_base + 8 {
+                "█"
+            } else if total_units > row_base {
+                BARS[total_units - row_base]
+            } else {
+                " "
+            };
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol(sym)
+                    .set_style(Style::default().fg(col_color));
+            }
+        }
+    }
+}
+
+fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>, focused: bool) {
+    let hint = focused.then(|| {
+        Line::from(vec![
+            Span::styled(" [Enter]", props.palette.highlight_style()),
+            Span::styled(" Connect/Toggle  ", props.palette.dim_style()),
+            Span::styled("[R]", props.palette.highlight_style()),
+            Span::styled(" Scan ", props.palette.dim_style()),
+        ])
+    });
+
+    let inner = render_panel_block(
+        buf,
+        area,
+        "² Wi-Fi & Network (nmcli)",
+        hint,
+        focused,
+        false,
+        props.phase_secs,
+        props.reduced_motion,
+        props.palette,
+    );
+    if inner.height < 4 || inner.width < 18 {
+        return;
+    }
+
+    let wifi = &props.tools.wifi;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Radio toggle row (idx 0)
+            Constraint::Length(1), // Live throughput
+            Constraint::Length(2), // Net sparkline
+            Constraint::Min(1),    // SSID list (idx 1+)
+        ])
+        .split(inner);
+
+    // Row 0: Radio toggle + active SSID
+    let sel_radio = props.wifi_idx == 0;
+    let radio_badge = if wifi.radio_enabled {
+        Span::styled(
+            "● ON",
+            Style::default()
+                .fg(props.palette.success)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            "○ OFF",
+            Style::default()
+                .fg(props.palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let active_ssid = wifi.active_ssid.as_deref().unwrap_or("Disconnected");
+    let row0 = Line::from(vec![
+        Span::styled(
+            if sel_radio && focused { " ▶ " } else { "   " },
+            props.palette.highlight_style(),
+        ),
+        Span::styled("Wi-Fi Radio ", props.palette.text_style()),
+        radio_badge,
+        Span::styled(" · ", props.palette.dim_style()),
+        Span::styled(
+            truncate_chars(active_ssid, chunks[0].width.saturating_sub(24) as usize),
+            Style::default().fg(props.palette.primary),
+        ),
+    ]);
+    buf.set_line(chunks[0].x, chunks[0].y, &row0, chunks[0].width);
+
+    // Row 1: RX / TX live throughput
+    let net_line = Line::from(vec![
+        Span::styled(
+            format!(
+                "   {} ",
+                if props.telemetry.net_iface.is_empty() {
+                    "net"
+                } else {
+                    &props.telemetry.net_iface
+                }
+            ),
+            props.palette.dim_style(),
+        ),
+        Span::styled("↓ ", Style::default().fg(props.palette.primary)),
+        Span::styled(
+            format_rate_kbs(props.telemetry.net_rx_kbs),
+            props.palette.text_style(),
+        ),
+        Span::styled("  ↑ ", Style::default().fg(props.palette.secondary)),
+        Span::styled(
+            format_rate_kbs(props.telemetry.net_tx_kbs),
+            props.palette.text_style(),
+        ),
+    ]);
+    buf.set_line(chunks[1].x, chunks[1].y, &net_line, chunks[1].width);
+
+    // Row 2: Live RX sparkline
+    if chunks[2].height >= 1 {
+        let rx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_rx, 1.0);
+        Sparkline::default()
+            .data(&rx_data)
+            .style(Style::default().fg(props.palette.primary))
+            .render(chunks[2], buf);
+    }
+
+    // Row 3: Networks list
+    let list_area = chunks[3];
+    if wifi.networks.is_empty() {
+        buf.set_string(
+            list_area.x + 2,
+            list_area.y,
+            if wifi.radio_enabled {
+                "No networks cached (press R to scan)"
+            } else {
+                "Wi-Fi radio disabled"
+            },
+            props.palette.dim_style(),
+        );
+        return;
+    }
+
+    let max_rows = list_area.height as usize;
+    let sel_net = props.wifi_idx.saturating_sub(1);
+    let scroll = sel_net.saturating_sub(max_rows.saturating_sub(1));
+
+    for (row_idx, net) in wifi.networks.iter().skip(scroll).take(max_rows).enumerate() {
+        let abs = scroll + row_idx;
+        let is_sel = props.wifi_idx == abs + 1;
+        let y = list_area.y + row_idx as u16;
+        if is_sel && focused {
+            buf.set_style(
+                Rect::new(list_area.x, y, list_area.width, 1),
+                Style::default().bg(props.palette.surface),
+            );
+        }
+
+        let sig_bars = match net.signal {
+            75..=100 => "▂▄▆█",
+            50..=74 => "▂▄▆ ",
+            25..=49 => "▂▄  ",
+            _ => "▂   ",
+        };
+        let lock = if net.security.is_empty() || net.security == "--" {
+            " "
+        } else {
+            "󰌾"
+        };
+        let ssid_w = list_area.width.saturating_sub(16) as usize;
+        let line = Line::from(vec![
+            Span::styled(
+                if is_sel && focused { " ▶ " } else { "   " },
+                props.palette.highlight_style(),
+            ),
+            Span::styled(
+                if net.in_use { "● " } else { "  " },
+                Style::default().fg(props.palette.success),
+            ),
+            Span::styled(
+                sig_bars,
+                Style::default().fg(props.palette.signal_color(net.signal)),
+            ),
+            Span::styled(format!(" {} ", lock), props.palette.dim_style()),
+            Span::styled(
+                truncate_chars(&net.ssid, ssid_w),
+                if net.in_use || is_sel {
+                    props.palette.text_style().add_modifier(Modifier::BOLD)
+                } else {
+                    props.palette.text_style()
+                },
+            ),
+        ]);
+        buf.set_line(list_area.x, y, &line, list_area.width);
+    }
+}
+
+fn render_bluetooth_panel(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+    focused: bool,
+) {
+    let hint = focused.then(|| {
+        Line::from(vec![
+            Span::styled(" [Enter]", props.palette.highlight_style()),
+            Span::styled(" Toggle Power/Conn ", props.palette.dim_style()),
+        ])
+    });
+
+    let inner = render_panel_block(
+        buf,
+        area,
+        "³ Bluetooth & RFKill",
+        hint,
+        focused,
+        false,
+        props.phase_secs,
+        props.reduced_motion,
+        props.palette,
+    );
+    if inner.height < 4 || inner.width < 18 {
+        return;
+    }
+
+    let bt = &props.tools.bluetooth;
+    let rfkill_rows = props.tools.rfkill.len().min(4) as u16;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(rfkill_rows + 1),
+        ])
+        .split(inner);
+
+    // Row 0: Adapter power toggle (idx 0)
+    let sel_power = props.bt_idx == 0;
+    let pwr_badge = if bt.powered {
+        Span::styled(
+            "● Powered ON",
+            Style::default()
+                .fg(props.palette.success)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            "○ Powered OFF",
+            Style::default()
+                .fg(props.palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let hdr = Line::from(vec![
+        Span::styled(
+            if sel_power && focused { " ▶ " } else { "   " },
+            props.palette.highlight_style(),
+        ),
+        Span::styled(
+            truncate_chars(&bt.controller_name, 14),
+            props.palette.text_style(),
+        ),
+        Span::raw(" "),
+        pwr_badge,
+    ]);
+    buf.set_line(chunks[0].x, chunks[0].y, &hdr, chunks[0].width);
+
+    // Row 1: Paired devices (idx 1+)
+    let dev_area = chunks[1];
+    if bt.devices.is_empty() {
+        buf.set_string(
+            dev_area.x + 2,
+            dev_area.y,
+            "No paired Bluetooth devices",
+            props.palette.dim_style(),
+        );
+    } else {
+        let max_rows = dev_area.height as usize;
+        let sel_dev = props.bt_idx.saturating_sub(1);
+        let scroll = sel_dev.saturating_sub(max_rows.saturating_sub(1));
+
+        for (row_idx, dev) in bt.devices.iter().skip(scroll).take(max_rows).enumerate() {
+            let abs = scroll + row_idx;
+            let is_sel = props.bt_idx == abs + 1;
+            let y = dev_area.y + row_idx as u16;
+            if is_sel && focused {
+                buf.set_style(
+                    Rect::new(dev_area.x, y, dev_area.width, 1),
+                    Style::default().bg(props.palette.surface),
+                );
+            }
+            let name_w = dev_area.width.saturating_sub(10) as usize;
+            let line = Line::from(vec![
+                Span::styled(
+                    if is_sel && focused { " ▶ " } else { "   " },
+                    props.palette.highlight_style(),
+                ),
+                Span::styled(
+                    if dev.connected { "󰂱 " } else { "󰂯 " },
+                    Style::default().fg(if dev.connected {
+                        props.palette.primary
+                    } else {
+                        props.palette.text_dim
+                    }),
+                ),
+                Span::styled(
+                    truncate_chars(&dev.name, name_w),
+                    if dev.connected || is_sel {
+                        props.palette.text_style().add_modifier(Modifier::BOLD)
+                    } else {
+                        props.palette.dim_style()
+                    },
+                ),
+            ]);
+            buf.set_line(dev_area.x, y, &line, dev_area.width);
+        }
+    }
+
+    // Row 2: RFKill Radio Switch Summary
+    let rf_area = chunks[2];
+    if rf_area.height >= 2 {
+        buf.set_string(
+            rf_area.x + 1,
+            rf_area.y,
+            "RFKill Radios:",
+            props.palette.dim_style(),
+        );
+        for (i, dev) in props
+            .tools
+            .rfkill
+            .iter()
+            .take(rfkill_rows as usize)
+            .enumerate()
+        {
+            let y = rf_area.y + 1 + i as u16;
+            if y >= rf_area.bottom() {
+                break;
+            }
+            let blocked = dev.soft_blocked || dev.hard_blocked;
+            let status_txt = if dev.hard_blocked {
+                "HARD BLOCKED"
+            } else if dev.soft_blocked {
+                "SOFT BLOCKED"
+            } else {
+                "CLEAR"
+            };
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("   {:<10} ", truncate_chars(&dev.name, 10)),
+                    props.palette.dim_style(),
+                ),
+                Span::styled(
+                    status_txt,
+                    Style::default().fg(if blocked {
+                        props.palette.danger
+                    } else {
+                        props.palette.success
+                    }),
+                ),
+            ]);
+            buf.set_line(rf_area.x, y, &line, rf_area.width);
+        }
+    }
+}

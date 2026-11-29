@@ -4,148 +4,104 @@
 
 <p align="center">
   <a href="#features">Features</a> •
+  <a href="#tabs--utilities">Tabs & Utilities</a> •
   <a href="#installation">Installation</a> •
-  <a href="#usage">Usage</a> •
   <a href="#keybindings">Keybindings</a> •
-  <a href="#requirements">Requirements</a>
+  <a href="#architecture">Architecture</a>
 </p>
 
 ---
 
 ## Overview
 
-**Hachi** (八, Japanese for "eight") is a beautiful, modern TUI (Terminal User Interface) application for managing ASUS ROG laptops on Linux. It provides an intuitive interface for controlling power profiles, battery charge limits, and custom fan curves through the `asusd` daemon.
-
-Built with a cyberpunk-inspired aesthetic featuring sakura particle effects, gradient text, and a minimalist design language.
+**Hachi** (八 / 蜂, Japanese for "eight" and "bee") is a 60 FPS Ronin Cyberpunk Terminal User Interface (TUI) control center for ASUS laptops on Linux. Built in Rust with `ratatui`, `tachyonfx`, `tokio`, and `zbus`, it combines direct D-Bus hardware integration (`asusd` + `UPower`), native `/proc` & `/sys` telemetry, and non-blocking system CLI utilities (`asusctl`, `supergfxctl`, `wpctl`, `nmcli`, `bluetoothctl`, `tuned-adm`, `rfkill`, `upower`, `systemctl`) into a fluid multi-tab dashboard.
 
 ## Features
 
-- **🎮 Power Profile Management** - Switch between Quiet, Balanced, and Performance modes
-- **🔋 Battery Charge Limiter** - Set custom charge limits to prolong battery lifespan
-- **🌡️ Custom Fan Curves** - Fine-tune fan behavior with an interactive curve editor
-- **🌸 Sakura Particle Effects** - Beautiful animated cherry blossom petals floating across the screen
-- **🎨 Gradient Header** - Eye-catching "HACHI" title with cyan-to-pink gradient
-- **⌨️ Vim-style Navigation** - Familiar keybindings for efficient control
+- **Smooth 60 FPS Animation Engine** — Critically-damped spring physics (`SpringValue`) driving sub-character `▏▎▍▌▋▊▉█` gauges, spinning fan rotors synced to live RPM, holographic header logo sheen, and a live 16-bar audio harmonic visualizer.
+- **TachyonFX GPU-like Terminal Shaders** — Boot cascade sweep & coalesce, directional tab transitions, profile power surges, border focus glints, and modal reveal shaders (with `[m]` Reduced Motion support).
+- **Multi-Mode Ambient Particle FX** — Switchable background shaders (`[s]`): **Sakura Wind** (3 depth layers + gust impulses), **CyberRain**, **Thermal Embers** (temperature-reactive), or **Off**.
+- **4 Curated Theme Presets** — Cycle on the fly (`[t]`): **Ronin**, **Golden Hachi**, **Sakura Dusk**, and **Emerald Matrix**.
+- **Fuzzy Command Palette (`:` or `Ctrl+P`)** — Instant keyboard access to power profiles, battery one-shot charge, brightness, audio mute, Wi-Fi scans, themes, and FX.
+- **Mouse Support** — Click tabs or panels to focus, and scroll to adjust sliders or sensor lists.
 
-## Screenshots
+## Tabs & Utilities
 
-_Coming soon_
+| Tab | Key | Capabilities |
+| --- | --- | --- |
+| **Overview** | `1` | Power Profile (`Quiet` / `Balanced` / `Performance`) + AC/Battery auto-profiles (`a` / `b`), Forged **Battery Katana** charge limiter + One-Shot 100% (`o`), interactive **Catmull-Rom Fan Curve** (`c` CPU/GPU, `p` Presets, `e` Toggle) with live operating point crosshair (`◎`) & Temp/CPU sparklines |
+| **Hardware** | `2` | **Display & Keyboard Backlight** sliders (`asusd` / `UPower` / `brightnessctl`), **GPU Mode** switcher (`supergfxctl`), **CPU Scaling & `tuned-adm`** profile selector, and scrollable **`hwmon` Thermal & Fan Sensor Matrix** |
+| **Media & Net** | `3` | **PipeWire Audio Deck** (`wpctl`) with animated spectrum bars, output/mic volume, mute & default sink switching; **Wi-Fi Manager** (`nmcli`) with live RX sparkline, signal bars, rescan (`R`), and connect; **Bluetooth & RFKill** (`bluetoothctl` / `rfkill`) power & device connection toggle |
+| **System** | `4` | High-res Braille `Canvas` **CPU% + Temp°C** live plot, per-core bars, **Memory/Swap & Net RX/TX** sparklines, **Systemd Service Monitor** (`systemctl`), **CLI Backend Matrix**, and Quick Actions |
 
 ## Installation
 
 ### Prerequisites
 
-- **Rust** (1.70+) - Install via [rustup](https://rustup.rs/)
-- **asusd** - ASUS Linux daemon ([asus-linux.org](https://asus-linux.org/))
+- **Rust** (1.75+) — Install via [rustup](https://rustup.rs/)
+- **asusd** (`asusctl`) — ASUS Linux daemon ([asus-linux.org](https://asus-linux.org/))
+- Optional CLI utilities detected automatically on `PATH`: `supergfxctl`, `wpctl`, `nmcli`, `bluetoothctl`, `tuned-adm`, `rfkill`, `upower`, `systemctl`, `brightnessctl`
 
 ### Build from Source
 
 ```bash
-# Clone the repository
 git clone https://github.com/lxrdxe7o/hachi.git
 cd hachi
 
-# Build and install
+# Build release binary
 cargo build --release
 
 # Run
 ./target/release/hachi
 ```
 
-### Arch Linux (AUR)
-
-```bash
-# Coming soon
-yay -S hachi
-```
-
-## Usage
-
-Simply run the application:
-
-```bash
-hachi
-```
-
-The TUI will display:
-
-- **Header** - Animated logo with gradient title
-- **Power Profile Panel** - Current and available power modes
-- **Battery Panel** - Charge limit slider (0-100%)
-- **Fan Curve Panel** - Interactive temperature/speed graph
-
 ## Keybindings
 
-| Key                 | Action                            |
-| ------------------- | --------------------------------- |
-| `1` / `2` / `3`     | Focus Power / Battery / Fan panel |
-| `Tab` / `Shift+Tab` | Cycle through panels              |
-| `H` / `L`           | Previous / Next panel (Vim-style) |
-| `j` / `k`           | Navigate options                  |
-| `Enter` / `Space`   | Confirm / Edit                    |
-| `←` / `→`           | Adjust values                     |
-| `Esc`               | Cancel / Exit edit mode           |
-| `r`                 | Refresh state from daemon         |
-| `?`                 | Toggle help                       |
-| `q`                 | Quit                              |
+| Key | Action |
+| --- | --- |
+| `1` – `4` / `[` `]` | Switch tabs (Overview / Hardware / Media & Net / System) |
+| `Tab` / `Shift+Tab` / `H` / `L` | Cycle panels within the current tab |
+| `j` / `k` / `↑` / `↓` | Navigate options or scroll lists |
+| `←` / `→` / `h` / `l` | Adjust sliders, volume, brightness, or curve points |
+| `Enter` / `Space` | Confirm / Toggle / Edit |
+| `:` or `Ctrl+P` | Open fuzzy Command Palette |
+| `s` | Cycle Ambient FX (`Sakura` / `CyberRain` / `Embers` / `Off`) |
+| `t` | Cycle Theme (`Ronin` / `Golden Hachi` / `Sakura Dusk` / `Emerald Matrix`) |
+| `m` | Toggle Reduced Motion |
+| `r` | Refresh all hardware & CLI backends |
+| `a` / `b` (Overview Power) | Cycle AC / Battery auto-profiles |
+| `o` (Overview Battery) | Enable One-Shot 100% charge |
+| `c` / `p` / `e` (Overview Fan) | Switch CPU/GPU curve / Cycle preset / Toggle fan curves |
+| `R` (Media & Net Wi-Fi) | Rescan Wi-Fi networks |
+| `?` / `Esc` | Toggle Help / Cancel edit or close modal |
+| `q` / `Ctrl+C` | Quit |
 
 ## Architecture
 
 ```
 src/
-├── main.rs         # Entry point and event loop
-├── app.rs          # Application state and logic
-├── daemon.rs       # D-Bus communication with asusd
-├── error.rs        # Error types
+├── main.rs              # 60 FPS tokio event loop, crossterm EventStream & panic-safe cleanup
+├── app.rs               # Multi-tab state, spring animations, command palette & mouse/key handling
+├── daemon.rs            # Pure-Rust D-Bus actor (xyz.ljones.Platform/Backlight & UPower KbdBacklight)
+├── telemetry.rs         # Async /proc & /sys poller (CPU, per-core, mem, hwmon, battery, net)
+├── cli_tools.rs         # Async CLI integration actor (supergfxctl, wpctl, nmcli, bluetoothctl, tuned-adm, rfkill, systemctl)
+├── error.rs             # Typed application error definitions
+├── tests.rs             # Unit, parser, and ratatui TestBackend render tests
 └── ui/
-    ├── mod.rs      # UI module exports
-    ├── widgets.rs  # Custom ratatui widgets
-    ├── theme.rs    # Color palette and styles
-    ├── effects.rs  # Sakura particles and animations
-    └── header_art.rs # Logo art and gradient colors
+    ├── mod.rs           # UI module exports
+    ├── animation.rs     # Critically-damped springs, color interpolation & smooth fractional bars
+    ├── theme.rs         # 4 switchable themes + thermal/profile semantic ramps
+    ├── effects.rs       # TachyonFX shader pipeline & multi-mode ambient particle engine
+    ├── header_art.rs    # Animated holographic HACHI banner & bee wing-flutter emblem
+    ├── widgets.rs       # HeaderBar, PowerProfileSelector, BatteryKatana, FanCurveGraph, StatusBar, Toasts & Modals
+    ├── views_hardware.rs    # Tab 2: Backlight, GPU, CPU/Tuned & Sensor Matrix
+    ├── views_media_net.rs   # Tab 3: PipeWire Audio + EQ, Wi-Fi & Bluetooth/RFKill
+    └── views_system.rs      # Tab 4: Braille Telemetry Canvas, Sparklines, Services & CLI Matrix
 ```
-
-## Technology Stack
-
-| Technology                                             | Purpose                              |
-| ------------------------------------------------------ | ------------------------------------ |
-| [Rust](https://www.rust-lang.org/)                     | Systems programming language         |
-| [Ratatui](https://ratatui.rs/)                         | Terminal UI framework                |
-| [Crossterm](https://github.com/crossterm-rs/crossterm) | Cross-platform terminal manipulation |
-| [Tokio](https://tokio.rs/)                             | Async runtime                        |
-| [zbus](https://docs.rs/zbus/)                          | D-Bus communication                  |
-| [tachyonfx](https://docs.rs/tachyonfx/)                | Terminal visual effects              |
-
-## Requirements
-
-- Linux with ASUS ROG laptop
-- `asusd` daemon running (provides D-Bus interface)
-- Terminal with true color support (recommended)
-- Nerd Font for icons (optional but recommended)
-
-## Configuration
-
-Hachi reads from the `asusd` configuration. No additional configuration files are needed.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add some amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
 
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- [asus-linux.org](https://asus-linux.org/) for the amazing `asusd` daemon
-- The Rust community for excellent libraries
-- Inspired by cyberpunk aesthetics and Japanese design
 
 ---
 

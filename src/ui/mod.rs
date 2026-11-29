@@ -1,8 +1,10 @@
+pub mod animation;
 pub mod effects;
 pub mod header_art;
 pub mod theme;
+pub mod views_hardware;
+pub mod views_media_net;
+pub mod views_system;
 pub mod widgets;
 
-pub use effects::{EffectManager, SakuraShader};
-pub use theme::colors;
-pub use widgets::*;
+pub use effects::{AmbientEngine, AmbientMode, EffectManager};

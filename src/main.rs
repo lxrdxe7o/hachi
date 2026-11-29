@@ -1,62 +1,73 @@
 #![allow(dead_code)]
-mod  app;
+mod app;
+mod cli_tools;
 mod daemon;
 mod error;
+mod telemetry;
 mod ui;
 
 #[cfg(test)]
 mod tests;
 
 use std::io;
-use std::time::Duration;
+use std::panic;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use futures::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
+use tokio::time::{interval, MissedTickBehavior};
 
 use crate::app::App;
+use crate::cli_tools::CliToolsHandle;
 use crate::daemon::DaemonHandle;
+use crate::telemetry::TelemetryHandle;
 
-/// Target frame rate
-const TARGET_FPS: u64 = 60;
-const FRAME_DURATION: Duration = Duration::from_millis(1000 / TARGET_FPS);
+/// Target 60 FPS frame interval (~16.67ms)
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+fn restore_terminal_raw() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize terminal
+    // Install panic hook so terminal is always cleanly restored on unexpected crash
+    let default_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        restore_terminal_raw();
+        default_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-
-    // Hide cursor
     terminal.hide_cursor()?;
 
-    // Spawn hardware actor
+    // Spawn background actors (D-Bus, Sysfs Telemetry, Async CLI Tools)
     let daemon = DaemonHandle::spawn();
-
-    // Request initial state
     daemon.refresh();
+    let telemetry = TelemetryHandle::spawn();
+    let cli_tools = CliToolsHandle::spawn();
 
-    // Create application (daemon ownership transferred)
-    let mut app = App::new(daemon);
+    let mut app = App::new(daemon, telemetry, cli_tools);
 
-    // Initialize sakura particles with terminal size
     let size = terminal.size()?;
-    app.init_sakura(size.width, size.height);
+    app.init_ambient(size.width, size.height);
 
-    // Run the main loop
     let result = run_app(&mut terminal, &mut app).await;
 
-    // Shutdown hardware actor (app owns daemon)
     app.shutdown();
 
-    // Restore terminal
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -72,34 +83,47 @@ async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> Result<()> {
+    let mut reader = EventStream::new();
+    let mut frame_timer = interval(FRAME_INTERVAL);
+    frame_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_tick = Instant::now();
+
     loop {
-        // Process hardware updates
-        app.process_updates();
+        tokio::select! {
+            _ = frame_timer.tick() => {
+                let now = Instant::now();
+                let delta = now.duration_since(last_tick);
+                last_tick = now;
 
-        // Update timing and effects
-        app.tick();
+                app.process_updates();
+                app.tick(delta);
 
-        // Render
-        terminal.draw(|frame| {
-            app.render(frame);
-        })?;
+                terminal.draw(|frame| {
+                    app.render_with_delta(frame, delta);
+                })?;
 
-        // Handle input with timeout for smooth animation
-        if event::poll(FRAME_DURATION)? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    app.handle_key(key);
+                if app.should_quit {
+                    break;
                 }
-                Event::Resize(width, height) => {
-                    app.resize(width, height);
-                }
-                _ => {}
             }
-        }
-
-        // Check if we should quit
-        if app.should_quit {
-            break;
+            maybe_event = reader.next() => {
+                match maybe_event {
+                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                        app.handle_key(key);
+                        if app.should_quit {
+                            break;
+                        }
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        app.handle_mouse(mouse);
+                    }
+                    Some(Ok(Event::Resize(width, height))) => {
+                        app.resize(width, height);
+                    }
+                    Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
         }
     }
 

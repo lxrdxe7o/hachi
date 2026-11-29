@@ -22,6 +22,15 @@ pub enum HachiError {
 
     #[error("Terminal error: {0}")]
     Terminal(#[from] std::io::Error),
+
+    #[error("CLI tool error: {0}")]
+    CliTool(String),
+
+    #[error("Operation timed out: {0}")]
+    Timeout(String),
+
+    #[error("Telemetry error: {0}")]
+    Telemetry(String),
 }
 
 pub type Result<T> = std::result::Result<T, HachiError>;
