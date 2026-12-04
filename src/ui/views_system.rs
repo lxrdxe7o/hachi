@@ -33,12 +33,14 @@ pub struct SystemViewProps<'a> {
     pub palette: &'a ThemePalette,
 }
 
-pub const SYSTEM_ACTIONS: [(&str, &str); 5] = [
+pub const SYSTEM_ACTIONS: [(&str, &str); 7] = [
     ("bat_oneshot", "⚡ Battery One-Shot 100% Charge"),
     ("wifi_rescan", "󰖩 Rescan Wi-Fi Networks (nmcli)"),
     ("refresh_all", "󰑐 Refresh All Hardware & CLI Backends"),
     ("fx_cycle", "✿ Cycle Ambient Particle Shader"),
     ("theme_cycle", "󰏘 Cycle Visual Color Theme"),
+    ("updates_check", "󰚰 Check Package Updates"),
+    ("net_ping", "󰓅 Ping Test (LAN + WAN)"),
 ];
 
 /// Render Tab 4 (System & Telemetry) as a 2x2 grid and return panel Rects.
@@ -474,43 +476,55 @@ fn render_actions_matrix_panel(
         return;
     }
 
-    // Top CLI tools availability grid (3 rows)
+    // Flowing wrap layout for CLI tools availability
     let tools_list = props.tools.available.as_list();
-    let cols = 3usize;
-    let col_w = (inner.width as usize / cols).max(12);
-    let matrix_rows = tools_list.len().div_ceil(cols);
+    let mut cur_row = 0u16;
+    let mut cur_x = 1u16;
 
-    for (i, (name, present)) in tools_list.iter().enumerate() {
-        let r = i / cols;
-        let c = i % cols;
-        let y = inner.y + r as u16;
-        if y >= inner.bottom() {
-            break;
+    for (name, present) in &tools_list {
+        let seg_w = (2 + name.chars().count()) as u16;
+        if cur_x > 1 && cur_x + 2 + seg_w > inner.width {
+            cur_row += 1;
+            cur_x = 1;
         }
-        let x = inner.x + (c * col_w) as u16;
-        let sym = if *present { "●" } else { "○" };
-        let col = if *present {
-            props.palette.success
-        } else {
-            props.palette.text_dim
-        };
-        buf.set_line(
-            x,
-            y,
-            &Line::from(vec![
-                Span::styled(format!(" {} ", sym), Style::default().fg(col)),
-                Span::styled(
-                    truncate_chars(name, col_w.saturating_sub(4)),
-                    if *present {
-                        props.palette.text_style()
-                    } else {
-                        props.palette.dim_style()
-                    },
-                ),
-            ]),
-            col_w as u16,
-        );
+        if cur_x > 1 {
+            cur_x += 2;
+        }
+
+        let y = inner.y + cur_row;
+        if y < inner.bottom() {
+            let sym = if *present { "●" } else { "○" };
+            let col = if *present {
+                props.palette.success
+            } else {
+                props.palette.text_dim
+            };
+            let avail_w = inner.width.saturating_sub(cur_x);
+            let name_w = avail_w.saturating_sub(2) as usize;
+            buf.set_line(
+                inner.x + cur_x,
+                y,
+                &Line::from(vec![
+                    Span::styled(format!("{} ", sym), Style::default().fg(col)),
+                    Span::styled(
+                        truncate_chars(name, name_w),
+                        if *present {
+                            props.palette.text_style()
+                        } else {
+                            props.palette.dim_style()
+                        },
+                    ),
+                ]),
+                avail_w,
+            );
+        }
+        cur_x += seg_w;
     }
+    let matrix_rows = if tools_list.is_empty() {
+        0
+    } else {
+        cur_row as usize + 1
+    };
 
     // Actionable Quick Utilities
     let act_start = inner.y + matrix_rows as u16 + 1;

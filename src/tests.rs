@@ -7,7 +7,13 @@ use crate::app::{App, EditMode};
 use crate::cli_tools::{
     parse_bluetoothctl_devices, parse_bluetoothctl_show, parse_nmcli_active, parse_nmcli_wifi_list,
     parse_rfkill_list, parse_supergfx_modes, parse_tuned_list, parse_upower_info,
-    parse_wpctl_sinks, parse_wpctl_volume, AudioSink,
+    parse_wpctl_sinks, parse_wpctl_volume, AudioSink, ToolAvailability,
+};
+use crate::toolbox::{
+    fetch_disks, fetch_health, fetch_net, fetch_sysinfo, parse_apt_upgradable, parse_checkupdates,
+    parse_df, parse_dnf_check_update, parse_failed_units, parse_fastfetch_logo,
+    parse_fastfetch_pipe, parse_flatpak_updates, parse_ip_br_addr, parse_ip_route_default,
+    parse_journal, parse_ping, parse_ss_listen,
 };
 use crate::daemon::{
     format_fan_curve_data, parse_asusctl_fan_curve, FanCurve, FanPoint, PowerProfile,
@@ -688,4 +694,205 @@ fn test_processes_tab_renders_all_modes_modals_and_interactions() {
     ));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.proc_tab.modal, ProcessModal::None);
+}
+
+#[test]
+fn test_toolbox_parsers() {
+    let ff_out = "\
+lxrdxe7o@xe7o-dev
+OS\tFedora Linux 44 (Workstation Edition) x86_64
+Disk (/)\t251.84 GiB / 474.31 GiB (53%) - btrfs
+Empty\t
+";
+    let (title, rows) = parse_fastfetch_pipe(ff_out);
+    assert_eq!(title, "lxrdxe7o@xe7o-dev");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1],
+        (
+            "Disk (/)".into(),
+            "251.84 GiB / 474.31 GiB (53%) - btrfs".into()
+        )
+    );
+
+    let small_logo = "   ,'''''.  \n  |  ,.  |  \n   '''''    \n\n";
+    assert_eq!(parse_fastfetch_logo(small_logo).len(), 3);
+    let wide_logo = "x".repeat(33);
+    assert!(parse_fastfetch_logo(&wide_logo).is_empty());
+
+    let df_out = "\
+Filesystem     Type     1B-blocks         Used        Avail Use% Mounted on
+/dev/nvme0n1p3 btrfs 509291642880 270410133504 235349659648  54% /
+/dev/nvme0n1p3 btrfs 509291642880 270410133504 235349659648  54% /home
+/dev/nvme0n1p2 ext4    2073219072    556208128   1391185920  29% /boot
+/dev/nvme0n1p1 vfat     602763264     21053440    581709824   4% /boot/efi
+";
+    let disks = parse_df(df_out);
+    assert_eq!(disks.len(), 3);
+    assert_eq!(disks[0].targets, vec!["/", "/home"]);
+    assert_eq!(disks[0].pct, 54);
+
+    let failed_out = "● foo.service loaded failed failed Foo Service\n  bar.service loaded failed failed Bar Daemon\n";
+    let failed = parse_failed_units(failed_out, false);
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].name, "foo.service");
+    assert_eq!(failed[0].description, "Foo Service");
+    assert!(!failed[1].user_unit);
+
+    let journal_out = "\
+-- Boot abc123 --
+2026-12-04T18:40:45+06:00 xe7o-dev systemd-coredump[1798]: Process 1793 (anydesk) of user 0 dumped core.
+                                                 #3  0x00007f50ed4f0466 ppoll (libc.so.6 + 0xe9466)
+2026-12-04T18:40:44+06:00 xe7o-dev dbus-broker-launch[1560]: Ignoring duplicate name
+";
+    let entries = parse_journal(journal_out);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].time, "18:40:45");
+    assert_eq!(entries[0].ident, "systemd-coredump");
+    assert_eq!(
+        entries[0].message,
+        "Process 1793 (anydesk) of user 0 dumped core."
+    );
+
+    let ss_out = "\
+udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*
+tcp LISTEN 0 4096 127.0.0.1:35445 0.0.0.0:* users:((\"agy\",pid=13700,fd=14))
+udp UNCONN 0 0 [::]:5353 [::]:*
+";
+    let socks = parse_ss_listen(ss_out);
+    assert_eq!(socks.len(), 3);
+    assert_eq!(socks[0].proto, "tcp");
+    assert_eq!(socks[0].port, 35445);
+    assert_eq!(socks[0].process.as_deref(), Some("agy"));
+    assert_eq!(socks[0].pid, Some(13700));
+    let dns = socks.iter().find(|s| s.port == 53).unwrap();
+    assert_eq!(dns.addr, "127.0.0.53");
+    let mdns = socks.iter().find(|s| s.port == 5353).unwrap();
+    assert_eq!(mdns.addr, "::");
+
+    let route_out = "default via 192.168.0.1 dev wlo1 proto dhcp src 192.168.0.107 metric 600\n";
+    assert_eq!(
+        parse_ip_route_default(route_out),
+        (Some("192.168.0.1".into()), Some("wlo1".into()))
+    );
+    let addr_out = "\
+lo               UNKNOWN        127.0.0.1/8
+wlo1             UP             192.168.0.107/24
+";
+    let ifaces = parse_ip_br_addr(addr_out);
+    assert_eq!(ifaces.len(), 1);
+    assert_eq!(ifaces[0].name, "wlo1");
+    assert_eq!(ifaces[0].state, "UP");
+
+    let ping_ok = "\
+PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.
+
+--- 1.1.1.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 602ms
+rtt min/avg/max/mdev = 4.080/4.956/6.671/1.212 ms
+";
+    let p_ok = parse_ping(ping_ok, "1.1.1.1").unwrap();
+    assert_eq!(p_ok.loss_pct, 0.0);
+    assert!((p_ok.avg_ms.unwrap() - 4.956).abs() < 0.001);
+
+    let ping_loss = "\
+--- 1.1.1.1 ping statistics ---
+4 packets transmitted, 0 received, 100% packet loss, time 3050ms
+";
+    let p_loss = parse_ping(ping_loss, "1.1.1.1").unwrap();
+    assert_eq!(p_loss.loss_pct, 100.0);
+    assert!(p_loss.avg_ms.is_none());
+
+    let dnf_out = "\
+kernel.x86_64                  7.3.7-200.fc44   updates
+mesa-dri-drivers.x86_64        26.0.1-1.fc44    updates
+Obsoleting Packages
+old-pkg.x86_64                 1.0-1.fc44       @System
+";
+    assert_eq!(
+        parse_dnf_check_update(dnf_out),
+        vec!["kernel", "mesa-dri-drivers"]
+    );
+
+    assert_eq!(
+        parse_checkupdates("linux 6.12.1-1 -> 6.12.2-1\nmesa 1:24.3-1 -> 1:24.3-2\n"),
+        vec!["linux", "mesa"]
+    );
+
+    let apt_out = "\
+Listing... Done
+curl/noble-updates 8.5.0-2ubuntu10.6 amd64 [upgradable from: 8.5.0-2ubuntu10.5]
+git/noble-security 1:2.43.0-1ubuntu7.2 amd64 [upgradable from: 1:2.43.0-1ubuntu7.1]
+";
+    assert_eq!(parse_apt_upgradable(apt_out), vec!["curl", "git"]);
+
+    let flatpak_out = "Application ID\norg.mozilla.firefox\ncom.valvesoftware.Steam\n";
+    assert_eq!(
+        parse_flatpak_updates(flatpak_out),
+        vec!["org.mozilla.firefox", "com.valvesoftware.Steam"]
+    );
+}
+
+#[test]
+fn test_toolbox_tab_interactions_and_palette() {
+    let mut app = App::new_detached();
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Toolbox);
+
+    // Tab wrapping across all 6 tabs
+    app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Overview);
+    app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Toolbox);
+
+    // Focus Panel 2 (Health) with Tab x 2 and scroll down
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.tb_scroll[2], 1);
+
+    // Trigger updates check and ensure repeated trigger is a safe no-op
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(app.tb_updates_checking);
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(app.tb_updates_checking);
+
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+
+    // Command palette lookup
+    let matches = filter_commands("fastfetch");
+    assert!(matches.iter().any(|c| c.id == "fastfetch_refresh"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn toolbox_live() {
+    let avail = ToolAvailability::detect();
+    let (sysinfo, disks, health, net) = tokio::join!(
+        fetch_sysinfo(&avail),
+        fetch_disks(&avail),
+        fetch_health(&avail, false),
+        fetch_net(&avail),
+    );
+    println!(
+        "toolbox_live: sysinfo={} ({}), disks={}, failed_units={}, journal={}, ifaces={}, sockets={}, gw={:?}",
+        sysinfo.rows.len(),
+        sysinfo.source,
+        disks.len(),
+        health.failed.len(),
+        health.journal.len(),
+        net.ifaces.len(),
+        net.sockets.len(),
+        net.gateway
+    );
+    assert_eq!(sysinfo.source, "fastfetch");
+    assert!(sysinfo.rows.len() >= 10);
+    assert!(!disks.is_empty());
+    assert!(!net.sockets.is_empty());
+    assert!(net.gateway.is_some());
 }

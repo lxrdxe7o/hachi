@@ -5,6 +5,7 @@ mod daemon;
 mod error;
 mod processes;
 mod telemetry;
+mod toolbox;
 mod ui;
 
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::cli_tools::CliToolsHandle;
 use crate::daemon::DaemonHandle;
 use crate::processes::ProcessHandle;
 use crate::telemetry::TelemetryHandle;
+use crate::toolbox::ToolboxHandle;
 
 /// Target 60 FPS frame interval (~16.67ms)
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -61,8 +63,9 @@ async fn main() -> Result<()> {
     let telemetry = TelemetryHandle::spawn();
     let cli_tools = CliToolsHandle::spawn();
     let processes = ProcessHandle::spawn();
+    let toolbox = ToolboxHandle::spawn();
 
-    let mut app = App::new(daemon, telemetry, cli_tools, processes);
+    let mut app = App::new(daemon, telemetry, cli_tools, processes, toolbox);
 
     let size = terminal.size()?;
     app.init_ambient(size.width, size.height);

@@ -20,6 +20,16 @@ pub struct ToolAvailability {
     pub upower: bool,
     pub systemctl: bool,
     pub brightnessctl: bool,
+    pub fastfetch: bool,
+    pub journalctl: bool,
+    pub ss: bool,
+    pub df: bool,
+    pub ip: bool,
+    pub ping: bool,
+    pub dnf: bool,
+    pub checkupdates: bool,
+    pub apt: bool,
+    pub flatpak: bool,
 }
 
 impl ToolAvailability {
@@ -36,11 +46,22 @@ impl ToolAvailability {
             upower: has_cmd("upower"),
             systemctl: has_cmd("systemctl"),
             brightnessctl: has_cmd("brightnessctl"),
+            fastfetch: has_cmd("fastfetch"),
+            journalctl: has_cmd("journalctl"),
+            ss: has_cmd("ss"),
+            df: has_cmd("df"),
+            ip: has_cmd("ip"),
+            ping: has_cmd("ping"),
+            dnf: has_cmd("dnf"),
+            checkupdates: has_cmd("checkupdates"),
+            apt: has_cmd("apt"),
+            flatpak: has_cmd("flatpak"),
         }
     }
 
-    pub fn as_list(&self) -> [(&'static str, bool); 11] {
-        [
+    /// Tools shown in the CLI matrix. Package managers appear only when installed.
+    pub fn as_list(&self) -> Vec<(&'static str, bool)> {
+        let mut list = vec![
             ("asusctl", self.asusctl),
             ("supergfxctl", self.supergfxctl),
             ("wpctl", self.wpctl),
@@ -52,11 +73,28 @@ impl ToolAvailability {
             ("upower", self.upower),
             ("systemctl", self.systemctl),
             ("brightnessctl", self.brightnessctl),
-        ]
+            ("fastfetch", self.fastfetch),
+            ("journalctl", self.journalctl),
+            ("ss", self.ss),
+            ("ip", self.ip),
+            ("ping", self.ping),
+            ("df", self.df),
+            ("flatpak", self.flatpak),
+        ];
+        for (name, present) in [
+            ("dnf", self.dnf),
+            ("checkupdates", self.checkupdates),
+            ("apt", self.apt),
+        ] {
+            if present {
+                list.push((name, present));
+            }
+        }
+        list
     }
 }
 
-fn has_cmd(name: &str) -> bool {
+pub(crate) fn has_cmd(name: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };

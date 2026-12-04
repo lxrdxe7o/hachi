@@ -14,6 +14,7 @@ use crate::processes::{
     ProcessSummary, ProcessUpdate, ProcessViewOptions, VisibleProcessRow, COMMON_SIGNALS,
 };
 use crate::telemetry::{TelemetryHandle, TelemetryHistory, TelemetrySnapshot};
+use crate::toolbox::{ToolboxHandle, ToolboxIntent, ToolboxState, ToolboxUpdate};
 use crate::ui::animation::SpringValue;
 use crate::ui::theme::{ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
@@ -22,10 +23,11 @@ use crate::ui::views_processes::{
     render_processes_view, ProcessHitboxes, ProcessModal, ProcessesViewProps,
 };
 use crate::ui::views_system::{render_system_view, SystemViewProps, SYSTEM_ACTIONS};
+use crate::ui::views_toolbox::{render_toolbox_view, ToolboxViewProps};
 use crate::ui::widgets::{
     filter_commands, render_toast_banner, ActiveTab, BatteryKatana, CommandPalettePopup,
     FanCurveGraph, FanCurveTarget, HeaderBar, HelpPopup, LayoutHitboxes, PowerProfileSelector,
-    StatusBar, ToastView,
+    StatusBar, ToastView, TAB_COUNT,
 };
 use crate::ui::{AmbientEngine, AmbientMode, EffectManager};
 
@@ -210,15 +212,17 @@ pub struct App {
     telemetry_handle: TelemetryHandle,
     cli_tools: CliToolsHandle,
     processes: ProcessHandle,
+    toolbox_handle: ToolboxHandle,
 
     pub state: HardwareState,
     pub telemetry: TelemetrySnapshot,
     pub history: TelemetryHistory,
     pub tools: ToolsState,
     pub proc_tab: ProcessTabState,
+    pub toolbox: ToolboxState,
 
     pub active_tab: ActiveTab,
-    pub panel_focus: [usize; 5],
+    pub panel_focus: [usize; TAB_COUNT],
     pub selected_profile: usize,
     pub fan_target: FanCurveTarget,
     pub fan_preset: FanPreset,
@@ -233,6 +237,10 @@ pub struct App {
     pub wifi_idx: usize,
     pub bt_idx: usize,
     pub action_idx: usize,
+    pub tb_scroll: [usize; 4],
+    pub tb_updates_checking: bool,
+    pub tb_ping_running: bool,
+    pub tb_journal_warnings: bool,
 
     pub show_help: bool,
     pub palette_modal: CommandPaletteState,
@@ -257,19 +265,22 @@ impl App {
         telemetry_handle: TelemetryHandle,
         cli_tools: CliToolsHandle,
         processes: ProcessHandle,
+        toolbox_handle: ToolboxHandle,
     ) -> Self {
         Self {
             daemon,
             telemetry_handle,
             cli_tools,
             processes,
+            toolbox_handle,
             state: HardwareState::default(),
             telemetry: TelemetrySnapshot::default(),
             history: TelemetryHistory::new(),
             tools: ToolsState::default(),
             proc_tab: ProcessTabState::default(),
+            toolbox: ToolboxState::default(),
             active_tab: ActiveTab::Overview,
-            panel_focus: [0; 5],
+            panel_focus: [0; TAB_COUNT],
             selected_profile: 1,
             fan_target: FanCurveTarget::Cpu,
             fan_preset: FanPreset::Balanced,
@@ -282,6 +293,10 @@ impl App {
             wifi_idx: 0,
             bt_idx: 0,
             action_idx: 0,
+            tb_scroll: [0; 4],
+            tb_updates_checking: false,
+            tb_ping_running: false,
+            tb_journal_warnings: false,
             show_help: false,
             palette_modal: CommandPaletteState::default(),
             toast: None,
@@ -305,6 +320,7 @@ impl App {
             TelemetryHandle::detached(),
             CliToolsHandle::detached(),
             ProcessHandle::detached(),
+            ToolboxHandle::detached(),
         );
         app.state.connected = true;
         app.state.charge_limit = 80;
@@ -324,6 +340,7 @@ impl App {
         app.telemetry.battery.health_pct = 70.0;
         app.proc_tab.snapshot = sample_process_snapshot();
         app.proc_tab.sync_selection();
+        app.toolbox = sample_toolbox_state();
         app.init_ambient(120, 40);
         app
     }
@@ -450,6 +467,48 @@ impl App {
             }
         }
 
+        while let Some(update) = self.toolbox_handle.try_recv() {
+            match update {
+                ToolboxUpdate::SysInfo(info) => {
+                    self.toolbox.sysinfo = info;
+                    self.tb_scroll[0] = self.tb_scroll[0]
+                        .min(self.toolbox.sysinfo.rows.len().saturating_sub(1));
+                }
+                ToolboxUpdate::Disks(disks) => {
+                    self.toolbox.disks = disks;
+                    self.tb_scroll[1] = self.tb_scroll[1]
+                        .min(self.toolbox.disks.len().saturating_sub(1));
+                }
+                ToolboxUpdate::Health(health) => {
+                    self.toolbox.health = health;
+                    self.tb_scroll[2] = self.tb_scroll[2]
+                        .min(self.toolbox.health.journal.len().saturating_sub(1));
+                }
+                ToolboxUpdate::Net(mut net) => {
+                    net.ping_lan = self.toolbox.net.ping_lan.take();
+                    net.ping_wan = self.toolbox.net.ping_wan.take();
+                    self.toolbox.net = net;
+                    self.tb_scroll[3] = self.tb_scroll[3]
+                        .min(self.toolbox.net.sockets.len().saturating_sub(1));
+                }
+                ToolboxUpdate::Ping { lan, wan } => {
+                    self.toolbox.net.ping_lan = lan;
+                    self.toolbox.net.ping_wan = wan;
+                    self.tb_ping_running = false;
+                }
+                ToolboxUpdate::Updates(updates) => {
+                    self.toolbox.updates = updates;
+                    self.tb_updates_checking = false;
+                }
+                ToolboxUpdate::Toast { message, is_error } => {
+                    if message.contains("No supported package manager") {
+                        self.tb_updates_checking = false;
+                    }
+                    self.set_toast(message, is_error);
+                }
+            }
+        }
+
         if let Some(ref t) = self.toast {
             if t.created_at.elapsed().as_secs_f32() > TOAST_LIFETIME_SECS {
                 self.toast = None;
@@ -567,6 +626,7 @@ impl App {
         self.telemetry_handle.shutdown();
         self.cli_tools.shutdown();
         self.processes.shutdown();
+        self.toolbox_handle.shutdown();
     }
 
     // =========================================================================
@@ -742,6 +802,10 @@ impl App {
                 self.switch_tab(ActiveTab::Processes);
                 return;
             }
+            KeyCode::Char('6') => {
+                self.switch_tab(ActiveTab::Toolbox);
+                return;
+            }
             KeyCode::Char(']') => {
                 self.switch_tab(self.active_tab.next());
                 return;
@@ -802,6 +866,7 @@ impl App {
             ActiveTab::MediaNet => self.handle_media_net_key(key),
             ActiveTab::System => self.handle_system_key(key),
             ActiveTab::Processes => {}
+            ActiveTab::Toolbox => self.handle_toolbox_key(key),
         }
     }
 
@@ -812,6 +877,7 @@ impl App {
         let going_right = next.index() > self.active_tab.index();
         self.active_tab = next;
         self.processes.set_active(next == ActiveTab::Processes);
+        self.toolbox_handle.set_active(next == ActiveTab::Toolbox);
         self.effects
             .trigger_tab_transition(self.hitboxes.content_area, going_right, self.theme.bg);
         if let Some(ref mut amb) = self.ambient {
@@ -826,6 +892,7 @@ impl App {
             ActiveTab::MediaNet => 3,
             ActiveTab::System => 4,
             ActiveTab::Processes => 1,
+            ActiveTab::Toolbox => 4,
         }
     }
 
@@ -1199,6 +1266,60 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn toolbox_panel_len(&self, panel: usize) -> usize {
+        match panel {
+            0 => self.toolbox.sysinfo.rows.len(),
+            1 => self.toolbox.disks.len(),
+            2 => self.toolbox.health.journal.len(),
+            3 => self.toolbox.net.sockets.len(),
+            _ => 0,
+        }
+    }
+
+    fn handle_toolbox_key(&mut self, key: KeyEvent) {
+        let p = self.current_panel();
+        let len = self.toolbox_panel_len(p);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.tb_scroll[p] = (self.tb_scroll[p] + 1).min(len - 1);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.tb_scroll[p] = self.tb_scroll[p].saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.tb_scroll[p] = (self.tb_scroll[p] + 8).min(len - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                self.tb_scroll[p] = self.tb_scroll[p].saturating_sub(8);
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.tb_scroll[p] = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if len > 0 {
+                    self.tb_scroll[p] = len - 1;
+                }
+            }
+            KeyCode::Enter if p == 0 => {
+                self.execute_command("fastfetch_refresh");
+            }
+            KeyCode::Char('u') => {
+                self.execute_command("updates_check");
+            }
+            KeyCode::Char('p') => {
+                self.execute_command("net_ping");
+            }
+            KeyCode::Char('e') if p == 2 => {
+                self.execute_command("journal_toggle");
+            }
+            _ => {}
         }
     }
 
@@ -1687,6 +1808,10 @@ impl App {
                     self.proc_tab.selected_idx = self.proc_tab.selected_idx.saturating_sub(3);
                     self.proc_tab.sync_selection();
                 }
+                ActiveTab::Toolbox => {
+                    let p = self.current_panel();
+                    self.tb_scroll[p] = self.tb_scroll[p].saturating_sub(1);
+                }
                 _ => {}
             },
             MouseEventKind::ScrollDown => match self.active_tab {
@@ -1708,6 +1833,11 @@ impl App {
                     let max_idx = self.proc_tab.visible_rows().len().saturating_sub(1);
                     self.proc_tab.selected_idx = (self.proc_tab.selected_idx + 3).min(max_idx);
                     self.proc_tab.sync_selection();
+                }
+                ActiveTab::Toolbox => {
+                    let p = self.current_panel();
+                    let max_idx = self.toolbox_panel_len(p).saturating_sub(1);
+                    self.tb_scroll[p] = (self.tb_scroll[p] + 1).min(max_idx);
                 }
                 _ => {}
             },
@@ -1825,6 +1955,7 @@ impl App {
                 self.daemon.refresh();
                 self.telemetry_handle.refresh();
                 self.cli_tools.send(ToolIntent::RefreshAll);
+                self.toolbox_handle.send(ToolboxIntent::RefreshAll);
                 if self.active_tab == ActiveTab::Processes {
                     self.processes.refresh_now();
                 }
@@ -1845,6 +1976,44 @@ impl App {
             "proc_filter" => {
                 self.switch_tab(ActiveTab::Processes);
                 self.proc_tab.filter_editing = true;
+            }
+            "tab_toolbox" => {
+                self.switch_tab(ActiveTab::Toolbox);
+            }
+            "fastfetch_refresh" => {
+                self.toolbox_handle.send(ToolboxIntent::RefreshSysInfo);
+            }
+            "updates_check" => {
+                if self.tb_updates_checking {
+                    self.set_toast("Update check already running", false);
+                } else {
+                    self.tb_updates_checking = true;
+                    self.toolbox_handle.send(ToolboxIntent::CheckUpdates);
+                    self.set_toast("Checking for updates (may take a minute)…", false);
+                }
+            }
+            "net_ping" => {
+                if self.tb_ping_running {
+                    self.set_toast("Ping test already running", false);
+                } else {
+                    self.tb_ping_running = true;
+                    self.toolbox_handle.send(ToolboxIntent::PingTest);
+                    self.set_toast("Running LAN + WAN ping test…", false);
+                }
+            }
+            "journal_toggle" => {
+                self.tb_journal_warnings = !self.tb_journal_warnings;
+                self.tb_scroll[2] = 0;
+                self.toolbox_handle
+                    .send(ToolboxIntent::SetJournalWarnings(self.tb_journal_warnings));
+                self.set_toast(
+                    if self.tb_journal_warnings {
+                        "Journal: warnings + errors"
+                    } else {
+                        "Journal: errors only"
+                    },
+                    false,
+                );
             }
             _ => {}
         }
@@ -1898,7 +2067,7 @@ impl App {
         }
 
         // 3. Render Header + Tab Bar
-        let mut tab_rects = [Rect::ZERO; 5];
+        let mut tab_rects = [Rect::ZERO; TAB_COUNT];
         HeaderBar {
             active_tab: self.active_tab,
             hardware: &self.state,
@@ -2012,6 +2181,20 @@ impl App {
                 self.proc_tab.hitboxes = p_hits;
                 panels
             }
+            ActiveTab::Toolbox => render_toolbox_view(
+                content_inner,
+                buf,
+                &ToolboxViewProps {
+                    state: &self.toolbox,
+                    focused_panel: self.current_panel(),
+                    scroll: self.tb_scroll,
+                    updates_checking: self.tb_updates_checking,
+                    ping_running: self.tb_ping_running,
+                    phase_secs: self.phase_secs,
+                    reduced_motion: self.reduced_motion,
+                    palette: &self.theme,
+                },
+            ),
         };
 
         // 5. Render Status Bar
@@ -2286,5 +2469,128 @@ fn sample_process_snapshot() -> ProcessSnapshot {
             cpu_history: VecDeque::from(vec![18.0, 24.0, 40.0, 52.0, 35.0]),
             mem_mb_history: VecDeque::from(vec![980.0, 1050.0, 1180.0, 1250.0, 1280.0]),
         }),
+    }
+}
+
+fn sample_toolbox_state() -> ToolboxState {
+    use crate::toolbox::{
+        DiskUsage, FailedUnit, HealthState, JournalEntry, ListenSocket, NetDiagState, NetIface,
+        PingResult, SysInfo, UpdatesState,
+    };
+
+    ToolboxState {
+        sysinfo: SysInfo {
+            title: "lxrdxe7o@xe7o-dev".into(),
+            logo: vec![
+                "   ,'''''.  ".into(),
+                "  |  ,.   | ".into(),
+                "   '.___.'  ".into(),
+            ],
+            rows: vec![
+                ("OS".into(), "Fedora Linux 44 (Workstation Edition)".into()),
+                ("Host".into(), "Vivobook_ASUSLaptop X1503ZA".into()),
+                ("Kernel".into(), "Linux 7.3.6-200.fc44.x86_64".into()),
+                ("CPU".into(), "12th Gen Intel Core i5-12500H".into()),
+                ("Memory".into(), "5.40 GiB / 15.29 GiB (35%)".into()),
+            ],
+            source: "fastfetch",
+        },
+        disks: vec![
+            DiskUsage {
+                source: "/dev/nvme0n1p3".into(),
+                fstype: "btrfs".into(),
+                size: 500 * 1024 * 1024 * 1024,
+                used: 265 * 1024 * 1024 * 1024,
+                avail: 235 * 1024 * 1024 * 1024,
+                pct: 53,
+                targets: vec!["/".into(), "/home".into()],
+            },
+            DiskUsage {
+                source: "/dev/nvme0n1p2".into(),
+                fstype: "ext4".into(),
+                size: 2 * 1024 * 1024 * 1024,
+                used: (186 * 1024 * 1024 * 1024) / 100,
+                avail: 140 * 1024 * 1024,
+                pct: 93,
+                targets: vec!["/boot".into()],
+            },
+        ],
+        health: HealthState {
+            failed: vec![FailedUnit {
+                name: "sample-test.service".into(),
+                user_unit: false,
+                description: "Sample failed service".into(),
+            }],
+            journal: vec![
+                JournalEntry {
+                    time: "18:40:45".into(),
+                    ident: "systemd-coredump".into(),
+                    message: "Process 1793 (anydesk) dumped core.".into(),
+                },
+                JournalEntry {
+                    time: "18:40:44".into(),
+                    ident: "dbus-broker".into(),
+                    message: "Ignoring duplicate name in service file".into(),
+                },
+                JournalEntry {
+                    time: "18:40:38".into(),
+                    ident: "kernel".into(),
+                    message: "ACPI Error: Aborting method SEN4._AC0".into(),
+                },
+            ],
+            include_warnings: false,
+            journal_error: None,
+        },
+        net: NetDiagState {
+            gateway: Some("192.168.0.1".into()),
+            gateway_dev: Some("wlo1".into()),
+            ifaces: vec![NetIface {
+                name: "wlo1".into(),
+                state: "UP".into(),
+                addrs: vec!["192.168.0.107/24".into()],
+            }],
+            sockets: vec![
+                ListenSocket {
+                    proto: "tcp".into(),
+                    addr: "127.0.0.1".into(),
+                    port: 35445,
+                    process: Some("agy".into()),
+                    pid: Some(13700),
+                },
+                ListenSocket {
+                    proto: "udp".into(),
+                    addr: "127.0.0.53".into(),
+                    port: 53,
+                    process: None,
+                    pid: None,
+                },
+                ListenSocket {
+                    proto: "udp".into(),
+                    addr: "::".into(),
+                    port: 5353,
+                    process: None,
+                    pid: None,
+                },
+            ],
+            ping_lan: Some(PingResult {
+                target: "192.168.0.1".into(),
+                transmitted: 4,
+                received: 4,
+                loss_pct: 0.0,
+                avg_ms: Some(2.1),
+                min_ms: Some(1.6),
+                max_ms: Some(2.8),
+            }),
+            ping_wan: Some(PingResult {
+                target: "1.1.1.1".into(),
+                transmitted: 4,
+                received: 4,
+                loss_pct: 0.0,
+                avg_ms: Some(4.956),
+                min_ms: Some(4.08),
+                max_ms: Some(6.671),
+            }),
+        },
+        updates: UpdatesState::default(),
     }
 }

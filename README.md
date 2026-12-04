@@ -9,7 +9,7 @@
 ---
 ## Overview
 
-**Hachi** (八 / 蜂, Japanese for "eight" and "bee") is a 60 FPS Ronin Cyberpunk Terminal User Interface (TUI) control center for ASUS laptops on Linux. Built in Rust with `ratatui`, `tachyonfx`, `tokio`, and `zbus`, it combines direct D-Bus hardware integration (`asusd` + `UPower`), native `/proc` & `/sys` telemetry, and non-blocking system CLI utilities (`asusctl`, `supergfxctl`, `wpctl`, `nmcli`, `bluetoothctl`, `tuned-adm`, `rfkill`, `upower`, `systemctl`) into a fluid multi-tab dashboard.
+**Hachi** (八 / 蜂, Japanese for "eight" and "bee") is a 60 FPS Ronin Cyberpunk Terminal User Interface (TUI) control center for ASUS laptops on Linux. Built in Rust with `ratatui`, `tachyonfx`, `tokio`, and `zbus`, it combines direct D-Bus hardware integration (`asusd` + `UPower`), native `/proc` & `/sys` telemetry, and non-blocking system CLI utilities (`asusctl`, `supergfxctl`, `wpctl`, `nmcli`, `bluetoothctl`, `tuned-adm`, `rfkill`, `upower`, `systemctl`, `fastfetch`, `df`, `journalctl`, `ss`, `ip`, `ping`, `dnf` / `checkupdates` / `apt` / `flatpak`) into a fluid multi-tab dashboard.
 
 ## Features
 
@@ -29,6 +29,7 @@
 | **Media & Net** | `3` | **PipeWire Audio Deck** (`wpctl`) with animated spectrum bars, output/mic volume, mute & default sink switching; **Wi-Fi Manager** (`nmcli`) with live RX sparkline, signal bars, rescan (`R`), and connect; **Bluetooth & RFKill** (`bluetoothctl` / `rfkill`) power & device connection toggle |
 | **System** | `4` | High-res Braille `Canvas` **CPU% + Temp°C** live plot, per-core bars, **Memory/Swap & Net RX/TX** sparklines, **Systemd Service Monitor** (`systemctl`), **CLI Backend Matrix**, and Quick Actions |
 | **Processes** | `5` | Full `btop`-grade live `/proc` process monitor: flat & hierarchical **Tree View** (`e`) with subtree rollup (`A`), live substring/`!negation` filter (`/` or `f`), clickable 7-column sorting, **Per-Core CPU% & Memory%** toggles (`c` / `M`), **Process Inspector** (`Enter`) with 60-sample Braille CPU/Mem graph, disk I/O, FDs, OOM & context switches, plus interactive **POSIX Signal Picker** (`t` / `K` / `s`) and **Nice / IONice Editor** (`n`) |
+| **Toolbox** | `6` | **`fastfetch` System Info** with small distro logo & `/proc` fallback + on-demand **Package Update Checker** (`u` via `dnf` / `checkupdates` / `apt` / `flatpak`), **Storage Usage** bars (`df` deduplicated across subvolumes), **System Health** (`systemctl --failed` + `journalctl` errors/warnings toggle `e`), and **Network Diagnostics** (default gateway, `ip -br addr`, LAN+WAN `ping` test `p`, and `ss -tulnp` listening sockets) |
 
 ## Installation
 
@@ -36,7 +37,7 @@
 
 - **Rust** (1.75+) — Install via [rustup](https://rustup.rs/)
 - **asusd** (`asusctl`) — ASUS Linux daemon ([asus-linux.org](https://asus-linux.org/))
-- Optional CLI utilities detected automatically on `PATH`: `supergfxctl`, `wpctl`, `nmcli`, `bluetoothctl`, `tuned-adm`, `rfkill`, `upower`, `systemctl`, `brightnessctl`
+- Optional CLI utilities detected automatically on `PATH`: `supergfxctl`, `wpctl`, `nmcli`, `bluetoothctl`, `tuned-adm`, `rfkill`, `upower`, `systemctl`, `brightnessctl`, `fastfetch`, `df`, `journalctl`, `ss`, `ip`, `ping`, `dnf`, `checkupdates`, `apt`, `flatpak`
 
 ### Build from Source
 
@@ -55,7 +56,7 @@ cargo build --release
 
 | Key | Action |
 | --- | --- |
-| `1` – `5` / `[` `]` | Switch tabs (Overview / Hardware / Media & Net / System / Processes) |
+| `1` – `6` / `[` `]` | Switch tabs (Overview / Hardware / Media & Net / System / Processes / Toolbox) |
 | `Tab` / `Shift+Tab` / `H` / `L` | Cycle panels within the current tab |
 | `j` / `k` / `↑` / `↓` | Navigate options or scroll lists |
 | `←` / `→` / `h` / `l` | Adjust sliders, volume, brightness, or curve points |
@@ -74,6 +75,9 @@ cargo build --release
 | `←` `→` / `r` / `c` / `M` / `u` (Processes) | Sort column / reverse / Per-Core CPU% / Mem% / Mine-only |
 | `Enter` / `p` / `F` (Processes) | Toggle Detailed Inspector / Pause sampling / Follow PID |
 | `t` / `K` / `s` / `n` (Processes) | Send SIGTERM / SIGKILL / Signal Picker / Nice & IONice editor |
+| `Enter` / `u` / `p` (Toolbox) | Re-run `fastfetch` (Info panel) / Check package updates / LAN + WAN ping test |
+| `e` (Toolbox Health) | Toggle journal filter (`errors` ↔ `warnings+errors`) |
+| `j` / `k` / `PgUp` / `PgDn` / `g` / `G` (Toolbox) | Scroll focused panel list |
 | `?` / `Esc` | Toggle Help / Cancel edit or close modal |
 | `q` / `Ctrl+C` | Quit |
 
@@ -87,6 +91,7 @@ src/
 ├── telemetry.rs         # Async /proc & /sys poller (CPU, per-core, mem, hwmon, battery, net)
 ├── processes.rs         # Pure-Rust /proc process scanner, tree/sort/filter engine & kill/renice/ionice actor
 ├── cli_tools.rs         # Async CLI integration actor (supergfxctl, wpctl, nmcli, bluetoothctl, tuned-adm, rfkill, systemctl)
+├── toolbox.rs           # Async Toolbox diagnostics actor (fastfetch, df, journalctl, ss, ip, ping, dnf/pacman/apt/flatpak)
 ├── error.rs             # Typed application error definitions
 ├── tests.rs             # Unit, parser, and ratatui TestBackend render tests
 └── ui/
@@ -99,7 +104,8 @@ src/
     ├── views_hardware.rs    # Tab 2: Backlight, GPU, CPU/Tuned & Sensor Matrix
     ├── views_media_net.rs   # Tab 3: PipeWire Audio + EQ, Wi-Fi & Bluetooth/RFKill
     ├── views_system.rs      # Tab 4: Braille Telemetry Canvas, Sparklines, Services & CLI Matrix
-    └── views_processes.rs   # Tab 5: btop-grade Process Table, Tree, Inspector & Signal/Priority Modals
+    ├── views_processes.rs   # Tab 5: btop-grade Process Table, Tree, Inspector & Signal/Priority Modals
+    └── views_toolbox.rs     # Tab 6: fastfetch System Info, Storage, systemd+journal Health & Net Diagnostics
 ```
 
 ## License

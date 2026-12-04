@@ -14,6 +14,9 @@ use crate::ui::effects::AmbientMode;
 use crate::ui::header_art::{bee_badge, render_animated_header_logo};
 use crate::ui::theme::ThemePalette;
 
+/// Number of primary navigation tabs
+pub const TAB_COUNT: usize = 6;
+
 /// Primary navigation tabs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
@@ -23,16 +26,18 @@ pub enum ActiveTab {
     MediaNet,
     System,
     Processes,
+    Toolbox,
 }
 
 impl ActiveTab {
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; TAB_COUNT] {
         [
             Self::Overview,
             Self::Hardware,
             Self::MediaNet,
             Self::System,
             Self::Processes,
+            Self::Toolbox,
         ]
     }
 
@@ -43,6 +48,7 @@ impl ActiveTab {
             Self::MediaNet => 2,
             Self::System => 3,
             Self::Processes => 4,
+            Self::Toolbox => 5,
         }
     }
 
@@ -53,16 +59,17 @@ impl ActiveTab {
             2 => Self::MediaNet,
             3 => Self::System,
             4 => Self::Processes,
+            5 => Self::Toolbox,
             _ => Self::Overview,
         }
     }
 
     pub fn next(self) -> Self {
-        Self::from_index((self.index() + 1) % 5)
+        Self::from_index((self.index() + 1) % TAB_COUNT)
     }
 
     pub fn prev(self) -> Self {
-        Self::from_index((self.index() + 4) % 5)
+        Self::from_index((self.index() + TAB_COUNT - 1) % TAB_COUNT)
     }
 
     pub fn label(self) -> &'static str {
@@ -72,6 +79,7 @@ impl ActiveTab {
             Self::MediaNet => "Media & Net",
             Self::System => "System",
             Self::Processes => "Processes",
+            Self::Toolbox => "Toolbox",
         }
     }
 
@@ -82,6 +90,7 @@ impl ActiveTab {
             Self::MediaNet => "Net",
             Self::System => "Sys",
             Self::Processes => "Proc",
+            Self::Toolbox => "Tool",
         }
     }
 
@@ -92,6 +101,7 @@ impl ActiveTab {
             Self::MediaNet => "󰕾",
             Self::System => "󰨇",
             Self::Processes => "󰒓",
+            Self::Toolbox => "󰦬",
         }
     }
 }
@@ -123,7 +133,7 @@ impl FanCurveTarget {
 /// Clickable layout areas populated during render for mouse interaction
 #[derive(Debug, Clone, Default)]
 pub struct LayoutHitboxes {
-    pub tab_rects: [Rect; 5],
+    pub tab_rects: [Rect; TAB_COUNT],
     pub panel_rects: Vec<Rect>,
     pub header_area: Rect,
     pub content_area: Rect,
@@ -288,6 +298,36 @@ pub const COMMANDS: &[CommandEntry] = &[
         label: "Processes: Filter Processes",
         hint: "Search PID/Name/Cmd/!Neg",
     },
+    CommandEntry {
+        id: "tab_toolbox",
+        category: "TOOLS",
+        label: "Open Toolbox (fastfetch & diagnostics)",
+        hint: "Switch to Tab 6",
+    },
+    CommandEntry {
+        id: "fastfetch_refresh",
+        category: "TOOLS",
+        label: "Re-run fastfetch",
+        hint: "System info snapshot",
+    },
+    CommandEntry {
+        id: "updates_check",
+        category: "TOOLS",
+        label: "Check for Package Updates",
+        hint: "dnf / pacman / apt / flatpak",
+    },
+    CommandEntry {
+        id: "net_ping",
+        category: "NET",
+        label: "Network Ping Test (LAN + WAN)",
+        hint: "ping gateway & 1.1.1.1",
+    },
+    CommandEntry {
+        id: "journal_toggle",
+        category: "TOOLS",
+        label: "Health: Toggle Journal Warnings",
+        hint: "errors <-> warnings+errors",
+    },
 ];
 
 /// Case-insensitive fuzzy/subsequence + substring filter for Command Palette
@@ -403,7 +443,7 @@ pub fn render_panel_block(
 }
 
 // =============================================================================
-// Persistent Header + Interactive 4-Tab Bar + Live Mini HUD
+// Persistent Header + Interactive 6-Tab Bar + Live Mini HUD
 // =============================================================================
 
 pub struct HeaderBar<'a> {
@@ -418,7 +458,7 @@ pub struct HeaderBar<'a> {
 }
 
 impl HeaderBar<'_> {
-    pub fn render_with_hitboxes(self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; 5]) {
+    pub fn render_with_hitboxes(self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; TAB_COUNT]) {
         if area.width < 20 || area.height < 2 {
             return;
         }
@@ -633,10 +673,10 @@ impl HeaderBar<'_> {
         }
     }
 
-    fn render_tabs(&self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; 5]) {
+    fn render_tabs(&self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; TAB_COUNT]) {
         buf.set_style(area, Style::default().bg(self.palette.surface));
 
-        let compact_tabs = area.width < 96;
+        let compact_tabs = area.width < 112;
         let gap = if compact_tabs { 1 } else { 2 };
         let mut x = area.x + if compact_tabs { 1 } else { 2 };
 
@@ -2013,7 +2053,7 @@ impl Widget for HelpPopup<'_> {
                 "Tabs & Navigation",
                 self.palette.highlight_style(),
             )),
-            Line::from("  1 - 5          Switch Tab directly"),
+            Line::from("  1 - 6          Switch Tab directly"),
             Line::from("  [ / ]          Previous / Next Tab"),
             Line::from("  Tab / S-Tab    Cycle panels in tab"),
             Line::from("  H / L          Previous / Next panel"),
@@ -2031,6 +2071,14 @@ impl Widget for HelpPopup<'_> {
             Line::from("  e / Space      Tree mode / Collapse node"),
             Line::from("  ← / → / r      Sort column / Reverse"),
             Line::from("  c / M / A / u  Core%, Mem%, Aggr, Mine"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Tab 6: Toolbox",
+                self.palette.highlight_style(),
+            )),
+            Line::from("  Enter / u / p  Fastfetch, Updates, Ping"),
+            Line::from("  e (Health)     Errors <-> Warnings"),
+            Line::from("  j/k PgUp/PgDn  Scroll focused list"),
         ];
 
         let right_text = vec![
