@@ -14,7 +14,7 @@ use crate::cli_tools::ToolsState;
 use crate::daemon::HardwareState;
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
-    draw_smooth_bar, format_rate_kbs, format_uptime, pulse_color, truncate_chars,
+    draw_divider, draw_smooth_bar, format_rate_kbs, format_uptime, pulse_color, truncate_chars,
 };
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::render_panel_block;
@@ -52,16 +52,19 @@ pub fn render_system_view(area: Rect, buf: &mut Buffer, props: &SystemViewProps<
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .spacing(if area.height >= 16 { 1 } else { 0 })
         .split(area);
 
     let top_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .spacing(if area.width >= 60 { 1 } else { 0 })
         .split(rows[0]);
 
     let bot_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .spacing(if area.width >= 60 { 1 } else { 0 })
         .split(rows[1]);
 
     render_cpu_canvas_panel(top_cols[0], buf, props, props.focused_panel == 0);
@@ -139,6 +142,8 @@ fn render_cpu_canvas_panel(
     ]);
     buf.set_line(chunks[0].x, chunks[0].y, &hdr, chunks[0].width);
 
+    let panel_bg = props.palette.panel_bg(focused, false);
+
     // High-res Braille line plot of CPU% + Temp°C
     let canvas_area = chunks[1];
     if canvas_area.height >= 3 && canvas_area.width >= 10 {
@@ -146,10 +151,9 @@ fn render_cpu_canvas_panel(
         let temp_pts: Vec<f32> = props.history.temp.iter().copied().collect();
         let cpu_col = props.palette.primary;
         let temp_col = props.palette.secondary;
-        let bg = props.palette.surface;
 
         Canvas::default()
-            .background_color(bg)
+            .background_color(panel_bg)
             .marker(Marker::Braille)
             .x_bounds([0.0, 90.0])
             .y_bounds([0.0, 100.0])
@@ -214,7 +218,7 @@ fn render_cpu_canvas_panel(
                     props.palette.primary,
                     props.palette.secondary,
                     props.palette.text_dim,
-                    props.palette.surface,
+                    panel_bg,
                     None,
                 );
             }
@@ -265,6 +269,7 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
     ]);
     buf.set_line(chunks[0].x, chunks[0].y, &ram_line, chunks[0].width);
 
+    let panel_bg = props.palette.panel_bg(focused, false);
     if chunks[1].width > 4 {
         draw_smooth_bar(
             buf,
@@ -278,7 +283,7 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
             props.palette.primary,
             props.palette.warning,
             props.palette.text_dim,
-            props.palette.surface,
+            panel_bg,
             None,
         );
     }
@@ -396,11 +401,16 @@ fn render_daemons_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
         }
     }
 
-    let svc_start = inner.y + 3;
+    let (hdr_y, svc_start) = if inner.height >= 10 {
+        draw_divider(buf, inner, inner.y + 2, props.palette);
+        (inner.y + 3, inner.y + 4)
+    } else {
+        (inner.y + 2, inner.y + 3)
+    };
     if svc_start < inner.bottom() {
         buf.set_string(
             inner.x + 1,
-            svc_start - 1,
+            hdr_y,
             "Systemd Services:",
             props.palette.dim_style(),
         );
@@ -527,7 +537,13 @@ fn render_actions_matrix_panel(
     };
 
     // Actionable Quick Utilities
-    let act_start = inner.y + matrix_rows as u16 + 1;
+    let use_div = inner.height >= matrix_rows as u16 + SYSTEM_ACTIONS.len() as u16 + 2;
+    let act_start = if use_div {
+        draw_divider(buf, inner, inner.y + matrix_rows as u16, props.palette);
+        inner.y + matrix_rows as u16 + 2
+    } else {
+        inner.y + matrix_rows as u16 + 1
+    };
     if act_start < inner.bottom() {
         buf.set_string(
             inner.x + 1,
@@ -545,7 +561,7 @@ fn render_actions_matrix_panel(
             if is_sel && focused {
                 buf.set_style(
                     Rect::new(inner.x, y, inner.width, 1),
-                    Style::default().bg(props.palette.surface),
+                    Style::default().bg(props.palette.row_highlight_bg()),
                 );
             }
             let line = Line::from(vec![

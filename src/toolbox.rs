@@ -938,6 +938,7 @@ impl ToolboxHandle {
             avail: ToolAvailability::detect(),
             include_warnings: false,
             tick: 0,
+            last_live_fetch: None,
         };
         tokio::spawn(async move {
             actor.run().await;
@@ -987,6 +988,7 @@ struct ToolboxActor {
     avail: ToolAvailability,
     include_warnings: bool,
     tick: u64,
+    last_live_fetch: Option<Instant>,
 }
 
 impl ToolboxActor {
@@ -1010,16 +1012,23 @@ impl ToolboxActor {
         let _ = self.update_tx.send(ToolboxUpdate::Net(net));
     }
 
-    async fn publish_live(&self) {
+    async fn publish_live(&mut self) {
         tokio::join!(
             self.publish_disks(),
             self.publish_health(),
             self.publish_net()
         );
+        self.last_live_fetch = Some(Instant::now());
     }
 
     async fn run(mut self) {
-        self.publish_sysinfo().await;
+        tokio::join!(
+            self.publish_sysinfo(),
+            self.publish_disks(),
+            self.publish_health(),
+            self.publish_net(),
+        );
+        self.last_live_fetch = Some(Instant::now());
 
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1036,6 +1045,7 @@ impl ToolboxActor {
                         if self.tick.is_multiple_of(3) {
                             self.publish_health().await;
                         }
+                        self.last_live_fetch = Some(Instant::now());
                         self.tick = self.tick.wrapping_add(1);
                     }
                 }
@@ -1045,7 +1055,11 @@ impl ToolboxActor {
                         ToolboxIntent::SetActive(active) => {
                             let became_active = active && !self.active;
                             self.active = active;
-                            if became_active {
+                            if became_active
+                                && self
+                                    .last_live_fetch
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                            {
                                 self.publish_live().await;
                             }
                         }

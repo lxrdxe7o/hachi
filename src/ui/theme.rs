@@ -218,6 +218,26 @@ impl ThemePalette {
             .add_modifier(Modifier::BOLD)
     }
 
+    pub fn panel_bg(self, focused: bool, editing: bool) -> Color {
+        if focused || editing {
+            self.surface_elevated
+        } else {
+            self.surface
+        }
+    }
+
+    pub fn border_subtle(self) -> Color {
+        lerp_rgb(self.surface, self.border, 0.58)
+    }
+
+    pub fn row_highlight_bg(self) -> Color {
+        lerp_rgb(self.surface_elevated, self.primary, 0.17)
+    }
+
+    pub fn divider_style(self) -> Style {
+        Style::default().fg(self.border_subtle())
+    }
+
     pub fn border_style(
         self,
         focused: bool,
@@ -229,18 +249,19 @@ impl ThemePalette {
             let color = if reduced_motion {
                 self.border_edit
             } else {
-                pulse_color(self.border_edit, Color::Rgb(255, 230, 240), phase_secs, 1.5)
+                pulse_color(self.border_edit, Color::Rgb(255, 235, 245), phase_secs, 1.1)
             };
             Style::default().fg(color).add_modifier(Modifier::BOLD)
         } else if focused {
+            let hi = lerp_rgb(self.border_focus, Color::Rgb(255, 255, 255), 0.20);
             let color = if reduced_motion {
                 self.border_focus
             } else {
-                pulse_color(self.border_focus, self.secondary, phase_secs, 0.45)
+                pulse_color(self.border_focus, hi, phase_secs, 0.35)
             };
             Style::default().fg(color).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(self.border)
+            Style::default().fg(self.border_subtle())
         }
     }
 

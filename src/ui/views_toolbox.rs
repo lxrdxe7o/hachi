@@ -6,7 +6,9 @@ use ratatui::{
 };
 
 use crate::toolbox::{NetDiagState, PingResult, ToolboxState};
-use crate::ui::animation::{draw_smooth_bar, pulse_color, truncate_chars};
+use crate::ui::animation::{
+    draw_divider, draw_scrollbar, draw_smooth_bar, pulse_color, truncate_chars,
+};
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::render_panel_block;
 
@@ -34,16 +36,20 @@ pub fn render_toolbox_view(
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .spacing(if area.height >= 16 { 1 } else { 0 })
         .split(area);
 
+    let col_gap = if area.width >= 60 { 1 } else { 0 };
     let top_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .spacing(col_gap)
         .split(rows[0]);
 
     let bot_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .spacing(col_gap)
         .split(rows[1]);
 
     render_sysinfo_panel(top_cols[0], buf, props, props.focused_panel == 0);
@@ -90,7 +96,14 @@ fn render_sysinfo_panel(
         return;
     }
 
-    let info_area = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1));
+    let show_div = inner.height >= 5;
+    let footer_h: u16 = if show_div { 2 } else { 1 };
+    let info_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(footer_h),
+    );
     let updates_y = inner.bottom().saturating_sub(1);
 
     let sys = &props.state.sysinfo;
@@ -122,7 +135,12 @@ fn render_sysinfo_panel(
             info_area.height,
         )
     } else {
-        info_area
+        Rect::new(
+            info_area.x + 1,
+            info_area.y,
+            info_area.width.saturating_sub(1),
+            info_area.height,
+        )
     };
 
     let mut y = rows_area.y;
@@ -145,26 +163,37 @@ fn render_sysinfo_panel(
             truncate_chars("Waiting for fastfetch…", rows_area.width as usize),
             props.palette.dim_style(),
         );
-    } else {
+    } else if y < rows_area.bottom() {
+        let avail_rows = rows_area.bottom().saturating_sub(y) as usize;
         let start = props.scroll[0].min(sys.rows.len().saturating_sub(1));
-        for (k, v) in sys.rows.iter().skip(start) {
+        let has_sb = sys.rows.len() > avail_rows;
+        let sb_rect = Rect::new(rows_area.x, y, rows_area.width, avail_rows as u16);
+        let row_w = rows_area.width.saturating_sub(if has_sb { 1 } else { 0 });
+
+        for (k, v) in sys.rows.iter().skip(start).take(avail_rows) {
             if y >= rows_area.bottom() {
                 break;
             }
             let key_txt = format!("{:<14} ", truncate_chars(k, 14));
-            let val_w = rows_area.width.saturating_sub(15) as usize;
+            let val_w = row_w.saturating_sub(15) as usize;
             let line = Line::from(vec![
                 Span::styled(key_txt, Style::default().fg(props.palette.primary)),
                 Span::styled(truncate_chars(v, val_w), props.palette.text_style()),
             ]);
-            buf.set_line(rows_area.x, y, &line, rows_area.width);
+            buf.set_line(rows_area.x, y, &line, row_w);
             y += 1;
+        }
+        if has_sb {
+            draw_scrollbar(buf, sb_rect, sys.rows.len(), avail_rows, start, props.palette);
         }
     }
 
+    if show_div && updates_y > inner.y {
+        draw_divider(buf, inner, updates_y - 1, props.palette);
+    }
     if updates_y >= inner.y && updates_y < inner.bottom() {
-        let line = build_updates_line(props, inner.width as usize);
-        buf.set_line(inner.x, updates_y, &line, inner.width);
+        let line = build_updates_line(props, inner.width.saturating_sub(1) as usize);
+        buf.set_line(inner.x + 1, updates_y, &line, inner.width.saturating_sub(1));
     }
 }
 
@@ -265,14 +294,22 @@ fn render_storage_panel(
         buf.set_string(
             inner.x + 1,
             inner.y,
-            truncate_chars("No filesystems (df unavailable)", inner.width.saturating_sub(2) as usize),
+            truncate_chars(
+                "No filesystems (df unavailable)",
+                inner.width.saturating_sub(2) as usize,
+            ),
             props.palette.dim_style(),
         );
         return;
     }
 
+    let panel_bg = props.palette.panel_bg(focused, false);
+    let visible_disks = (inner.height as usize / 2).max(1);
+    let has_sb = disks.len() > visible_disks;
+    let content_w = inner.width.saturating_sub(if has_sb { 1 } else { 0 });
     let start = props.scroll[1].min(disks.len().saturating_sub(1));
     let mut y = inner.y;
+
     for disk in disks.iter().skip(start) {
         if y >= inner.bottom() {
             break;
@@ -287,14 +324,21 @@ fn render_storage_panel(
 
         let used_gib = disk.used as f64 / (1024.0 * 1024.0 * 1024.0);
         let size_gib = disk.size as f64 / (1024.0 * 1024.0 * 1024.0);
-        let stats = format!(" {:.1}/{:.1}G {:>3}%", used_gib, size_gib, disk.pct);
+        let stats = format!("{:.1}/{:.1}G {:>3}% ", used_gib, size_gib, disk.pct);
         let stats_w = stats.chars().count();
         let fstype_str = format!(" ({})", disk.fstype);
-        let left_avail = (inner.width as usize).saturating_sub(stats_w + 1);
+        let left_avail = (content_w as usize).saturating_sub(stats_w + 2);
         let targets = disk.targets.join(" · ");
-        let target_w = left_avail.saturating_sub(fstype_str.chars().count());
-        let left_target = truncate_chars(&targets, target_w.max(4));
-        let show_fs = left_avail > left_target.chars().count() + fstype_str.chars().count();
+        let fs_w = fstype_str.chars().count();
+        let show_fs = left_avail > fs_w + 6;
+        let target_w = if show_fs {
+            left_avail.saturating_sub(fs_w)
+        } else {
+            left_avail
+        };
+        let left_target = truncate_chars(&targets, target_w.max(3));
+        let left_used = 1 + left_target.chars().count() + if show_fs { fs_w } else { 0 };
+        let gap = (content_w as usize).saturating_sub(left_used + stats_w);
 
         let mut spans = vec![Span::styled(
             format!(" {}", left_target),
@@ -303,25 +347,32 @@ fn render_storage_panel(
         if show_fs {
             spans.push(Span::styled(fstype_str, props.palette.dim_style()));
         }
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
         spans.push(Span::styled(
             stats,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
-        buf.set_line(inner.x, y, &Line::from(spans), inner.width);
+        buf.set_line(inner.x, y, &Line::from(spans), content_w);
 
-        if y + 1 < inner.bottom() && inner.width > 4 {
+        if y + 1 < inner.bottom() && content_w > 4 {
             draw_smooth_bar(
                 buf,
-                Rect::new(inner.x + 1, y + 1, inner.width.saturating_sub(2), 1),
+                Rect::new(inner.x + 1, y + 1, content_w.saturating_sub(2), 1),
                 (disk.pct as f32 / 100.0).clamp(0.0, 1.0),
                 color,
                 color,
                 props.palette.text_dim,
-                props.palette.surface,
+                panel_bg,
                 None,
             );
         }
         y += 2;
+    }
+
+    if has_sb {
+        draw_scrollbar(buf, inner, disks.len(), visible_disks, start, props.palette);
     }
 }
 
@@ -389,6 +440,11 @@ fn render_health_panel(
         y += 1;
     }
 
+    if inner.height >= 6 && y < inner.bottom().saturating_sub(2) {
+        draw_divider(buf, inner, y, props.palette);
+        y += 1;
+    }
+
     if y >= inner.bottom() {
         return;
     }
@@ -439,8 +495,13 @@ fn render_health_panel(
     } else {
         props.palette.danger
     };
+    let avail_rows = inner.bottom().saturating_sub(y) as usize;
     let start = props.scroll[2].min(health.journal.len().saturating_sub(1));
-    for entry in health.journal.iter().skip(start) {
+    let has_sb = health.journal.len() > avail_rows;
+    let sb_rect = Rect::new(inner.x, y, inner.width, avail_rows as u16);
+    let row_w = inner.width.saturating_sub(if has_sb { 1 } else { 0 });
+
+    for entry in health.journal.iter().skip(start).take(avail_rows) {
         if y >= inner.bottom() {
             break;
         }
@@ -451,7 +512,7 @@ fn render_health_panel(
             format!("{}: ", truncate_chars(&entry.ident, 18))
         };
         let used_w = time_s.chars().count() + ident_s.chars().count();
-        let msg_w = (inner.width as usize).saturating_sub(used_w);
+        let msg_w = (row_w as usize).saturating_sub(used_w);
 
         let mut spans = vec![Span::styled(time_s, props.palette.dim_style())];
         if !ident_s.is_empty() {
@@ -464,8 +525,19 @@ fn render_health_panel(
             truncate_chars(&entry.message, msg_w),
             Style::default().fg(msg_color),
         ));
-        buf.set_line(inner.x, y, &Line::from(spans), inner.width);
+        buf.set_line(inner.x, y, &Line::from(spans), row_w);
         y += 1;
+    }
+
+    if has_sb {
+        draw_scrollbar(
+            buf,
+            sb_rect,
+            health.journal.len(),
+            avail_rows,
+            start,
+            props.palette,
+        );
     }
 }
 
@@ -536,9 +608,9 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
         } else {
             props.palette.text_dim
         };
-        let name_col = format!(" {:<8} ", truncate_chars(&iface.name, 8));
+        let name_col = format!(" {:<7} ", truncate_chars(&iface.name, 7));
         let state_col_s = format!("{:<4} ", truncate_chars(&iface.state, 4));
-        let addrs_w = (inner.width as usize).saturating_sub(15);
+        let addrs_w = (inner.width as usize).saturating_sub(14);
         let addrs_str = if iface.addrs.is_empty() {
             "-".to_string()
         } else {
@@ -565,15 +637,21 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
     buf.set_line(inner.x, y, &ping_line, inner.width);
     y += 1;
 
+    if inner.height >= 8 && y < inner.bottom().saturating_sub(2) {
+        draw_divider(buf, inner, y, props.palette);
+        y += 1;
+    }
+
     if y >= inner.bottom() {
         return;
     }
 
     // Listening sockets header + rows
+    let hdr_txt = format!(" Listening (ss -tulnp) · {}", net.sockets.len());
     buf.set_string(
         inner.x,
         y,
-        truncate_chars(" Listening (ss -tulnp)", inner.width as usize),
+        truncate_chars(&hdr_txt, inner.width as usize),
         props.palette.dim_style(),
     );
     y += 1;
@@ -592,9 +670,14 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
         return;
     }
 
-    let addr_col_w = if inner.width >= 44 { 24 } else { 15 };
+    let avail_rows = inner.bottom().saturating_sub(y) as usize;
+    let has_sb = net.sockets.len() > avail_rows;
+    let sb_rect = Rect::new(inner.x, y, inner.width, avail_rows as u16);
+    let row_w = inner.width.saturating_sub(if has_sb { 1 } else { 0 });
+
+    let addr_col_w = if row_w >= 44 { 24 } else { 15 };
     let start = props.scroll[3].min(net.sockets.len().saturating_sub(1));
-    for sock in net.sockets.iter().skip(start) {
+    for sock in net.sockets.iter().skip(start).take(avail_rows) {
         if y >= inner.bottom() {
             break;
         }
@@ -606,7 +689,7 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
             (Some(p), None) => p.clone(),
             _ => "-".to_string(),
         };
-        let proc_w = (inner.width as usize).saturating_sub(6 + addr_col_w + 1);
+        let proc_w = (row_w as usize).saturating_sub(6 + addr_col_w + 1);
         let line = Line::from(vec![
             Span::styled(
                 proto_col,
@@ -622,8 +705,19 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
                 props.palette.dim_style(),
             ),
         ]);
-        buf.set_line(inner.x, y, &line, inner.width);
+        buf.set_line(inner.x, y, &line, row_w);
         y += 1;
+    }
+
+    if has_sb {
+        draw_scrollbar(
+            buf,
+            sb_rect,
+            net.sockets.len(),
+            avail_rows,
+            start,
+            props.palette,
+        );
     }
 }
 

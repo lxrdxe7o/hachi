@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind},
+    event::{
+        DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind, MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -85,6 +87,24 @@ async fn main() -> Result<()> {
     result
 }
 
+fn draw_frame(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    last_tick: &mut Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let delta = now.duration_since(*last_tick);
+    *last_tick = now;
+
+    app.process_updates();
+    app.tick(delta);
+
+    terminal.draw(|frame| {
+        app.render_with_delta(frame, delta);
+    })?;
+    Ok(())
+}
+
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -97,17 +117,7 @@ async fn run_app(
     loop {
         tokio::select! {
             _ = frame_timer.tick() => {
-                let now = Instant::now();
-                let delta = now.duration_since(last_tick);
-                last_tick = now;
-
-                app.process_updates();
-                app.tick(delta);
-
-                terminal.draw(|frame| {
-                    app.render_with_delta(frame, delta);
-                })?;
-
+                draw_frame(terminal, app, &mut last_tick)?;
                 if app.should_quit {
                     break;
                 }
@@ -119,12 +129,21 @@ async fn run_app(
                         if app.should_quit {
                             break;
                         }
+                        draw_frame(terminal, app, &mut last_tick)?;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
+                        let is_move = matches!(mouse.kind, MouseEventKind::Moved);
                         app.handle_mouse(mouse);
+                        if app.should_quit {
+                            break;
+                        }
+                        if !is_move {
+                            draw_frame(terminal, app, &mut last_tick)?;
+                        }
                     }
                     Some(Ok(Event::Resize(width, height))) => {
                         app.resize(width, height);
+                        draw_frame(terminal, app, &mut last_tick)?;
                     }
                     Some(Err(_)) | None => break,
                     _ => {}

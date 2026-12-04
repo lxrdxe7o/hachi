@@ -235,13 +235,16 @@ pub enum ToolIntent {
 /// Non-blocking state updates sent back to UI.
 #[derive(Debug, Clone)]
 pub enum ToolUpdate {
+    Availability(ToolAvailability),
     FullRefresh(Box<ToolsState>),
     AudioUpdated(AudioState),
     WifiUpdated(WifiState),
     BluetoothUpdated(BluetoothState),
+    RfkillUpdated(Vec<RfkillDevice>),
     GpuUpdated(GpuState),
     TunedUpdated(TunedState),
     ServicesUpdated(Vec<ServiceStatus>),
+    UpowerUpdated(Option<UpowerBatteryInfo>),
     Toast { message: String, is_error: bool },
 }
 
@@ -602,6 +605,24 @@ async fn run_tool(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<String,
     }
 }
 
+async fn check_unit(unit: &'static str, user_unit: bool) -> ServiceStatus {
+    let res = if user_unit {
+        run_tool("systemctl", &["--user", "is-active", unit], 2).await
+    } else {
+        run_tool("systemctl", &["is-active", unit], 2).await
+    };
+    let state_text = match res {
+        Ok(s) => s.trim().to_string(),
+        Err(s) => s.lines().next().unwrap_or("inactive").trim().to_string(),
+    };
+    ServiceStatus {
+        name: unit.to_string(),
+        active: state_text == "active",
+        state_text,
+        user_unit,
+    }
+}
+
 pub struct CliToolsHandle {
     intent_tx: mpsc::Sender<ToolIntent>,
     update_rx: broadcast::Receiver<ToolUpdate>,
@@ -637,7 +658,13 @@ impl CliToolsHandle {
     }
 
     pub fn try_recv(&mut self) -> Option<ToolUpdate> {
-        self.update_rx.try_recv().ok()
+        loop {
+            match self.update_rx.try_recv() {
+                Ok(u) => return Some(u),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
     }
 
     pub fn shutdown(&self) {
@@ -727,31 +754,44 @@ impl CliToolsActor {
     }
 
     async fn refresh_all(&self) {
-        let (gpu, audio, wifi, bluetooth, rfkill, tuned, services, upower_extra) = tokio::join!(
-            self.fetch_gpu(),
-            self.fetch_audio(),
-            self.fetch_wifi(),
-            self.fetch_bluetooth(),
-            self.fetch_rfkill(),
-            self.fetch_tuned(),
-            self.fetch_services(),
-            self.fetch_upower_battery(),
-        );
-
-        let state = ToolsState {
-            available: self.avail.clone(),
-            gpu,
-            audio,
-            wifi,
-            bluetooth,
-            rfkill,
-            tuned,
-            services,
-            upower_extra,
-        };
         let _ = self
             .update_tx
-            .send(ToolUpdate::FullRefresh(Box::new(state)));
+            .send(ToolUpdate::Availability(self.avail.clone()));
+
+        let _ = tokio::join!(
+            async {
+                let v = self.fetch_gpu().await;
+                let _ = self.update_tx.send(ToolUpdate::GpuUpdated(v));
+            },
+            async {
+                let v = self.fetch_audio().await;
+                let _ = self.update_tx.send(ToolUpdate::AudioUpdated(v));
+            },
+            async {
+                let v = self.fetch_wifi().await;
+                let _ = self.update_tx.send(ToolUpdate::WifiUpdated(v));
+            },
+            async {
+                let v = self.fetch_bluetooth().await;
+                let _ = self.update_tx.send(ToolUpdate::BluetoothUpdated(v));
+            },
+            async {
+                let v = self.fetch_rfkill().await;
+                let _ = self.update_tx.send(ToolUpdate::RfkillUpdated(v));
+            },
+            async {
+                let v = self.fetch_tuned().await;
+                let _ = self.update_tx.send(ToolUpdate::TunedUpdated(v));
+            },
+            async {
+                let v = self.fetch_services().await;
+                let _ = self.update_tx.send(ToolUpdate::ServicesUpdated(v));
+            },
+            async {
+                let v = self.fetch_upower_battery().await;
+                let _ = self.update_tx.send(ToolUpdate::UpowerUpdated(v));
+            },
+        );
     }
 
     async fn fetch_gpu(&self) -> GpuState {
@@ -949,35 +989,15 @@ impl CliToolsActor {
         if !self.avail.systemctl {
             return Vec::new();
         }
-        let system_units = ["asusd", "supergfxd", "tuned", "NetworkManager", "bluetooth"];
-        let mut results = Vec::new();
-
-        for unit in system_units {
-            let state_text = match run_tool("systemctl", &["is-active", unit], 2).await {
-                Ok(s) => s.trim().to_string(),
-                Err(s) => s.lines().next().unwrap_or("inactive").trim().to_string(),
-            };
-            results.push(ServiceStatus {
-                name: unit.to_string(),
-                active: state_text == "active",
-                state_text,
-                user_unit: false,
-            });
-        }
-
-        let pipewire_state =
-            match run_tool("systemctl", &["--user", "is-active", "pipewire"], 2).await {
-                Ok(s) => s.trim().to_string(),
-                Err(s) => s.lines().next().unwrap_or("inactive").trim().to_string(),
-            };
-        results.push(ServiceStatus {
-            name: "pipewire".into(),
-            active: pipewire_state == "active",
-            state_text: pipewire_state,
-            user_unit: true,
-        });
-
-        results
+        let (u0, u1, u2, u3, u4, u5) = tokio::join!(
+            check_unit("asusd", false),
+            check_unit("supergfxd", false),
+            check_unit("tuned", false),
+            check_unit("NetworkManager", false),
+            check_unit("bluetooth", false),
+            check_unit("pipewire", true),
+        );
+        vec![u0, u1, u2, u3, u4, u5]
     }
 
     async fn fetch_upower_battery(&self) -> Option<UpowerBatteryInfo> {

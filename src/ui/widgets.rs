@@ -397,37 +397,45 @@ pub fn render_panel_block(
         return Rect::ZERO;
     }
 
-    let bg_color = if focused || editing {
-        palette.surface_elevated
-    } else {
-        palette.surface
-    };
+    let bg_color = palette.panel_bg(focused, editing);
 
     buf.set_style(area, Style::default().bg(bg_color));
 
     let border_style = palette.border_style(focused, editing, phase_secs, reduced_motion);
-    let border_type = if focused || editing {
-        BorderType::Thick
+    let border_type = if editing {
+        BorderType::Double
     } else {
         BorderType::Rounded
     };
 
-    let title_style = if editing {
-        Style::default()
-            .fg(palette.secondary)
-            .add_modifier(Modifier::BOLD)
+    let (title_prefix, title_style) = if editing {
+        (
+            "✎ ",
+            Style::default()
+                .fg(palette.secondary)
+                .add_modifier(Modifier::BOLD),
+        )
     } else if focused {
-        Style::default()
-            .fg(palette.primary)
-            .add_modifier(Modifier::BOLD)
+        (
+            "▸ ",
+            Style::default()
+                .fg(palette.primary)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
-        Style::default()
-            .fg(palette.text_dim)
-            .add_modifier(Modifier::BOLD)
+        (
+            "",
+            Style::default()
+                .fg(palette.text_dim)
+                .add_modifier(Modifier::BOLD),
+        )
     };
 
     let mut block = Block::default()
-        .title(Span::styled(format!(" {} ", title), title_style))
+        .title(Span::styled(
+            format!(" {}{} ", title_prefix, title),
+            title_style,
+        ))
         .borders(Borders::ALL)
         .border_type(border_type)
         .border_style(border_style)
@@ -501,6 +509,38 @@ impl HeaderBar<'_> {
                 &logo,
                 top_area.width.saturating_sub(4),
             );
+            if top_area.width >= 46 {
+                let temp_txt = self
+                    .telemetry
+                    .cpu_temp_c
+                    .map(|t| format!("{:.0}°C", t))
+                    .unwrap_or_else(|| "--°C".into());
+                let bat_pct = if self.telemetry.battery.present {
+                    self.telemetry.battery.capacity_pct
+                } else {
+                    self.hardware.charge_limit
+                };
+                let right_hud = Line::from(vec![
+                    Span::styled("CPU ", self.palette.dim_style()),
+                    Span::styled(
+                        temp_txt,
+                        Style::default().fg(self
+                            .palette
+                            .temp_color(self.telemetry.cpu_temp_c.unwrap_or(50.0))),
+                    ),
+                    Span::styled(" │ ", self.palette.divider_style()),
+                    Span::styled("BAT ", self.palette.dim_style()),
+                    Span::styled(
+                        format!("{}% ", bat_pct),
+                        Style::default().fg(self.palette.success),
+                    ),
+                ]);
+                let rw = right_hud.width() as u16;
+                if top_area.width > rw + 24 {
+                    let rx = top_area.right().saturating_sub(rw + 1);
+                    buf.set_line(rx, logo_y, &right_hud, rw);
+                }
+            }
         } else {
             // Left: Big animated HACHI logo with breathing padding on all sides
             let pad_left = 4u16;
@@ -525,7 +565,7 @@ impl HeaderBar<'_> {
             }
         }
 
-        // Bottom row: 4 interactive tab buttons + animated shimmer underline
+        // Bottom row: 6 interactive tab buttons
         self.render_tabs(tab_area, buf, tab_rects);
     }
 
@@ -579,19 +619,20 @@ impl HeaderBar<'_> {
             let line1 = Line::from(vec![
                 Span::styled("CPU ", self.palette.dim_style()),
                 Span::styled(
-                    format!("{:.0}%", self.telemetry.cpu_usage_pct),
+                    format!("{:>3.0}%", self.telemetry.cpu_usage_pct),
                     self.palette.text_style().add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" · ", self.palette.dim_style()),
                 Span::styled(
                     if temp_c > 0.0 {
-                        format!("{:.0}°C", temp_c)
+                        format!("{:>3.0}°C", temp_c)
                     } else {
-                        "--°C".into()
+                        " --°C".into()
                     },
                     Style::default().fg(temp_color).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("   FAN ", self.palette.dim_style()),
+                Span::styled(" │ ", self.palette.divider_style()),
+                Span::styled("FAN ", self.palette.dim_style()),
                 Span::styled(
                     format!("{} {} RPM", rotor, self.telemetry.primary_fan_rpm),
                     Style::default().fg(rpm_color).add_modifier(Modifier::BOLD),
@@ -612,7 +653,7 @@ impl HeaderBar<'_> {
             let vol_str = if !self.tools.available.wpctl {
                 "N/A".into()
             } else if self.tools.audio.sink_muted {
-                "MUTED".into()
+                "MUTE".into()
             } else {
                 format!("{}%", self.tools.audio.sink_volume)
             };
@@ -627,15 +668,20 @@ impl HeaderBar<'_> {
             let line2 = Line::from(vec![
                 Span::styled("PWR ", self.palette.dim_style()),
                 Span::styled(
-                    format!("{}% ", bat_pct),
+                    format!("{:>3}% ", bat_pct),
                     Style::default()
                         .fg(self.palette.success)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(ac_badge, Style::default().fg(self.palette.accent)),
-                Span::styled("   VOL ", self.palette.dim_style()),
-                Span::styled(vol_str, self.palette.text_style()),
-                Span::styled("   NET ", self.palette.dim_style()),
+                Span::styled(
+                    format!("{:<3}", ac_badge),
+                    Style::default().fg(self.palette.accent),
+                ),
+                Span::styled(" │ ", self.palette.divider_style()),
+                Span::styled("VOL ", self.palette.dim_style()),
+                Span::styled(format!("{:<4}", vol_str), self.palette.text_style()),
+                Span::styled(" │ ", self.palette.divider_style()),
+                Span::styled("NET ", self.palette.dim_style()),
                 Span::styled(
                     truncate_chars(ssid, 16),
                     Style::default().fg(self.palette.primary),
@@ -662,8 +708,9 @@ impl HeaderBar<'_> {
             };
             let line3 = Line::from(vec![
                 Span::styled("RAM ", self.palette.dim_style()),
-                Span::styled(mem_txt, self.palette.text_style()),
-                Span::styled("   TUNED ", self.palette.dim_style()),
+                Span::styled(format!("{:<11}", mem_txt), self.palette.text_style()),
+                Span::styled(" │ ", self.palette.divider_style()),
+                Span::styled("TUNED ", self.palette.dim_style()),
                 Span::styled(
                     truncate_chars(tuned_txt, 22),
                     Style::default().fg(self.palette.secondary),
@@ -677,17 +724,27 @@ impl HeaderBar<'_> {
         buf.set_style(area, Style::default().bg(self.palette.surface));
 
         let compact_tabs = area.width < 112;
-        let gap = if compact_tabs { 1 } else { 2 };
         let mut x = area.x + if compact_tabs { 1 } else { 2 };
 
         for (idx, tab) in ActiveTab::all().iter().enumerate() {
+            if idx > 0 {
+                if x < area.right() {
+                    buf.set_string(x, area.y, "│", self.palette.divider_style());
+                    x += 1;
+                } else {
+                    tab_rects[idx] = Rect::ZERO;
+                    continue;
+                }
+            }
+
             let is_active = *tab == self.active_tab;
-            let text = if compact_tabs {
-                format!(" [{}]{} ", idx + 1, tab.short_label())
+            let num_txt = format!(" {}", idx + 1);
+            let label_txt = if compact_tabs {
+                format!(" {} ", tab.short_label())
             } else {
-                format!(" [{}] {} {} ", idx + 1, tab.icon(), tab.label())
+                format!(" {} {} ", tab.icon(), tab.label())
             };
-            let w = text.chars().count() as u16;
+            let w = (num_txt.chars().count() + label_txt.chars().count()) as u16;
             if x >= area.right() {
                 tab_rects[idx] = Rect::ZERO;
                 continue;
@@ -696,45 +753,67 @@ impl HeaderBar<'_> {
             let rect = Rect::new(x, area.y, avail_w, 1);
             tab_rects[idx] = rect;
 
-            let style = if is_active {
+            if is_active {
                 let bg = if self.reduced_motion {
                     self.palette.primary
                 } else {
                     pulse_color(
                         self.palette.primary,
-                        lerp_rgb(self.palette.primary, self.palette.secondary, 0.35),
+                        lerp_rgb(self.palette.primary, Color::Rgb(255, 255, 255), 0.12),
                         self.phase_secs,
-                        0.5,
+                        0.35,
                     )
                 };
-                Style::default()
-                    .fg(self.palette.bg)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD)
+                let full_text = format!("{}{}", num_txt, label_txt);
+                buf.set_string(
+                    x,
+                    area.y,
+                    truncate_chars(&full_text, avail_w as usize),
+                    Style::default()
+                        .fg(self.palette.bg)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                );
             } else {
-                Style::default()
-                    .fg(self.palette.text_dim)
-                    .bg(self.palette.surface)
-            };
-
-            let clipped = truncate_chars(&text, avail_w as usize);
-            buf.set_string(x, area.y, &clipped, style);
-            x += avail_w + gap;
+                let line = Line::from(vec![
+                    Span::styled(
+                        num_txt,
+                        Style::default()
+                            .fg(self.palette.accent)
+                            .bg(self.palette.surface),
+                    ),
+                    Span::styled(
+                        label_txt,
+                        Style::default()
+                            .fg(self.palette.text_dim)
+                            .bg(self.palette.surface),
+                    ),
+                ]);
+                buf.set_line(x, area.y, &line, avail_w);
+            }
+            x += avail_w;
         }
 
         // Right-aligned quick command hint
-        let hint = " [:] Command Palette ";
-        let hint_w = hint.chars().count() as u16;
-        if area.width > x - area.x + hint_w + 2 {
+        let hint_w = 11u16;
+        if area.right() > x + hint_w + 1 {
             let hx = area.right().saturating_sub(hint_w + 1);
-            buf.set_string(
-                hx,
-                area.y,
-                hint,
-                Style::default()
-                    .fg(self.palette.accent)
-                    .bg(self.palette.surface),
-            );
+            let p_line = Line::from(vec![
+                Span::styled(
+                    " : ",
+                    Style::default()
+                        .fg(self.palette.accent)
+                        .bg(self.palette.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Palette ",
+                    Style::default()
+                        .fg(self.palette.text_dim)
+                        .bg(self.palette.surface),
+                ),
+            ]);
+            buf.set_line(hx, area.y, &p_line, hint_w);
         }
     }
 }
@@ -1151,6 +1230,7 @@ impl Widget for BatteryKatana<'_> {
                 None
             };
             let fill_ratio = (self.charge_anim / 100.0).clamp(0.0, 1.0);
+            let bar_bg = self.palette.panel_bg(self.focused, self.editing);
             draw_smooth_bar(
                 buf,
                 blade_rect,
@@ -1158,7 +1238,7 @@ impl Widget for BatteryKatana<'_> {
                 self.palette.primary,
                 limit_color,
                 self.palette.text_dim,
-                self.palette.surface,
+                bar_bg,
                 shimmer,
             );
 
@@ -1912,36 +1992,71 @@ impl Widget for StatusBar<'_> {
             " ○ offline "
         };
 
-        let left_line = Line::from(vec![
+        let mut left_spans = vec![
             Span::styled(
                 conn_txt,
                 Style::default().fg(conn_col).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("│", self.palette.dim_style()),
+            Span::styled("│", self.palette.divider_style()),
             Span::styled(
                 format!(" FX:{} ", self.ambient_mode.name()),
                 Style::default().fg(self.palette.secondary),
             ),
-            Span::styled("│", self.palette.dim_style()),
+            Span::styled("│", self.palette.divider_style()),
             Span::styled(
                 format!(" Theme:{} ", self.palette.preset.name()),
                 Style::default().fg(self.palette.accent),
             ),
-        ]);
+        ];
+        if self.reduced_motion {
+            left_spans.push(Span::styled("│", self.palette.divider_style()));
+            left_spans.push(Span::styled(" RM ", self.palette.dim_style()));
+        }
+        let left_line = Line::from(left_spans);
         buf.set_line(area.x, area.y, &left_line, area.width);
 
-        let hint = " 1-5:tabs  Tab:panel  ::cmd  s:fx  t:theme  r:refresh  ?:help  q:quit ";
+        let key_style = Style::default()
+            .fg(self.palette.primary)
+            .add_modifier(Modifier::BOLD);
+        let dim = self.palette.dim_style();
+        let hint_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("1-6", key_style),
+            Span::styled(":tabs  ", dim),
+            Span::styled("Tab", key_style),
+            Span::styled(":panel  ", dim),
+            Span::styled(":", key_style),
+            Span::styled("cmd  ", dim),
+            Span::styled("s", key_style),
+            Span::styled(":fx  ", dim),
+            Span::styled("t", key_style),
+            Span::styled(":theme  ", dim),
+            Span::styled("r", key_style),
+            Span::styled(":refresh  ", dim),
+            Span::styled("?", key_style),
+            Span::styled(":help  ", dim),
+            Span::styled("q", key_style),
+            Span::styled(":quit ", dim),
+        ]);
         let left_len = left_line.width() as u16;
-        let hint_len = hint.chars().count() as u16;
+        let hint_len = hint_line.width() as u16;
         if area.width > left_len + hint_len + 2 {
             let hx = area.right().saturating_sub(hint_len);
-            buf.set_string(hx, area.y, hint, self.palette.dim_style());
+            buf.set_line(hx, area.y, &hint_line, hint_len);
         } else if area.width > left_len + 16 {
-            let short_hint = " ?:help  ::cmd  q:quit ";
-            let sh_len = short_hint.chars().count() as u16;
+            let short_hint = Line::from(vec![
+                Span::raw(" "),
+                Span::styled("?", key_style),
+                Span::styled(":help  ", dim),
+                Span::styled(":", key_style),
+                Span::styled("cmd  ", dim),
+                Span::styled("q", key_style),
+                Span::styled(":quit ", dim),
+            ]);
+            let sh_len = short_hint.width() as u16;
             if area.width > left_len + sh_len + 1 {
                 let hx = area.right().saturating_sub(sh_len);
-                buf.set_string(hx, area.y, short_hint, self.palette.dim_style());
+                buf.set_line(hx, area.y, &short_hint, sh_len);
             }
         }
     }
@@ -2033,7 +2148,7 @@ impl Widget for HelpPopup<'_> {
                     .right_aligned(),
             )
             .borders(Borders::ALL)
-            .border_type(BorderType::Thick)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.palette.primary))
             .style(Style::default().bg(self.palette.surface_elevated));
 
@@ -2043,10 +2158,23 @@ impl Widget for HelpPopup<'_> {
             return;
         }
 
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(inner);
+        let (left_area, div_area, right_area) = if inner.width >= 30 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(49),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .split(inner);
+            (cols[0], Some(cols[1]), cols[2])
+        } else {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(inner);
+            (cols[0], None, cols[1])
+        };
 
         let left_text = vec![
             Line::from(Span::styled(
@@ -2109,11 +2237,16 @@ impl Widget for HelpPopup<'_> {
         Paragraph::new(left_text)
             .style(self.palette.text_style())
             .alignment(Alignment::Left)
-            .render(cols[0], buf);
+            .render(left_area, buf);
+        if let Some(div) = div_area {
+            for y in div.y..div.bottom() {
+                buf.set_string(div.x, y, "│", self.palette.divider_style());
+            }
+        }
         Paragraph::new(right_text)
             .style(self.palette.text_style())
             .alignment(Alignment::Left)
-            .render(cols[1], buf);
+            .render(right_area, buf);
     }
 }
 
@@ -2146,8 +2279,8 @@ impl Widget for CommandPalettePopup<'_> {
                 .right_aligned(),
             )
             .borders(Borders::ALL)
-            .border_type(BorderType::Thick)
-            .border_style(Style::default().fg(self.palette.secondary))
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.palette.primary))
             .style(Style::default().bg(self.palette.surface_elevated));
 
         let inner = block.inner(area);
@@ -2157,7 +2290,9 @@ impl Widget for CommandPalettePopup<'_> {
             return;
         }
 
-        // Input line
+        let matches = filter_commands(self.query);
+
+        // Input line + right-aligned match counter
         let cursor = if self.reduced_motion || ((self.phase_secs * 2.0) as u32).is_multiple_of(2) {
             "▌"
         } else {
@@ -2173,19 +2308,31 @@ impl Widget for CommandPalettePopup<'_> {
         ]);
         buf.set_line(inner.x, inner.y, &prompt, inner.width);
 
+        if inner.width >= 26 {
+            let sel_display = if matches.is_empty() {
+                0
+            } else {
+                self.selected.min(matches.len().saturating_sub(1)) + 1
+            };
+            let count_txt = format!(" {}/{} ", sel_display, matches.len());
+            let cw = count_txt.chars().count() as u16;
+            if inner.width > prompt.width() as u16 + cw + 2 {
+                buf.set_string(
+                    inner.right().saturating_sub(cw),
+                    inner.y,
+                    count_txt,
+                    self.palette.dim_style(),
+                );
+            }
+        }
+
         // Separator
         if inner.height >= 2 {
             let sep = "─".repeat(inner.width as usize);
-            buf.set_string(
-                inner.x,
-                inner.y + 1,
-                sep,
-                Style::default().fg(self.palette.border),
-            );
+            buf.set_string(inner.x, inner.y + 1, sep, self.palette.divider_style());
         }
 
         // Filtered commands
-        let matches = filter_commands(self.query);
         let list_start_y = inner.y + 2;
         let max_rows = inner.bottom().saturating_sub(list_start_y) as usize;
         if max_rows == 0 {
@@ -2204,6 +2351,7 @@ impl Widget for CommandPalettePopup<'_> {
 
         let sel = self.selected.min(matches.len().saturating_sub(1));
         let scroll = sel.saturating_sub(max_rows.saturating_sub(1));
+        let row_hi = self.palette.row_highlight_bg();
 
         for (row_idx, cmd) in matches.iter().skip(scroll).take(max_rows).enumerate() {
             let abs_idx = scroll + row_idx;
@@ -2212,19 +2360,23 @@ impl Widget for CommandPalettePopup<'_> {
             let row_rect = Rect::new(inner.x, y, inner.width, 1);
 
             if is_sel {
-                buf.set_style(row_rect, Style::default().bg(self.palette.surface));
+                buf.set_style(row_rect, Style::default().bg(row_hi));
             }
 
             let badge_col = match cmd.category {
                 "POWER" => self.palette.performance,
                 "BATTERY" => self.palette.success,
                 "LIGHT" => self.palette.accent,
-                "AUDIO" => self.palette.primary,
+                "AUDIO" | "TOOLS" => self.palette.primary,
                 "NET" | "BT" => self.palette.balanced,
                 _ => self.palette.secondary,
             };
 
-            let line = Line::from(vec![
+            let label_max = (inner.width as usize).saturating_sub(13);
+            let label_txt = truncate_chars(cmd.label, label_max);
+            let hint_space = label_max.saturating_sub(label_txt.chars().count() + 4);
+
+            let mut spans = vec![
                 Span::styled(
                     if is_sel { " ▶ " } else { "   " },
                     self.palette.highlight_style(),
@@ -2235,16 +2387,21 @@ impl Widget for CommandPalettePopup<'_> {
                 ),
                 Span::raw(" "),
                 Span::styled(
-                    cmd.label,
+                    label_txt,
                     if is_sel {
                         self.palette.text_style().add_modifier(Modifier::BOLD)
                     } else {
                         self.palette.text_style()
                     },
                 ),
-                Span::styled(format!("  · {}", cmd.hint), self.palette.dim_style()),
-            ]);
-            buf.set_line(inner.x, y, &line, inner.width);
+            ];
+            if hint_space > 3 {
+                spans.push(Span::styled(
+                    format!("  · {}", truncate_chars(cmd.hint, hint_space)),
+                    self.palette.dim_style(),
+                ));
+            }
+            buf.set_line(inner.x, y, &Line::from(spans), inner.width);
         }
     }
 }

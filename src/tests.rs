@@ -867,6 +867,66 @@ fn test_toolbox_tab_interactions_and_palette() {
     // Command palette lookup
     let matches = filter_commands("fastfetch");
     assert!(matches.iter().any(|c| c.id == "fastfetch_refresh"));
+
+    // Refined theme highlight differs cleanly from panel surface across all presets
+    for preset in ThemePreset::all() {
+        let pal = ThemePalette::from_preset(preset);
+        assert_ne!(pal.row_highlight_bg(), pal.surface_elevated);
+    }
+
+    // Let boot cascade and focus glint settle cleanly first
+    for _ in 0..20 {
+        app.tick(Duration::from_millis(16));
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+    assert!(!app.effects.has_active_effects());
+
+    // Tab transition shader settles quickly (within 6 frames / ~96ms)
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    for _ in 0..6 {
+        app.tick(Duration::from_millis(16));
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+    assert!(!app.effects.has_active_effects());
+}
+
+#[test]
+fn test_process_row_cache_invalidation() {
+    let mut app = App::new_detached();
+    let initial_len = app.proc_tab.cached_visible_rows().len();
+    assert_eq!(initial_len, app.proc_tab.visible_rows().len());
+
+    // Repeated call reuses cached slice with identical PIDs
+    let pids_first: Vec<u32> = app
+        .proc_tab
+        .cached_visible_rows()
+        .iter()
+        .map(|r| r.info.pid)
+        .collect();
+    let pids_second: Vec<u32> = app
+        .proc_tab
+        .cached_visible_rows()
+        .iter()
+        .map(|r| r.info.pid)
+        .collect();
+    assert_eq!(pids_first, pids_second);
+
+    // Filter change invalidates cache immediately
+    app.proc_tab.options.filter = "rust".into();
+    let filtered_len = app.proc_tab.cached_visible_rows().len();
+    assert_eq!(filtered_len, 1);
+    assert_eq!(app.proc_tab.cached_visible_rows()[0].info.name, "rust-analyzer");
+
+    // Clearing filter + toggling tree mode invalidates cache cleanly
+    app.proc_tab.options.filter.clear();
+    app.proc_tab.options.tree_mode = true;
+    let tree_rows = app.proc_tab.cached_visible_rows().to_vec();
+    assert_eq!(tree_rows.len(), app.proc_tab.visible_rows().len());
+    assert!(tree_rows.iter().any(|r| r.depth > 0));
 }
 
 #[tokio::test]

@@ -76,7 +76,7 @@ impl ProcessSortBy {
 }
 
 /// Interactive view options matching btop's process table controls
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessViewOptions {
     pub sort_by: ProcessSortBy,
     pub reverse: bool,
@@ -913,7 +913,13 @@ impl ProcessHandle {
     }
 
     pub fn try_recv(&mut self) -> Option<ProcessUpdate> {
-        self.update_rx.try_recv().ok()
+        loop {
+            match self.update_rx.try_recv() {
+                Ok(u) => return Some(u),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
     }
 
     pub fn shutdown(&self) {
@@ -930,6 +936,7 @@ struct ProcessActor {
     prev_proc_ticks: HashMap<u32, u64>,
     prev_io: HashMap<u32, (u64, u64)>,
     prev_scan_time: Option<Instant>,
+    last_scan: Option<Instant>,
     inspected_cpu_hist: VecDeque<f32>,
     inspected_mem_hist: VecDeque<f32>,
     last_inspected_pid: Option<u32>,
@@ -966,6 +973,7 @@ impl ProcessActor {
             prev_proc_ticks: HashMap::new(),
             prev_io: HashMap::new(),
             prev_scan_time: None,
+            last_scan: None,
             inspected_cpu_hist: VecDeque::with_capacity(60),
             inspected_mem_hist: VecDeque::with_capacity(60),
             last_inspected_pid: None,
@@ -977,11 +985,26 @@ impl ProcessActor {
     }
 
     async fn run(mut self) {
+        // Pre-warm baseline /proc snapshot so Processes tab opens instantaneously,
+        // then follow up 300ms later so real CPU% deltas are populated.
+        self.scan_and_publish();
+
+        let warmup = tokio::time::sleep(Duration::from_millis(300));
+        tokio::pin!(warmup);
+        let mut warmup_pending = true;
+
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
 
         loop {
             tokio::select! {
+                _ = &mut warmup, if warmup_pending => {
+                    warmup_pending = false;
+                    if !self.active {
+                        self.scan_and_publish();
+                    }
+                }
                 _ = ticker.tick() => {
                     if self.active {
                         self.scan_and_publish();
@@ -992,7 +1015,11 @@ impl ProcessActor {
                         ProcessIntent::SetActive(active) => {
                             let became_active = active && !self.active;
                             self.active = active;
-                            if became_active {
+                            if became_active
+                                && self
+                                    .last_scan
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(800))
+                            {
                                 self.scan_and_publish();
                             }
                         }
@@ -1223,6 +1250,7 @@ impl ProcessActor {
         let _ = self
             .update_tx
             .send(ProcessUpdate::Snapshot(Box::new(snapshot)));
+        self.last_scan = Some(now);
     }
 
     async fn exec_signal(&mut self, pid: u32, signal: u8) {

@@ -6,6 +6,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
+use crate::ui::theme::ThemePalette;
+
 /// Critically-damped spring interpolator for silky 60 FPS UI motion.
 #[derive(Debug, Clone, Copy)]
 pub struct SpringValue {
@@ -206,6 +208,51 @@ pub fn draw_smooth_bar(
                         .bg(bg_color)
                         .add_modifier(Modifier::DIM),
                 );
+            }
+        }
+    }
+}
+
+/// Draw a subtle 1px horizontal divider inside `area` at row `y`.
+pub fn draw_divider(buf: &mut Buffer, area: Rect, y: u16, palette: &ThemePalette) {
+    if area.width <= 2 || y < area.y || y >= area.bottom() {
+        return;
+    }
+    let rule = "─".repeat((area.width - 2) as usize);
+    buf.set_string(area.x + 1, y, rule, palette.divider_style());
+}
+
+/// Draw a proportional vertical scrollbar along the rightmost column of `area`.
+pub fn draw_scrollbar(
+    buf: &mut Buffer,
+    area: Rect,
+    total: usize,
+    visible: usize,
+    offset: usize,
+    palette: &ThemePalette,
+) {
+    if total <= visible || area.height < 2 || area.width == 0 {
+        return;
+    }
+    let track_h = area.height as usize;
+    let thumb_h = ((visible * track_h) / total).clamp(1, track_h);
+    let max_off = total.saturating_sub(visible);
+    let max_pos = track_h.saturating_sub(thumb_h);
+    let thumb_pos = if max_off == 0 || max_pos == 0 {
+        0
+    } else {
+        ((offset.min(max_off) * max_pos) + (max_off / 2)) / max_off
+    };
+    let x = area.right() - 1;
+    for row in 0..track_h {
+        let y = area.y + row as u16;
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            if row >= thumb_pos && row < thumb_pos + thumb_h {
+                cell.set_symbol("┃")
+                    .set_style(Style::default().fg(palette.primary));
+            } else {
+                cell.set_symbol("│")
+                    .set_style(Style::default().fg(palette.border_subtle()));
             }
         }
     }

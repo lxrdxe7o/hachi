@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Margin, Rect},
     style::Style,
     widgets::Widget,
 };
@@ -129,6 +129,11 @@ pub struct ProcessTabState {
     pub hitboxes: ProcessHitboxes,
     pub detail_cpu_spring: SpringValue,
     pub detail_mem_spring: SpringValue,
+    pub snapshot_gen: u64,
+    pub cache_gen: u64,
+    pub cached_options: ProcessViewOptions,
+    pub cached_rows: Vec<VisibleProcessRow>,
+    pub cache_valid: bool,
 }
 
 impl Default for ProcessTabState {
@@ -148,6 +153,11 @@ impl Default for ProcessTabState {
             hitboxes: ProcessHitboxes::default(),
             detail_cpu_spring: SpringValue::standard(0.0),
             detail_mem_spring: SpringValue::standard(0.0),
+            snapshot_gen: 0,
+            cache_gen: 0,
+            cached_options: ProcessViewOptions::default(),
+            cached_rows: Vec::new(),
+            cache_valid: false,
         }
     }
 }
@@ -161,13 +171,30 @@ impl ProcessTabState {
         }
     }
 
+    pub fn mark_snapshot_changed(&mut self) {
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        self.cache_valid = false;
+    }
+
     pub fn visible_rows(&self) -> Vec<VisibleProcessRow> {
         build_visible_rows(self.active_snapshot(), &self.options)
     }
 
+    pub fn cached_visible_rows(&mut self) -> &[VisibleProcessRow] {
+        if !self.cache_valid
+            || self.cache_gen != self.snapshot_gen
+            || self.cached_options != self.options
+        {
+            self.cached_rows = build_visible_rows(self.active_snapshot(), &self.options);
+            self.cached_options = self.options.clone();
+            self.cache_gen = self.snapshot_gen;
+            self.cache_valid = true;
+        }
+        &self.cached_rows
+    }
+
     pub fn sync_selection(&mut self) {
-        let rows = self.visible_rows();
-        let len = rows.len();
+        let len = self.cached_visible_rows().len();
         if len == 0 {
             self.selected_idx = 0;
             self.scroll_offset = 0;
@@ -179,16 +206,16 @@ impl ProcessTabState {
 
         if self.follow_pid {
             if let Some(pid) = self.selected_pid {
-                if let Some(pos) = rows.iter().position(|r| r.info.pid == pid) {
+                if let Some(pos) = self.cached_rows.iter().position(|r| r.info.pid == pid) {
                     self.selected_idx = pos;
                 } else {
                     self.selected_idx = self.selected_idx.min(len - 1);
-                    self.selected_pid = Some(rows[self.selected_idx].info.pid);
+                    self.selected_pid = Some(self.cached_rows[self.selected_idx].info.pid);
                 }
             }
         } else {
             self.selected_idx = self.selected_idx.min(len - 1);
-            self.selected_pid = Some(rows[self.selected_idx].info.pid);
+            self.selected_pid = Some(self.cached_rows[self.selected_idx].info.pid);
         }
 
         let page_h = self.hitboxes.visible_data_rows.max(1);
@@ -200,9 +227,11 @@ impl ProcessTabState {
         self.scroll_offset = self.scroll_offset.min(len.saturating_sub(page_h));
     }
 
-    pub fn selected_process(&self) -> Option<ProcessInfo> {
-        let rows = self.visible_rows();
-        rows.get(self.selected_idx).map(|r| r.info.clone())
+    pub fn selected_process(&mut self) -> Option<ProcessInfo> {
+        let idx = self.selected_idx;
+        self.cached_visible_rows()
+            .get(idx)
+            .map(|r| r.info.clone())
     }
 }
 
@@ -339,6 +368,7 @@ impl App {
         app.telemetry.battery.ac_online = true;
         app.telemetry.battery.health_pct = 70.0;
         app.proc_tab.snapshot = sample_process_snapshot();
+        app.proc_tab.mark_snapshot_changed();
         app.proc_tab.sync_selection();
         app.toolbox = sample_toolbox_state();
         app.init_ambient(120, 40);
@@ -423,6 +453,9 @@ impl App {
 
         while let Some(update) = self.cli_tools.try_recv() {
             match update {
+                ToolUpdate::Availability(avail) => {
+                    self.tools.available = avail;
+                }
                 ToolUpdate::FullRefresh(state) => {
                     self.tools = *state;
                     self.sync_springs();
@@ -437,6 +470,9 @@ impl App {
                 ToolUpdate::BluetoothUpdated(bt) => {
                     self.tools.bluetooth = bt;
                 }
+                ToolUpdate::RfkillUpdated(rfkill) => {
+                    self.tools.rfkill = rfkill;
+                }
                 ToolUpdate::GpuUpdated(gpu) => {
                     self.tools.gpu = gpu;
                 }
@@ -445,6 +481,9 @@ impl App {
                 }
                 ToolUpdate::ServicesUpdated(services) => {
                     self.tools.services = services;
+                }
+                ToolUpdate::UpowerUpdated(upower) => {
+                    self.tools.upower_extra = upower;
                 }
                 ToolUpdate::Toast { message, is_error } => {
                     self.set_toast(message, is_error);
@@ -457,6 +496,7 @@ impl App {
                 ProcessUpdate::Snapshot(snap) => {
                     self.proc_tab.snapshot = *snap;
                     if !self.proc_tab.paused {
+                        self.proc_tab.mark_snapshot_changed();
                         self.proc_tab.sync_selection();
                         self.sync_process_detail_springs();
                     }
@@ -1540,8 +1580,7 @@ impl App {
     }
 
     fn handle_processes_key(&mut self, key: KeyEvent) {
-        let rows = self.proc_tab.visible_rows();
-        let len = rows.len();
+        let len = self.proc_tab.cached_visible_rows().len();
         let page = self.proc_tab.hitboxes.visible_data_rows.max(10);
 
         match key.code {
@@ -1610,14 +1649,18 @@ impl App {
             }
             KeyCode::Char(' ') => {
                 if self.proc_tab.options.tree_mode {
-                    if let Some(row) = rows.get(self.proc_tab.selected_idx) {
-                        if row.has_children {
-                            let pid = row.info.pid;
-                            if !self.proc_tab.options.collapsed_pids.remove(&pid) {
-                                self.proc_tab.options.collapsed_pids.insert(pid);
-                            }
-                            self.proc_tab.sync_selection();
+                    let idx = self.proc_tab.selected_idx;
+                    let toggle_pid = self
+                        .proc_tab
+                        .cached_visible_rows()
+                        .get(idx)
+                        .filter(|r| r.has_children)
+                        .map(|r| r.info.pid);
+                    if let Some(pid) = toggle_pid {
+                        if !self.proc_tab.options.collapsed_pids.remove(&pid) {
+                            self.proc_tab.options.collapsed_pids.insert(pid);
                         }
+                        self.proc_tab.sync_selection();
                     }
                 }
             }
@@ -1715,9 +1758,11 @@ impl App {
         self.proc_tab.paused = !self.proc_tab.paused;
         if self.proc_tab.paused {
             self.proc_tab.frozen_snapshot = Some(self.proc_tab.snapshot.clone());
+            self.proc_tab.mark_snapshot_changed();
             self.set_toast("Process sampling paused", false);
         } else {
             self.proc_tab.frozen_snapshot = None;
+            self.proc_tab.mark_snapshot_changed();
             self.processes.refresh_now();
             self.set_toast("Process sampling resumed", false);
         }
@@ -1761,8 +1806,12 @@ impl App {
                         .find(|(rect, _)| rect.contains(pos))
                         .map(|(_, pid)| *pid);
                     if let Some(pid) = clicked_pid {
-                        let rows = self.proc_tab.visible_rows();
-                        if let Some(idx) = rows.iter().position(|r| r.info.pid == pid) {
+                        let idx = self
+                            .proc_tab
+                            .cached_visible_rows()
+                            .iter()
+                            .position(|r| r.info.pid == pid);
+                        if let Some(idx) = idx {
                             if self.proc_tab.selected_pid == Some(pid) {
                                 let next = if self.proc_tab.inspected_pid == Some(pid) {
                                     None
@@ -1830,7 +1879,7 @@ impl App {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
                 }
                 ActiveTab::Processes => {
-                    let max_idx = self.proc_tab.visible_rows().len().saturating_sub(1);
+                    let max_idx = self.proc_tab.cached_visible_rows().len().saturating_sub(1);
                     self.proc_tab.selected_idx = (self.proc_tab.selected_idx + 3).min(max_idx);
                     self.proc_tab.sync_selection();
                 }
@@ -2083,11 +2132,7 @@ impl App {
 
         // 4. Render Active Tab View
         let content_inner = if chunks[1].width >= 20 && chunks[1].height >= 8 {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(0)])
-                .margin(1)
-                .split(chunks[1])[0]
+            chunks[1].inner(Margin::new(1, if chunks[1].height >= 28 { 1 } else { 0 }))
         } else {
             chunks[1]
         };
@@ -2151,14 +2196,14 @@ impl App {
                 },
             ),
             ActiveTab::Processes => {
-                let visible = self.proc_tab.visible_rows();
+                let _ = self.proc_tab.cached_visible_rows();
                 let snap = self.proc_tab.active_snapshot();
                 let p_hits = render_processes_view(
                     content_inner,
                     buf,
                     &ProcessesViewProps {
                         snapshot: snap,
-                        visible_rows: &visible,
+                        visible_rows: &self.proc_tab.cached_rows,
                         options: &self.proc_tab.options,
                         telemetry: &self.telemetry,
                         selected_idx: self.proc_tab.selected_idx,
@@ -2258,11 +2303,13 @@ impl App {
         let content_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(37), Constraint::Percentage(63)])
+            .spacing(if area.width >= 60 { 1 } else { 0 })
             .split(area);
 
         let left_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(10), Constraint::Min(6)])
+            .spacing(if area.height >= 18 { 1 } else { 0 })
             .split(content_chunks[0]);
 
         let focused_panel = self.current_panel();

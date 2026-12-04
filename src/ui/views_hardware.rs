@@ -8,7 +8,7 @@ use ratatui::{
 use crate::cli_tools::ToolsState;
 use crate::daemon::HardwareState;
 use crate::telemetry::TelemetrySnapshot;
-use crate::ui::animation::{draw_smooth_bar, rotor_glyph, truncate_chars};
+use crate::ui::animation::{draw_divider, draw_scrollbar, draw_smooth_bar, rotor_glyph, truncate_chars};
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::render_panel_block;
 
@@ -43,16 +43,19 @@ pub fn render_hardware_view(
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .spacing(if area.height >= 16 { 1 } else { 0 })
         .split(area);
 
     let top_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .spacing(if area.width >= 60 { 1 } else { 0 })
         .split(rows[0]);
 
     let bot_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .spacing(if area.width >= 60 { 1 } else { 0 })
         .split(rows[1]);
 
     render_illumination_panel(top_cols[0], buf, props, props.focused_panel == 0);
@@ -105,12 +108,16 @@ fn render_illumination_panel(
         ])
         .split(inner);
 
+    let panel_bg = props.palette.panel_bg(focused, false);
     let disp_pct = props
         .hardware
         .display_brightness
         .or(props.telemetry.backlight_pct)
         .unwrap_or(50);
     let sel_disp = props.light_row == 0;
+    if sel_disp && focused {
+        buf.set_style(chunks[0], Style::default().bg(props.palette.row_highlight_bg()));
+    }
 
     let disp_label = Line::from(vec![
         Span::styled(
@@ -148,7 +155,7 @@ fn render_illumination_panel(
             props.palette.primary,
             props.palette.accent,
             props.palette.text_dim,
-            props.palette.surface,
+            panel_bg,
             None,
         );
     }
@@ -171,6 +178,9 @@ fn render_illumination_panel(
         }
     };
     let sel_kbd = props.light_row == 1;
+    if sel_kbd && focused {
+        buf.set_style(chunks[3], Style::default().bg(props.palette.row_highlight_bg()));
+    }
 
     let kbd_line = Line::from(vec![
         Span::styled(
@@ -209,7 +219,7 @@ fn render_illumination_panel(
             props.palette.secondary,
             props.palette.accent,
             props.palette.text_dim,
-            props.palette.surface,
+            panel_bg,
             None,
         );
     }
@@ -289,11 +299,16 @@ fn render_gpu_panel(area: Rect, buf: &mut Buffer, props: &HardwareViewProps<'_>,
         }
     }
 
-    let list_y = inner.y + 3;
+    let (hdr_y, list_y) = if inner.height >= 7 {
+        draw_divider(buf, inner, inner.y + 2, props.palette);
+        (inner.y + 3, inner.y + 4)
+    } else {
+        (inner.y + 2, inner.y + 3)
+    };
     if list_y < inner.bottom() {
         buf.set_line(
             inner.x,
-            list_y - 1,
+            hdr_y,
             &Line::from(Span::styled(" Supported Modes:", props.palette.dim_style())),
             inner.width,
         );
@@ -316,6 +331,12 @@ fn render_gpu_panel(area: Rect, buf: &mut Buffer, props: &HardwareViewProps<'_>,
                 }
                 let is_active = mode.eq_ignore_ascii_case(&gpu.current_mode);
                 let is_sel = i == sel;
+                if is_sel && focused {
+                    buf.set_style(
+                        Rect::new(inner.x, y, inner.width, 1),
+                        Style::default().bg(props.palette.row_highlight_bg()),
+                    );
+                }
                 let line = Line::from(vec![
                     Span::styled(
                         if is_sel && focused { " ▶ " } else { "   " },
@@ -394,6 +415,7 @@ fn render_tuned_cpu_panel(
     ]);
     buf.set_line(inner.x, inner.y, &line0, inner.width);
 
+    let panel_bg = props.palette.panel_bg(focused, false);
     if inner.height >= 2 && inner.width > 4 {
         let bar_rect = Rect::new(inner.x + 1, inner.y + 1, inner.width.saturating_sub(2), 1);
         draw_smooth_bar(
@@ -403,7 +425,7 @@ fn render_tuned_cpu_panel(
             props.palette.balanced,
             props.palette.secondary,
             props.palette.text_dim,
-            props.palette.surface,
+            panel_bg,
             None,
         );
     }
@@ -423,6 +445,10 @@ fn render_tuned_cpu_panel(
         buf.set_line(inner.x, inner.y + 2, &epp_line, inner.width);
     }
 
+    if inner.height >= 7 {
+        draw_divider(buf, inner, inner.y + 3, props.palette);
+    }
+
     let list_y = inner.y + 4;
     if list_y < inner.bottom() {
         let profiles = &props.tools.tuned.available_profiles;
@@ -438,6 +464,8 @@ fn render_tuned_cpu_panel(
         let max_rows = inner.bottom().saturating_sub(list_y) as usize;
         let sel = props.tuned_idx.min(profiles.len().saturating_sub(1));
         let scroll = sel.saturating_sub(max_rows.saturating_sub(1));
+        let has_sb = profiles.len() > max_rows;
+        let row_w = inner.width.saturating_sub(if has_sb { 1 } else { 0 });
 
         for (row_idx, prof) in profiles.iter().skip(scroll).take(max_rows).enumerate() {
             let abs = scroll + row_idx;
@@ -447,8 +475,8 @@ fn render_tuned_cpu_panel(
 
             if is_sel && focused {
                 buf.set_style(
-                    Rect::new(inner.x, y, inner.width, 1),
-                    Style::default().bg(props.palette.surface),
+                    Rect::new(inner.x, y, row_w, 1),
+                    Style::default().bg(props.palette.row_highlight_bg()),
                 );
             }
 
@@ -466,7 +494,7 @@ fn render_tuned_cpu_panel(
                     }),
                 ),
                 Span::styled(
-                    truncate_chars(prof, inner.width.saturating_sub(7) as usize),
+                    truncate_chars(prof, row_w.saturating_sub(7) as usize),
                     if is_active || is_sel {
                         props.palette.text_style().add_modifier(Modifier::BOLD)
                     } else {
@@ -474,7 +502,18 @@ fn render_tuned_cpu_panel(
                     },
                 ),
             ]);
-            buf.set_line(inner.x, y, &line, inner.width);
+            buf.set_line(inner.x, y, &line, row_w);
+        }
+
+        if has_sb {
+            draw_scrollbar(
+                buf,
+                Rect::new(inner.x, list_y, inner.width, max_rows as u16),
+                profiles.len(),
+                max_rows,
+                scroll,
+                props.palette,
+            );
         }
     }
 }
@@ -529,9 +568,12 @@ fn render_sensors_panel(
         return;
     }
 
+    let panel_bg = props.palette.panel_bg(focused, false);
     let max_rows = inner.height as usize;
     let max_scroll = temps.len().saturating_sub(max_rows);
     let scroll = props.sensor_scroll.min(max_scroll);
+    let has_sb = temps.len() > max_rows;
+    let content_right = inner.right().saturating_sub(if has_sb { 1 } else { 0 });
 
     for (row_idx, sensor) in temps.iter().skip(scroll).take(max_rows).enumerate() {
         let y = inner.y + row_idx as u16;
@@ -544,7 +586,7 @@ fn render_sensors_panel(
         buf.set_string(inner.x, y, &name_str, props.palette.text_style());
 
         let val_x = inner.x + label_w as u16 + 2;
-        if val_x + 8 < inner.right() {
+        if val_x + 8 < content_right {
             buf.set_string(
                 val_x,
                 y,
@@ -552,7 +594,7 @@ fn render_sensors_panel(
                 Style::default().fg(t_col).add_modifier(Modifier::BOLD),
             );
             let bar_x = val_x + 9;
-            let bar_w = inner.right().saturating_sub(bar_x + 1);
+            let bar_w = content_right.saturating_sub(bar_x + 1);
             if bar_w >= 4 {
                 let ratio = ((sensor.celsius - 20.0) / 80.0).clamp(0.0, 1.0);
                 draw_smooth_bar(
@@ -562,10 +604,13 @@ fn render_sensors_panel(
                     props.palette.primary,
                     t_col,
                     props.palette.text_dim,
-                    props.palette.surface,
+                    panel_bg,
                     None,
                 );
             }
         }
+    }
+    if has_sb {
+        draw_scrollbar(buf, inner, temps.len(), max_rows, scroll, props.palette);
     }
 }

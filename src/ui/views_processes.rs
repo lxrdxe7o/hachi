@@ -866,7 +866,7 @@ fn render_process_table(
         hitboxes.row_pids.push((row_rect, row.info.pid));
 
         let row_bg = if is_selected {
-            props.palette.surface_elevated
+            props.palette.row_highlight_bg()
         } else if is_inspected {
             lerp_rgb(props.palette.surface, props.palette.primary, 0.14)
         } else if abs_idx % 2 == 1 {
@@ -1151,7 +1151,7 @@ fn render_confirm_signal_modal(
             Style::default().fg(border_col).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_type(BorderType::Thick)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_col))
         .style(Style::default().bg(palette.surface_elevated));
     let inner = block.inner(area);
@@ -1223,7 +1223,7 @@ fn render_signal_picker_modal(
             .right_aligned(),
         )
         .borders(Borders::ALL)
-        .border_type(BorderType::Thick)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette.secondary))
         .style(Style::default().bg(palette.surface_elevated));
     let inner = block.inner(area);
@@ -1256,7 +1256,7 @@ fn render_signal_picker_modal(
         inner.x,
         inner.y + 1,
         "─".repeat(inner.width as usize),
-        Style::default().fg(palette.border),
+        palette.divider_style(),
     );
 
     let list_y = inner.y + 2;
@@ -1276,7 +1276,7 @@ fn render_signal_picker_modal(
         if is_sel {
             buf.set_style(
                 Rect::new(inner.x, y, inner.width, 1),
-                Style::default().bg(palette.surface),
+                Style::default().bg(palette.row_highlight_bg()),
             );
         }
         let sev_col = match sig.num {
@@ -1346,7 +1346,7 @@ fn render_priority_modal(
             .right_aligned(),
         )
         .borders(Borders::ALL)
-        .border_type(BorderType::Thick)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette.primary))
         .style(Style::default().bg(palette.surface_elevated));
     let inner = block.inner(area);

@@ -8,7 +8,9 @@ use ratatui::{
 
 use crate::cli_tools::ToolsState;
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
-use crate::ui::animation::{draw_smooth_bar, format_rate_kbs, lerp_rgb, truncate_chars};
+use crate::ui::animation::{
+    draw_divider, draw_scrollbar, draw_smooth_bar, format_rate_kbs, lerp_rgb, truncate_chars,
+};
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::render_panel_block;
 
@@ -45,6 +47,7 @@ pub fn render_media_net_view(
                 Constraint::Percentage(35),
                 Constraint::Percentage(32),
             ])
+            .spacing(1)
             .split(area)
     } else {
         Layout::default()
@@ -54,6 +57,7 @@ pub fn render_media_net_view(
                 Constraint::Percentage(33),
                 Constraint::Percentage(33),
             ])
+            .spacing(if area.height >= 18 { 1 } else { 0 })
             .split(area)
     };
 
@@ -112,7 +116,14 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
     );
 
     // 2) Speaker output volume
+    let panel_bg = props.palette.panel_bg(focused, false);
     let sel_spk = props.audio_idx == 0;
+    if sel_spk && focused && chunks[1].height >= 1 {
+        buf.set_style(
+            Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, 1),
+            Style::default().bg(props.palette.row_highlight_bg()),
+        );
+    }
     let spk_status = if audio.sink_muted {
         Span::styled(
             "MUTED",
@@ -162,13 +173,19 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
             props.palette.primary,
             props.palette.secondary,
             props.palette.text_dim,
-            props.palette.surface,
+            panel_bg,
             None,
         );
     }
 
     // 3) Mic input volume
     let sel_mic = props.audio_idx == 1;
+    if sel_mic && focused && chunks[2].height >= 1 {
+        buf.set_style(
+            Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+            Style::default().bg(props.palette.row_highlight_bg()),
+        );
+    }
     let mic_status = if audio.source_muted {
         Span::styled(
             "MUTED",
@@ -218,7 +235,7 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
             props.palette.success,
             props.palette.primary,
             props.palette.text_dim,
-            props.palette.surface,
+            panel_bg,
             None,
         );
     }
@@ -226,18 +243,30 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
     // 4) Output sinks list
     let sink_area = chunks[3];
     if sink_area.height >= 2 {
+        let (hdr_y, list_start) = if sink_area.height >= 3 {
+            draw_divider(buf, sink_area, sink_area.y, props.palette);
+            (sink_area.y + 1, sink_area.y + 2)
+        } else {
+            (sink_area.y, sink_area.y + 1)
+        };
         buf.set_string(
             sink_area.x + 1,
-            sink_area.y,
+            hdr_y,
             "Output Devices:",
             props.palette.dim_style(),
         );
         for (i, sink) in audio.sinks.iter().enumerate() {
-            let y = sink_area.y + 1 + i as u16;
+            let y = list_start + i as u16;
             if y >= sink_area.bottom() {
                 break;
             }
             let is_sel = props.audio_idx == 2 + i;
+            if is_sel && focused {
+                buf.set_style(
+                    Rect::new(sink_area.x, y, sink_area.width, 1),
+                    Style::default().bg(props.palette.row_highlight_bg()),
+                );
+            }
             let line = Line::from(vec![
                 Span::styled(
                     if is_sel && focused { " ▶ " } else { "   " },
@@ -366,6 +395,9 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
 
     // Row 0: Radio toggle + active SSID
     let sel_radio = props.wifi_idx == 0;
+    if sel_radio && focused {
+        buf.set_style(chunks[0], Style::default().bg(props.palette.row_highlight_bg()));
+    }
     let radio_badge = if wifi.radio_enabled {
         Span::styled(
             "● ON",
@@ -451,6 +483,8 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
     let max_rows = list_area.height as usize;
     let sel_net = props.wifi_idx.saturating_sub(1);
     let scroll = sel_net.saturating_sub(max_rows.saturating_sub(1));
+    let has_sb = wifi.networks.len() > max_rows;
+    let row_w = list_area.width.saturating_sub(if has_sb { 1 } else { 0 });
 
     for (row_idx, net) in wifi.networks.iter().skip(scroll).take(max_rows).enumerate() {
         let abs = scroll + row_idx;
@@ -458,8 +492,8 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
         let y = list_area.y + row_idx as u16;
         if is_sel && focused {
             buf.set_style(
-                Rect::new(list_area.x, y, list_area.width, 1),
-                Style::default().bg(props.palette.surface),
+                Rect::new(list_area.x, y, row_w, 1),
+                Style::default().bg(props.palette.row_highlight_bg()),
             );
         }
 
@@ -474,7 +508,7 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
         } else {
             "󰌾"
         };
-        let ssid_w = list_area.width.saturating_sub(16) as usize;
+        let ssid_w = row_w.saturating_sub(16) as usize;
         let line = Line::from(vec![
             Span::styled(
                 if is_sel && focused { " ▶ " } else { "   " },
@@ -498,7 +532,10 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
                 },
             ),
         ]);
-        buf.set_line(list_area.x, y, &line, list_area.width);
+        buf.set_line(list_area.x, y, &line, row_w);
+    }
+    if has_sb {
+        draw_scrollbar(buf, list_area, wifi.networks.len(), max_rows, scroll, props.palette);
     }
 }
 
@@ -532,17 +569,25 @@ fn render_bluetooth_panel(
 
     let bt = &props.tools.bluetooth;
     let rfkill_rows = props.tools.rfkill.len().min(4) as u16;
+    let rfkill_block_h = if inner.height >= rfkill_rows + 5 {
+        rfkill_rows + 2
+    } else {
+        rfkill_rows + 1
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(rfkill_rows + 1),
+            Constraint::Length(rfkill_block_h),
         ])
         .split(inner);
 
     // Row 0: Adapter power toggle (idx 0)
     let sel_power = props.bt_idx == 0;
+    if sel_power && focused {
+        buf.set_style(chunks[0], Style::default().bg(props.palette.row_highlight_bg()));
+    }
     let pwr_badge = if bt.powered {
         Span::styled(
             "● Powered ON",
@@ -593,7 +638,7 @@ fn render_bluetooth_panel(
             if is_sel && focused {
                 buf.set_style(
                     Rect::new(dev_area.x, y, dev_area.width, 1),
-                    Style::default().bg(props.palette.surface),
+                    Style::default().bg(props.palette.row_highlight_bg()),
                 );
             }
             let name_w = dev_area.width.saturating_sub(10) as usize;
@@ -626,9 +671,15 @@ fn render_bluetooth_panel(
     // Row 2: RFKill Radio Switch Summary
     let rf_area = chunks[2];
     if rf_area.height >= 2 {
+        let (hdr_y, list_start) = if rf_area.height >= rfkill_rows + 2 {
+            draw_divider(buf, rf_area, rf_area.y, props.palette);
+            (rf_area.y + 1, rf_area.y + 2)
+        } else {
+            (rf_area.y, rf_area.y + 1)
+        };
         buf.set_string(
             rf_area.x + 1,
-            rf_area.y,
+            hdr_y,
             "RFKill Radios:",
             props.palette.dim_style(),
         );
@@ -639,7 +690,7 @@ fn render_bluetooth_panel(
             .take(rfkill_rows as usize)
             .enumerate()
         {
-            let y = rf_area.y + 1 + i as u16;
+            let y = list_start + i as u16;
             if y >= rf_area.bottom() {
                 break;
             }

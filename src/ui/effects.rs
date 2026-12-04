@@ -119,31 +119,22 @@ impl EffectManager {
             10,
             3,
             bg,
-            EffectTimer::from_ms(420, Interpolation::ExpoOut),
+            EffectTimer::from_ms(220, Interpolation::ExpoOut),
         );
         self.add("boot_header", header_fx, header_area);
 
         let content_fx = fx::delay(
-            100,
-            fx::coalesce(EffectTimer::from_ms(380, Interpolation::CubicOut)),
+            40,
+            fx::coalesce(EffectTimer::from_ms(200, Interpolation::CubicOut)),
         );
         self.add("boot_content", content_fx, content_area);
     }
 
-    /// Directional horizontal sweep when switching tabs
+    /// Snappy, non-obscuring foreground settle when switching tabs
     pub fn trigger_tab_transition(&mut self, area: Rect, going_right: bool, bg: Color) {
-        let dir = if going_right {
-            fx::Direction::LeftToRight
-        } else {
-            fx::Direction::RightToLeft
-        };
-        let transition = fx::sweep_in(
-            dir,
-            8,
-            2,
-            bg,
-            EffectTimer::from_ms(240, Interpolation::CubicOut),
-        );
+        let _ = going_right;
+        let tint = lerp_rgb(bg, Color::Rgb(210, 224, 240), 0.55);
+        let transition = fx::fade_from_fg(tint, EffectTimer::from_ms(75, Interpolation::ExpoOut));
         self.add("tab_transition", transition, area);
     }
 
@@ -173,20 +164,20 @@ impl EffectManager {
 
     /// Subtle border glint when changing panel focus
     pub fn trigger_focus_glint(&mut self, area: Rect, accent: Color) {
-        let glint = fx::fade_from_fg(accent, EffectTimer::from_ms(220, Interpolation::QuadOut))
+        let glint = fx::fade_from_fg(accent, EffectTimer::from_ms(110, Interpolation::QuadOut))
             .with_cell_selection(CellFilter::Outer(Margin::new(1, 1)));
         self.add("focus_glint", glint, area);
     }
 
     /// Smooth coalesce reveal for modal popups
     pub fn trigger_modal_open(&mut self, area: Rect) {
-        let fx = fx::coalesce(EffectTimer::from_ms(200, Interpolation::QuadOut));
+        let fx = fx::coalesce(EffectTimer::from_ms(110, Interpolation::QuadOut));
         self.add("modal_open", fx, area);
     }
 
     /// Crisp feedback pulse for actions like one-shot charge or presets
     pub fn trigger_action_pulse(&mut self, area: Rect, accent: Color) {
-        let fx = fx::fade_from_fg(accent, EffectTimer::from_ms(260, Interpolation::CubicOut));
+        let fx = fx::fade_from_fg(accent, EffectTimer::from_ms(150, Interpolation::CubicOut));
         self.add("action_pulse", fx, area);
     }
 
@@ -404,9 +395,9 @@ impl AmbientEngine {
                     let dim_color = lerp_rgb(palette.bg, palette.secondary, 0.35);
                     let bright_color = lerp_rgb(palette.secondary, Color::Rgb(255, 220, 235), 0.3);
                     let depth_t = match p.layer {
-                        0 => 0.25 * p.alpha,
-                        1 => 0.65 * p.alpha,
-                        _ => 0.95 * p.alpha,
+                        0 => 0.18 * p.alpha,
+                        1 => 0.45 * p.alpha,
+                        _ => 0.72 * p.alpha,
                     };
                     let color = lerp_rgb(dim_color, bright_color, depth_t);
                     set_empty_bg_cell(buf, x, y, ch, color, palette.bg);
@@ -428,7 +419,7 @@ impl AmbientEngine {
                         hot_spark,
                         (p.layer as f32 / 2.0) * 0.7 + self.thermal_heat * 0.3,
                     );
-                    let color = lerp_rgb(palette.bg, base, 0.35 + 0.6 * p.alpha);
+                    let color = lerp_rgb(palette.bg, base, 0.25 + 0.45 * p.alpha);
                     set_empty_bg_cell(buf, x, y, ch, color, palette.bg);
                 }
             }
@@ -445,10 +436,10 @@ impl AmbientEngine {
                         let ch_idx = (s.seed + tick + offset as usize * 3) % RAIN_GLYPHS.len();
                         let ch = RAIN_GLYPHS[ch_idx];
                         let color = if offset == 0 {
-                            lerp_rgb(palette.primary, Color::Rgb(240, 255, 255), 0.65)
+                            lerp_rgb(palette.primary, Color::Rgb(235, 250, 255), 0.45)
                         } else {
                             let fade = 1.0 - (offset as f32 / (s.trail_len as f32 + 1.0));
-                            lerp_rgb(palette.bg, palette.primary, fade * 0.65)
+                            lerp_rgb(palette.bg, palette.primary, fade * 0.48)
                         };
                         set_empty_bg_cell(buf, x, py as u16, ch, color, palette.bg);
                     }
