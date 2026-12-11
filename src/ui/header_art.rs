@@ -2,10 +2,71 @@
 
 use std::f32::consts::TAU;
 
-use ratatui::{buffer::Buffer, layout::Rect, style::Color};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+};
 
 use crate::ui::animation::lerp_rgb;
+use crate::ui::icons::GlyphMode;
 use crate::ui::theme::ThemePalette;
+
+/// Selectable header brand artwork style
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeaderLogoStyle {
+    #[default]
+    Cyber,
+    Katana,
+    Minimal,
+}
+
+impl HeaderLogoStyle {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Cyber => Self::Katana,
+            Self::Katana => Self::Minimal,
+            Self::Minimal => Self::Cyber,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Cyber => Self::Minimal,
+            Self::Katana => Self::Cyber,
+            Self::Minimal => Self::Katana,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cyber => "Cyber",
+            Self::Katana => "Katana",
+            Self::Minimal => "Minimal",
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Cyber => "cyber",
+            Self::Katana => "katana",
+            Self::Minimal => "minimal",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "cyber" => Some(Self::Cyber),
+            "katana" => Some(Self::Katana),
+            "minimal" => Some(Self::Minimal),
+            _ => None,
+        }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::Cyber, Self::Katana, Self::Minimal]
+    }
+}
 
 /// Header art lines - Cute bee design using braille characters
 pub const HEADER_ART: &[&str] = &[
@@ -97,6 +158,138 @@ pub fn render_animated_header_logo(
             }
         }
     }
+}
+
+/// Render the 3-row architectural Katana header emblem with a sweeping blade glint.
+pub fn render_katana_header_logo(
+    buf: &mut Buffer,
+    area: Rect,
+    phase_secs: f32,
+    palette: &ThemePalette,
+    reduced_motion: bool,
+    glyph_mode: GlyphMode,
+) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+
+    let (lw, rw) = bee_badge_for_mode(phase_secs, reduced_motion, glyph_mode);
+    let badge = if glyph_mode == GlyphMode::Ascii {
+        format!("{lw}BEE{rw}")
+    } else {
+        format!("{lw}蜂{rw}")
+    };
+
+    let row0 = format!(" {}  HACHI  //  ROG ", badge);
+    let sub = " RONIN CONTROL CENTER ";
+    let blade_w = area.width.min(34) as usize;
+
+    // Row 0: emblem + title
+    if area.height >= 1 {
+        let mut x = area.x;
+        for (i, ch) in row0.chars().enumerate() {
+            if x >= area.right() {
+                break;
+            }
+            let u = i as f32 / row0.chars().count().max(1) as f32;
+            let fg = if i <= badge.chars().count() + 1 {
+                palette.accent
+            } else {
+                lerp_rgb(palette.primary, palette.secondary, u)
+            };
+            if let Some(cell) = buf.cell_mut((x, area.y)) {
+                cell.set_char(ch)
+                    .set_style(Style::default().fg(fg).add_modifier(Modifier::BOLD));
+            }
+            x += 1;
+        }
+    }
+
+    // Row 1: Katana blade underline with specular sweep
+    if area.height >= 2 {
+        let y = area.y + 1;
+        let shimmer_pos = if reduced_motion {
+            -10.0
+        } else {
+            ((phase_secs * 0.45) % 1.6) - 0.3
+        };
+        let handle = if glyph_mode == GlyphMode::Ascii {
+            "[=]"
+        } else {
+            "┃┫"
+        };
+        let handle_len = handle.chars().count();
+        for (i, ch) in handle.chars().enumerate() {
+            if area.x + i as u16 >= area.right() {
+                break;
+            }
+            if let Some(cell) = buf.cell_mut((area.x + i as u16, y)) {
+                cell.set_char(ch).set_style(
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+        }
+        let body_char = if glyph_mode == GlyphMode::Ascii {
+            '='
+        } else {
+            '━'
+        };
+        let tip_char = if glyph_mode == GlyphMode::Ascii {
+            '>'
+        } else {
+            '▶'
+        };
+        for col in handle_len..blade_w {
+            let x = area.x + col as u16;
+            if x >= area.right() {
+                break;
+            }
+            let u = col as f32 / blade_w.max(1) as f32;
+            let mut fg = lerp_rgb(palette.primary, palette.secondary, u);
+            let dist = (u - shimmer_pos).abs();
+            if !reduced_motion && dist < 0.14 {
+                let sheen = 1.0 - (dist / 0.14);
+                fg = lerp_rgb(fg, Color::Rgb(255, 255, 255), sheen * 0.65);
+            }
+            let ch = if col + 1 == blade_w {
+                tip_char
+            } else {
+                body_char
+            };
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_char(ch)
+                    .set_style(Style::default().fg(fg).add_modifier(Modifier::BOLD));
+            }
+        }
+    }
+
+    // Row 2: Subtitle
+    if area.height >= 3 {
+        let y = area.y + 2;
+        for (i, ch) in sub.chars().enumerate() {
+            let x = area.x + i as u16;
+            if x >= area.right() {
+                break;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_char(ch).set_fg(palette.text_dim);
+            }
+        }
+    }
+}
+
+/// Animated bee emblem with subtle wing flutter (`⟨蜂⟩` / `«蜂»`), respecting GlyphMode.
+pub fn bee_badge_for_mode(
+    phase_secs: f32,
+    reduced_motion: bool,
+    mode: GlyphMode,
+) -> (&'static str, &'static str) {
+    if mode == GlyphMode::Ascii {
+        return ("[", "]");
+    }
+    bee_badge(phase_secs, reduced_motion)
 }
 
 /// Animated bee emblem with subtle wing flutter (`⟨蜂⟩` / `«蜂»`).

@@ -8,9 +8,12 @@ use ratatui::{
 use crate::cli_tools::ToolsState;
 use crate::daemon::HardwareState;
 use crate::telemetry::TelemetrySnapshot;
-use crate::ui::animation::{draw_divider, draw_scrollbar, draw_smooth_bar, rotor_glyph, truncate_chars};
+use crate::ui::animation::{
+    draw_divider, draw_scrollbar, draw_smooth_bar, rotor_glyph, truncate_chars,
+};
+use crate::ui::icons::{GlyphMode, IconSet};
 use crate::ui::theme::ThemePalette;
-use crate::ui::widgets::render_panel_block;
+use crate::ui::widgets::{hint_spans, render_panel_block};
 
 pub struct HardwareViewProps<'a> {
     pub hardware: &'a HardwareState,
@@ -28,6 +31,7 @@ pub struct HardwareViewProps<'a> {
     pub rotor_angle: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
 }
 
 /// Render Tab 2 (Hardware) as a 2x2 grid and return the 4 panel Rects for mouse hitboxes.
@@ -72,19 +76,13 @@ fn render_illumination_panel(
     props: &HardwareViewProps<'_>,
     focused: bool,
 ) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [↑↓]", props.palette.highlight_style()),
-            Span::styled(" Select  ", props.palette.dim_style()),
-            Span::styled("[←/→]", props.palette.highlight_style()),
-            Span::styled(" Adjust ", props.palette.dim_style()),
-        ])
-    });
+    let hint = focused.then(|| hint_spans(&[("↑↓", "Select"), ("←/→", "Adjust")], props.palette));
 
+    let title = format!("¹ {} Illumination & Backlight", props.icons.display);
     let inner = render_panel_block(
         buf,
         area,
-        "¹ Illumination & Backlight",
+        &title,
         hint,
         focused,
         false,
@@ -116,16 +114,23 @@ fn render_illumination_panel(
         .unwrap_or(50);
     let sel_disp = props.light_row == 0;
     if sel_disp && focused {
-        buf.set_style(chunks[0], Style::default().bg(props.palette.row_highlight_bg()));
+        buf.set_style(
+            chunks[0],
+            Style::default().bg(props.palette.row_highlight_bg()),
+        );
     }
 
     let disp_label = Line::from(vec![
         Span::styled(
-            if sel_disp && focused { " ▶ " } else { "   " },
+            if sel_disp && focused {
+                format!(" {} ", props.icons.cursor)
+            } else {
+                "   ".into()
+            },
             props.palette.highlight_style(),
         ),
         Span::styled(
-            "󰃠 Display Backlight",
+            format!("{} Display Backlight", props.icons.display),
             if sel_disp {
                 props.palette.text_style().add_modifier(Modifier::BOLD)
             } else {
@@ -179,16 +184,33 @@ fn render_illumination_panel(
     };
     let sel_kbd = props.light_row == 1;
     if sel_kbd && focused {
-        buf.set_style(chunks[3], Style::default().bg(props.palette.row_highlight_bg()));
+        buf.set_style(
+            chunks[3],
+            Style::default().bg(props.palette.row_highlight_bg()),
+        );
     }
 
-    let kbd_line = Line::from(vec![
+    let step_filled = if props.icons.mode == GlyphMode::Ascii {
+        "##"
+    } else {
+        "██"
+    };
+    let step_empty = if props.icons.mode == GlyphMode::Ascii {
+        "--"
+    } else {
+        "░░"
+    };
+    let mut kbd_spans = vec![
         Span::styled(
-            if sel_kbd && focused { " ▶ " } else { "   " },
+            if sel_kbd && focused {
+                format!(" {} ", props.icons.cursor)
+            } else {
+                "   ".into()
+            },
             props.palette.highlight_style(),
         ),
         Span::styled(
-            "󰌌 Keyboard Backlight",
+            format!("{} Keyboard Backlight", props.icons.keyboard),
             if sel_kbd {
                 props.palette.text_style().add_modifier(Modifier::BOLD)
             } else {
@@ -201,7 +223,24 @@ fn render_illumination_panel(
                 .fg(props.palette.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-    ]);
+    ];
+    if chunks[3].width >= 48 && kbd_max <= 6 {
+        kbd_spans.push(Span::raw("  "));
+        for s in 1..=kbd_max {
+            if s > 1 {
+                kbd_spans.push(Span::raw(" "));
+            }
+            if s <= kbd_lvl {
+                kbd_spans.push(Span::styled(
+                    step_filled,
+                    Style::default().fg(props.palette.accent),
+                ));
+            } else {
+                kbd_spans.push(Span::styled(step_empty, props.palette.dim_style()));
+            }
+        }
+    }
+    let kbd_line = Line::from(kbd_spans);
     buf.set_line(chunks[3].x, chunks[3].y, &kbd_line, chunks[3].width);
 
     if chunks[4].width > 6 {
@@ -236,17 +275,13 @@ fn render_illumination_panel(
 }
 
 fn render_gpu_panel(area: Rect, buf: &mut Buffer, props: &HardwareViewProps<'_>, focused: bool) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [Enter]", props.palette.highlight_style()),
-            Span::styled(" Switch GPU Mode ", props.palette.dim_style()),
-        ])
-    });
+    let hint = focused.then(|| hint_spans(&[("Enter", "Switch GPU Mode")], props.palette));
 
+    let title = format!("² {} GPU & Graphics (supergfxctl)", props.icons.gpu);
     let inner = render_panel_block(
         buf,
         area,
-        "² GPU & Graphics (supergfxctl)",
+        &title,
         hint,
         focused,
         false,
@@ -339,11 +374,22 @@ fn render_gpu_panel(area: Rect, buf: &mut Buffer, props: &HardwareViewProps<'_>,
                 }
                 let line = Line::from(vec![
                     Span::styled(
-                        if is_sel && focused { " ▶ " } else { "   " },
+                        if is_sel && focused {
+                            format!(" {} ", props.icons.cursor)
+                        } else {
+                            "   ".into()
+                        },
                         props.palette.highlight_style(),
                     ),
                     Span::styled(
-                        if is_active { "◉ " } else { "○ " },
+                        format!(
+                            "{} ",
+                            if is_active {
+                                props.icons.active_dot
+                            } else {
+                                props.icons.inactive_dot
+                            }
+                        ),
                         Style::default().fg(if is_active {
                             props.palette.success
                         } else {
@@ -371,19 +417,14 @@ fn render_tuned_cpu_panel(
     props: &HardwareViewProps<'_>,
     focused: bool,
 ) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [↑↓]", props.palette.highlight_style()),
-            Span::styled(" Select  ", props.palette.dim_style()),
-            Span::styled("[Enter]", props.palette.highlight_style()),
-            Span::styled(" Apply Tuned ", props.palette.dim_style()),
-        ])
-    });
+    let hint =
+        focused.then(|| hint_spans(&[("↑↓", "Select"), ("Enter", "Apply Tuned")], props.palette));
 
+    let title = format!("³ {} CPU Scaling & tuned-adm", props.icons.cpu);
     let inner = render_panel_block(
         buf,
         area,
-        "³ CPU Scaling & tuned-adm",
+        &title,
         hint,
         focused,
         false,
@@ -482,11 +523,22 @@ fn render_tuned_cpu_panel(
 
             let line = Line::from(vec![
                 Span::styled(
-                    if is_sel && focused { " ▶ " } else { "   " },
+                    if is_sel && focused {
+                        format!(" {} ", props.icons.cursor)
+                    } else {
+                        "   ".into()
+                    },
                     props.palette.highlight_style(),
                 ),
                 Span::styled(
-                    if is_active { "● " } else { "○ " },
+                    format!(
+                        "{} ",
+                        if is_active {
+                            props.icons.active_dot
+                        } else {
+                            props.icons.inactive_dot
+                        }
+                    ),
                     Style::default().fg(if is_active {
                         props.palette.success
                     } else {
@@ -525,27 +577,27 @@ fn render_sensors_panel(
     focused: bool,
 ) {
     let rotor = if props.reduced_motion {
-        "◉"
+        props.icons.active_dot
     } else {
         rotor_glyph(props.rotor_angle)
     };
-    let bottom = Line::from(vec![
-        Span::styled(
-            format!(" {} {} RPM ", rotor, props.telemetry.primary_fan_rpm),
-            Style::default()
-                .fg(props.palette.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            if focused { "[↑↓] Scroll " } else { "" },
-            props.palette.dim_style(),
-        ),
-    ]);
+    let mut bottom_spans = vec![Span::styled(
+        format!(" {} {} RPM ", rotor, props.telemetry.primary_fan_rpm),
+        Style::default()
+            .fg(props.palette.primary)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if focused {
+        bottom_spans.push(Span::styled("↑↓", props.palette.keycap_style()));
+        bottom_spans.push(Span::styled(" Scroll ", props.palette.dim_style()));
+    }
+    let bottom = Line::from(bottom_spans);
 
+    let title = format!("⁴ {} Thermal & Fan Sensor Matrix", props.icons.sensor);
     let inner = render_panel_block(
         buf,
         area,
-        "⁴ Thermal & Fan Sensor Matrix",
+        &title,
         Some(bottom),
         focused,
         false,

@@ -9,8 +9,9 @@ use crate::toolbox::{NetDiagState, PingResult, ToolboxState};
 use crate::ui::animation::{
     draw_divider, draw_scrollbar, draw_smooth_bar, pulse_color, truncate_chars,
 };
+use crate::ui::icons::IconSet;
 use crate::ui::theme::ThemePalette;
-use crate::ui::widgets::render_panel_block;
+use crate::ui::widgets::{hint_spans, render_panel_block};
 
 pub struct ToolboxViewProps<'a> {
     pub state: &'a ToolboxState,
@@ -21,6 +22,7 @@ pub struct ToolboxViewProps<'a> {
     pub phase_secs: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
 }
 
 /// Render Tab 6 (Toolbox) as a 2x2 diagnostics grid and return panel Rects.
@@ -60,31 +62,22 @@ pub fn render_toolbox_view(
     vec![top_cols[0], top_cols[1], bot_cols[0], bot_cols[1]]
 }
 
-fn render_sysinfo_panel(
-    area: Rect,
-    buf: &mut Buffer,
-    props: &ToolboxViewProps<'_>,
-    focused: bool,
-) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [Enter]", props.palette.highlight_style()),
-            Span::styled(" Re-run  ", props.palette.dim_style()),
-            Span::styled("[u]", props.palette.highlight_style()),
-            Span::styled(" Updates ", props.palette.dim_style()),
-        ])
-    });
+fn render_sysinfo_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, focused: bool) {
+    let hint = focused.then(|| hint_spans(&[("Enter", "Re-run"), ("u", "Updates")], props.palette));
 
     let title = if props.state.sysinfo.source == "fallback" {
-        "¹ System Info · fastfetch (fallback)"
+        format!(
+            "¹ {} System Info · fastfetch (fallback)",
+            props.icons.toolbox
+        )
     } else {
-        "¹ System Info · fastfetch"
+        format!("¹ {} System Info · fastfetch", props.icons.toolbox)
     };
 
     let inner = render_panel_block(
         buf,
         area,
-        title,
+        &title,
         hint,
         focused,
         false,
@@ -184,7 +177,14 @@ fn render_sysinfo_panel(
             y += 1;
         }
         if has_sb {
-            draw_scrollbar(buf, sb_rect, sys.rows.len(), avail_rows, start, props.palette);
+            draw_scrollbar(
+                buf,
+                sb_rect,
+                sys.rows.len(),
+                avail_rows,
+                start,
+                props.palette,
+            );
         }
     }
 
@@ -261,23 +261,14 @@ fn build_updates_line(props: &ToolboxViewProps<'_>, max_width: usize) -> Line<'s
     ])
 }
 
-fn render_storage_panel(
-    area: Rect,
-    buf: &mut Buffer,
-    props: &ToolboxViewProps<'_>,
-    focused: bool,
-) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [j/k]", props.palette.highlight_style()),
-            Span::styled(" Scroll ", props.palette.dim_style()),
-        ])
-    });
+fn render_storage_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, focused: bool) {
+    let hint = focused.then(|| hint_spans(&[("j/k", "Scroll")], props.palette));
 
+    let title = format!("² {} Storage · df", props.icons.storage);
     let inner = render_panel_block(
         buf,
         area,
-        "² Storage · df",
+        &title,
         hint,
         focused,
         false,
@@ -376,25 +367,14 @@ fn render_storage_panel(
     }
 }
 
-fn render_health_panel(
-    area: Rect,
-    buf: &mut Buffer,
-    props: &ToolboxViewProps<'_>,
-    focused: bool,
-) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [e]", props.palette.highlight_style()),
-            Span::styled(" Err/Warn  ", props.palette.dim_style()),
-            Span::styled("[j/k]", props.palette.highlight_style()),
-            Span::styled(" Scroll ", props.palette.dim_style()),
-        ])
-    });
+fn render_health_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, focused: bool) {
+    let hint = focused.then(|| hint_spans(&[("e", "Err/Warn"), ("j/k", "Scroll")], props.palette));
 
+    let title = format!("³ {} Health · systemd + journal", props.icons.health);
     let inner = render_panel_block(
         buf,
         area,
-        "³ Health · systemd + journal",
+        &title,
         hint,
         focused,
         false,
@@ -483,7 +463,10 @@ fn render_health_panel(
             buf.set_string(
                 inner.x + 1,
                 y,
-                truncate_chars("No journal entries ✓", inner.width.saturating_sub(1) as usize),
+                truncate_chars(
+                    "No journal entries ✓",
+                    inner.width.saturating_sub(1) as usize,
+                ),
                 Style::default().fg(props.palette.success),
             );
         }
@@ -542,19 +525,16 @@ fn render_health_panel(
 }
 
 fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, focused: bool) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [p]", props.palette.highlight_style()),
-            Span::styled(" Ping  ", props.palette.dim_style()),
-            Span::styled("[j/k]", props.palette.highlight_style()),
-            Span::styled(" Scroll ", props.palette.dim_style()),
-        ])
-    });
+    let hint = focused.then(|| hint_spans(&[("p", "Ping"), ("j/k", "Scroll")], props.palette));
 
+    let title = format!(
+        "⁴ {} Network Diagnostics · ip / ss / ping",
+        props.icons.network
+    );
     let inner = render_panel_block(
         buf,
         area,
-        "⁴ Network Diagnostics · ip / ss / ping",
+        &title,
         hint,
         focused,
         false,
@@ -664,7 +644,10 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
         buf.set_string(
             inner.x + 1,
             y,
-            truncate_chars("No listening sockets", inner.width.saturating_sub(1) as usize),
+            truncate_chars(
+                "No listening sockets",
+                inner.width.saturating_sub(1) as usize,
+            ),
             props.palette.dim_style(),
         );
         return;
@@ -683,7 +666,11 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
         }
         let proto_col = format!(" {:<4} ", truncate_chars(&sock.proto, 4));
         let addr_port = format!("{}:{}", sock.addr, sock.port);
-        let addr_col = format!("{:<w$} ", truncate_chars(&addr_port, addr_col_w), w = addr_col_w);
+        let addr_col = format!(
+            "{:<w$} ",
+            truncate_chars(&addr_port, addr_col_w),
+            w = addr_col_w
+        );
         let proc_str = match (&sock.process, sock.pid) {
             (Some(p), Some(pid)) => format!("{}({})", p, pid),
             (Some(p), None) => p.clone(),
@@ -700,10 +687,7 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
                 }),
             ),
             Span::styled(addr_col, props.palette.text_style()),
-            Span::styled(
-                truncate_chars(&proc_str, proc_w),
-                props.palette.dim_style(),
-            ),
+            Span::styled(truncate_chars(&proc_str, proc_w), props.palette.dim_style()),
         ]);
         buf.set_line(inner.x, y, &line, row_w);
         y += 1;
@@ -759,7 +743,10 @@ fn build_ping_line(
     if net.ping_lan.is_none() && net.ping_wan.is_none() {
         return Line::from(vec![
             label,
-            Span::styled(truncate_chars("press [p]", val_w), props.palette.dim_style()),
+            Span::styled(
+                truncate_chars("press [p]", val_w),
+                props.palette.dim_style(),
+            ),
         ]);
     }
 

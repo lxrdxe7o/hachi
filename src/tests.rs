@@ -9,14 +9,15 @@ use crate::cli_tools::{
     parse_rfkill_list, parse_supergfx_modes, parse_tuned_list, parse_upower_info,
     parse_wpctl_sinks, parse_wpctl_volume, AudioSink, ToolAvailability,
 };
-use crate::toolbox::{
-    fetch_disks, fetch_health, fetch_net, fetch_sysinfo, parse_apt_upgradable, parse_checkupdates,
-    parse_df, parse_dnf_check_update, parse_failed_units, parse_fastfetch_logo,
-    parse_fastfetch_pipe, parse_flatpak_updates, parse_ip_br_addr, parse_ip_route_default,
-    parse_journal, parse_ping, parse_ss_listen,
-};
+use crate::config::{parse_config, serialize_config, HachiConfig};
 use crate::daemon::{
     format_fan_curve_data, parse_asusctl_fan_curve, FanCurve, FanPoint, PowerProfile,
+};
+use crate::fonts::{
+    build_font_entries, parse_alacritty_font, parse_fc_list_families, parse_foot_font,
+    parse_ghostty_font, parse_gsettings_font, parse_kitty_font, update_alacritty_toml,
+    update_foot_ini, update_ghostty_config, update_kitty_config, update_wezterm_lua,
+    write_config_preserving_symlink, FontTarget,
 };
 use crate::processes::{
     build_visible_rows, format_bytes, format_cpu_time, parse_etc_passwd, parse_pid_io,
@@ -26,13 +27,20 @@ use crate::processes::{
 use crate::telemetry::{
     parse_proc_meminfo, parse_proc_net_dev, parse_proc_stat, TelemetryHistory, TelemetrySnapshot,
 };
+use crate::toolbox::{
+    fetch_disks, fetch_health, fetch_net, fetch_sysinfo, parse_apt_upgradable, parse_checkupdates,
+    parse_df, parse_dnf_check_update, parse_failed_units, parse_fastfetch_logo,
+    parse_fastfetch_pipe, parse_flatpak_updates, parse_ip_br_addr, parse_ip_route_default,
+    parse_journal, parse_ping, parse_ss_listen,
+};
 use crate::ui::animation::{
     format_rate_kbs, format_uptime, lerp_rgb, rotor_glyph, truncate_chars, SpringValue,
 };
+use crate::ui::font_modal::{filter_font_entries, FontFilterTab};
 use crate::ui::theme::{ThemePalette, ThemePreset};
 use crate::ui::views_processes::ProcessModal;
 use crate::ui::widgets::{filter_commands, ActiveTab};
-use crate::ui::AmbientMode;
+use crate::ui::{AmbientMode, GlyphMode, HeaderLogoStyle, UiDensity};
 
 #[test]
 fn test_power_profile_cycle() {
@@ -868,7 +876,7 @@ fn test_toolbox_tab_interactions_and_palette() {
     let matches = filter_commands("fastfetch");
     assert!(matches.iter().any(|c| c.id == "fastfetch_refresh"));
 
-    // Refined theme highlight differs cleanly from panel surface across all presets
+    // Refined theme highlight differs cleanly from panel surface across all 7 presets
     for preset in ThemePreset::all() {
         let pal = ThemePalette::from_preset(preset);
         assert_ne!(pal.row_highlight_bg(), pal.surface_elevated);
@@ -892,6 +900,321 @@ fn test_toolbox_tab_interactions_and_palette() {
             .unwrap();
     }
     assert!(!app.effects.has_active_effects());
+}
+
+#[test]
+fn test_config_roundtrip() {
+    let cfg = HachiConfig {
+        theme: ThemePreset::TokyoNight,
+        ambient: AmbientMode::CyberRain,
+        glyph_mode: GlyphMode::Unicode,
+        header_style: HeaderLogoStyle::Katana,
+        density: UiDensity::Compact,
+        reduced_motion: true,
+        font_target: FontTarget::Kitty,
+    };
+    let serialized = serialize_config(&cfg);
+    let parsed = parse_config(&serialized);
+    assert_eq!(parsed, cfg);
+
+    // Invalid keys and malformed lines fall back safely to defaults
+    let messy = "# comment\nunknown_key = foo\ntheme = nonexistent\nreduced_motion = not_a_bool\ndensity = compact\n";
+    let parsed_messy = parse_config(messy);
+    assert_eq!(parsed_messy.theme, ThemePreset::Ronin);
+    assert_eq!(parsed_messy.density, UiDensity::Compact);
+    assert!(!parsed_messy.reduced_motion);
+}
+
+#[test]
+fn test_font_parsers_and_config_updaters() {
+    let fc_out =
+        "MesloLGS NF\nJetBrainsMono Nerd Font,JetBrainsMono NF\nJetBrainsMono NF ExtraBold\nJetBrainsMonoNL NF\nSource Code Pro\nSource Code Pro Semibold\nNoto Color Emoji\nAdwaita Mono\nMesloLGS NF\n";
+    let all_fams = parse_fc_list_families(fc_out);
+    assert!(all_fams.contains(&"MesloLGS NF".to_string()));
+    assert!(all_fams.contains(&"JetBrainsMono NF".to_string()));
+    assert_eq!(
+        all_fams
+            .iter()
+            .filter(|f| f.as_str() == "MesloLGS NF")
+            .count(),
+        1
+    );
+
+    let mono_fams = vec![
+        "MesloLGS NF".into(),
+        "JetBrainsMono Nerd Font".into(),
+        "JetBrainsMono NF ExtraBold".into(),
+        "JetBrainsMonoNL NF".into(),
+        "Source Code Pro".into(),
+        "Source Code Pro Semibold".into(),
+        "Noto Color Emoji".into(),
+        "Adwaita Mono".into(),
+    ];
+    let entries = build_font_entries(&all_fams, &mono_fams);
+    let meslo = entries.iter().find(|e| e.id == "meslo").unwrap();
+    assert!(meslo.installed);
+    assert_eq!(meslo.family_name, "MesloLGS NF");
+    let fira = entries.iter().find(|e| e.id == "fira_code").unwrap();
+    assert!(!fira.installed);
+    assert_eq!(fira.archive_name.as_deref(), Some("FiraCode"));
+    let adwaita_plain = entries
+        .iter()
+        .find(|e| e.family_name == "Adwaita Mono")
+        .unwrap();
+    assert!(adwaita_plain.installed);
+    assert!(!adwaita_plain.is_nerd_font);
+    assert!(entries.iter().any(|e| e.family_name == "Source Code Pro"));
+    assert!(entries
+        .iter()
+        .any(|e| e.family_name == "JetBrainsMono Nerd Font"));
+    assert!(!entries
+        .iter()
+        .any(|e| e.family_name == "JetBrainsMono NF ExtraBold"));
+    assert!(!entries
+        .iter()
+        .any(|e| e.family_name == "Source Code Pro Semibold"));
+    assert!(!entries
+        .iter()
+        .any(|e| e.family_name == "JetBrainsMonoNL NF"));
+    assert!(!entries.iter().any(|e| e.family_name == "Noto Color Emoji"));
+
+    // Ghostty updater preserves comments and other directives
+    let ghostty_in = "## Theme\ntheme = Cutie Pro\nfont-family = MesloLGS Nerd Font\nfont-size = 12\nbackground = #000000\n";
+    let ghostty_out = update_ghostty_config(ghostty_in, "JetBrainsMono Nerd Font", Some(13.5));
+    assert!(ghostty_out.contains("## Theme"));
+    assert!(ghostty_out.contains("theme = Cutie Pro"));
+    assert_eq!(
+        parse_ghostty_font(&ghostty_out),
+        (Some("JetBrainsMono Nerd Font".into()), Some(13.5))
+    );
+    let ghostty_fresh =
+        update_ghostty_config("background = #000000\n", "Hack Nerd Font", Some(11.0));
+    assert_eq!(
+        parse_ghostty_font(&ghostty_fresh),
+        (Some("Hack Nerd Font".into()), Some(11.0))
+    );
+
+    // Kitty updater preserves bold_font and theme include
+    let kitty_in = "include ./kitty-themes/Monokai.conf\nfont_family             MesloLGS Nerd Font\nfont_size               12.0\nbold_font               auto\n";
+    let kitty_out = update_kitty_config(kitty_in, "FiraCode Nerd Font", Some(12.5));
+    assert!(kitty_out.contains("bold_font               auto"));
+    assert_eq!(
+        parse_kitty_font(&kitty_out),
+        (Some("FiraCode Nerd Font".into()), Some(12.5))
+    );
+
+    // Alacritty TOML updater
+    let alac_in =
+        "[window]\nopacity = 0.9\n\n[font]\nsize = 11\n\n[font.normal]\nfamily = \"Hack\"\n";
+    let alac_out = update_alacritty_toml(alac_in, "CaskaydiaCove Nerd Font", Some(12.0));
+    assert_eq!(
+        parse_alacritty_font(&alac_out),
+        (Some("CaskaydiaCove Nerd Font".into()), Some(12.0))
+    );
+    let alac_fresh =
+        update_alacritty_toml("[window]\nopacity = 1.0\n", "ZedMono Nerd Font", Some(11.5));
+    assert_eq!(
+        parse_alacritty_font(&alac_fresh),
+        (Some("ZedMono Nerd Font".into()), Some(11.5))
+    );
+
+    // Foot INI updater
+    let foot_in = "[main]\nfont=Hack:size=10\npad=4x4\n";
+    let foot_out = update_foot_ini(foot_in, "IosevkaTerm Nerd Font", Some(11.5));
+    assert!(foot_out.contains("pad=4x4"));
+    assert_eq!(
+        parse_foot_font(&foot_out),
+        (Some("IosevkaTerm Nerd Font".into()), Some(11.5))
+    );
+
+    // WezTerm Lua updater
+    let wez_in = "local wezterm = require 'wezterm'\nreturn {\n  font = wezterm.font(\"Hack\"),\n  font_size = 11,\n}\n";
+    let wez_out = update_wezterm_lua(wez_in, "GeistMono Nerd Font", Some(12.5)).unwrap();
+    assert!(wez_out.contains("wezterm.font(\"GeistMono Nerd Font\")"));
+    assert!(wez_out.contains("12.5"));
+    assert!(update_wezterm_lua("return {}\n", "Hack", None).is_none());
+
+    // GSettings parser
+    assert_eq!(
+        parse_gsettings_font("'Adwaita Mono 11'\n"),
+        (Some("Adwaita Mono".into()), Some(11.0))
+    );
+
+    // Symlink-preserving config writer
+    let dir = std::env::temp_dir().join(format!("hachi-symlink-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let real_path = dir.join("real.conf");
+    let link_path = dir.join("link.conf");
+    std::fs::write(&real_path, "font-family = Old\n").unwrap();
+    std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+    write_config_preserving_symlink(&link_path, "font-family = JetBrainsMono Nerd Font\n").unwrap();
+    assert!(std::fs::symlink_metadata(&link_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&real_path).unwrap(),
+        "font-family = JetBrainsMono Nerd Font\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_font_studio_modal_and_appearance_controls() {
+    let mut app = App::new_detached();
+
+    // Open Nerd Font Studio via 'f' on Overview tab
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(app.font_modal.open);
+
+    // Render across all test viewport sizes cleanly
+    for (w, h) in [(140, 42), (100, 30), (80, 24), (40, 12)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    // Search '/' -> "fira" -> Esc exits search focus without closing modal
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.font_modal.search_focused);
+    for ch in "fira".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let filtered = filter_font_entries(
+        &app.fonts.entries,
+        app.font_modal.filter_tab,
+        &app.font_modal.query,
+    );
+    assert!(filtered.iter().any(|e| e.id == "fira_code"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.font_modal.search_focused);
+    assert!(app.font_modal.open);
+
+    // Tab cycles filter pills (All -> Installed -> Downloadable)
+    assert_eq!(app.font_modal.filter_tab, FontFilterTab::All);
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.font_modal.filter_tab, FontFilterTab::Installed);
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.font_modal.filter_tab, FontFilterTab::Downloadable);
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.font_modal.filter_tab, FontFilterTab::All);
+
+    // Size adjustment (+/-)
+    let start_size = app.fonts.active_size;
+    app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+    assert!((app.fonts.active_size - (start_size + 0.5)).abs() < 0.01);
+    app.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+    assert!((app.fonts.active_size - start_size).abs() < 0.01);
+
+    // In-modal appearance hotkeys (g, L, d, c, t)
+    let g0 = app.glyph_mode;
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_ne!(app.glyph_mode, g0);
+
+    let l0 = app.header_style;
+    app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT));
+    assert_ne!(app.header_style, l0);
+
+    let d0 = app.density;
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_ne!(app.density, d0);
+
+    let c0 = app.theme.preset;
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert_ne!(app.theme.preset, c0);
+
+    let t0 = app.fonts.target;
+    app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert_ne!(app.fonts.target, t0);
+
+    // Esc closes modal cleanly
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.font_modal.open);
+}
+
+#[test]
+fn test_all_themes_densities_glyphs_and_logos_render() {
+    for preset in ThemePreset::all() {
+        let pal = ThemePalette::from_preset(preset);
+        assert_ne!(pal.row_highlight_bg(), pal.surface_elevated);
+    }
+
+    let mut app = App::new_detached();
+    for (w, h) in [(120, 36), (76, 22)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        for glyph in GlyphMode::all() {
+            app.glyph_mode = glyph;
+            for logo in HeaderLogoStyle::all() {
+                app.header_style = logo;
+                for density in [UiDensity::Spacious, UiDensity::Compact] {
+                    app.density = density;
+                    for tab in ActiveTab::all() {
+                        app.active_tab = tab;
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // Global 'd' toggles density
+    app.active_tab = ActiveTab::Overview;
+    let d0 = app.density;
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_ne!(app.density, d0);
+
+    // System tab Panel 4 inline cycling with Left/Right
+    app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.panel_focus[ActiveTab::System.index()], 3);
+
+    // Row 0 = font_studio -> Right increases font size
+    let sz0 = app.fonts.active_size;
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert!((app.fonts.active_size - (sz0 + 0.5)).abs() < 0.01);
+
+    // Row 1 = theme_cycle -> Right switches theme
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let th0 = app.theme.preset;
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_ne!(app.theme.preset, th0);
+
+    // Row 2 = glyph_cycle -> Right switches glyph mode
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let gm0 = app.glyph_mode;
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_ne!(app.glyph_mode, gm0);
+
+    // Row 3 = header_style_cycle -> Right switches logo style
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let hs0 = app.header_style;
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_ne!(app.header_style, hs0);
+
+    // Tab 5 'f' STILL opens process filter, NOT Font Studio
+    app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(app.proc_tab.filter_editing);
+    assert!(!app.font_modal.open);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Command palette ':theme' + Enter STILL cycles theme
+    let prev_theme = app.theme.preset;
+    app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+    for ch in "theme".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_ne!(app.theme.preset, prev_theme);
 }
 
 #[test]
@@ -919,7 +1242,10 @@ fn test_process_row_cache_invalidation() {
     app.proc_tab.options.filter = "rust".into();
     let filtered_len = app.proc_tab.cached_visible_rows().len();
     assert_eq!(filtered_len, 1);
-    assert_eq!(app.proc_tab.cached_visible_rows()[0].info.name, "rust-analyzer");
+    assert_eq!(
+        app.proc_tab.cached_visible_rows()[0].info.name,
+        "rust-analyzer"
+    );
 
     // Clearing filter + toggling tree mode invalidates cache cleanly
     app.proc_tab.options.filter.clear();

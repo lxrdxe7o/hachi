@@ -16,8 +16,9 @@ use crate::processes::{
 };
 use crate::telemetry::TelemetrySnapshot;
 use crate::ui::animation::{draw_smooth_bar, lerp_rgb, pulse_color, truncate_chars};
-use crate::ui::theme::ThemePalette;
-use crate::ui::widgets::render_panel_block;
+use crate::ui::icons::IconSet;
+use crate::ui::theme::{dim_backdrop, ThemePalette};
+use crate::ui::widgets::{hint_spans, render_panel_block};
 
 /// Modal state local to the Processes tab
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -76,6 +77,7 @@ pub struct ProcessesViewProps<'a> {
     pub phase_secs: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
 }
 
 /// Render the full btop-style Processes tab + any active process modal.
@@ -131,9 +133,16 @@ pub fn render_processes_view(
             name,
             signal,
             signal_name,
-        } => {
-            render_confirm_signal_modal(area, buf, *pid, name, *signal, signal_name, props.palette)
-        }
+        } => render_confirm_signal_modal(
+            area,
+            buf,
+            *pid,
+            name,
+            *signal,
+            signal_name,
+            props.palette,
+            props.icons,
+        ),
         ProcessModal::SignalPicker {
             pid,
             name,
@@ -149,6 +158,7 @@ pub fn render_processes_view(
             props.phase_secs,
             props.reduced_motion,
             props.palette,
+            props.icons,
         ),
         ProcessModal::PriorityEditor {
             pid,
@@ -167,6 +177,7 @@ pub fn render_processes_view(
             *ionice_level,
             *active_row,
             props.palette,
+            props.icons,
         ),
     }
 
@@ -193,17 +204,23 @@ fn render_ribbon(area: Rect, buf: &mut Buffer, props: &ProcessesViewProps<'_>) {
 
     // Row 0: Process state counts + Pause/Follow/Filter status
     let mut left_spans = vec![
-        Span::styled(" 󰒓 Tasks ", props.palette.title_style()),
+        Span::styled(
+            format!(" {} Tasks ", props.icons.process),
+            props.palette.title_style(),
+        ),
         Span::styled(
             format!("{} ", s.total),
             props.palette.text_style().add_modifier(Modifier::BOLD),
         ),
         Span::styled("│ ", props.palette.dim_style()),
         Span::styled(
-            format!("● {} run ", s.running),
+            format!("{} {} run ", props.icons.active_dot, s.running),
             Style::default().fg(run_col).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("○ {} slp ", s.sleeping), props.palette.dim_style()),
+        Span::styled(
+            format!("{} {} slp ", props.icons.inactive_dot, s.sleeping),
+            props.palette.dim_style(),
+        ),
         Span::styled(format!("{} idl ", s.idle), props.palette.dim_style()),
     ];
     if s.zombie > 0 {
@@ -259,21 +276,15 @@ fn render_ribbon(area: Rect, buf: &mut Buffer, props: &ProcessesViewProps<'_>) {
     }
     if props.follow_pid {
         right_spans.push(Span::styled(
-            " ◉ FOLLOW ",
-            Style::default()
-                .fg(props.palette.bg)
-                .bg(props.palette.primary)
-                .add_modifier(Modifier::BOLD),
+            format!(" {} FOLLOW ", props.icons.active_dot),
+            props.palette.badge_style(props.palette.primary),
         ));
         right_spans.push(Span::raw(" "));
     }
     if props.paused {
         right_spans.push(Span::styled(
             " ⏸ PAUSED ",
-            Style::default()
-                .fg(props.palette.bg)
-                .bg(props.palette.warning)
-                .add_modifier(Modifier::BOLD),
+            props.palette.badge_style(props.palette.warning),
         ));
     }
 
@@ -409,22 +420,21 @@ fn render_detail_inspector(area: Rect, buf: &mut Buffer, props: &ProcessesViewPr
     };
 
     let title = format!(
-        "󰍉 Process Inspector · PID {} ({})",
+        "{} Process Inspector · PID {} ({})",
+        props.icons.inspector,
         proc_info.pid,
         truncate_chars(&proc_info.name, 22)
     );
-    let bottom = Line::from(vec![
-        Span::styled(" [t]", props.palette.highlight_style()),
-        Span::styled(" TERM  ", props.palette.dim_style()),
-        Span::styled("[K]", props.palette.highlight_style()),
-        Span::styled(" KILL  ", props.palette.dim_style()),
-        Span::styled("[s]", props.palette.highlight_style()),
-        Span::styled(" Signal  ", props.palette.dim_style()),
-        Span::styled("[n]", props.palette.highlight_style()),
-        Span::styled(" Nice/IO  ", props.palette.dim_style()),
-        Span::styled("[Enter/Esc]", props.palette.highlight_style()),
-        Span::styled(" Close ", props.palette.dim_style()),
-    ]);
+    let bottom = hint_spans(
+        &[
+            ("t", "TERM"),
+            ("K", "KILL"),
+            ("s", "Signal"),
+            ("n", "Nice/IO"),
+            ("Enter/Esc", "Close"),
+        ],
+        props.palette,
+    );
 
     let inner = render_panel_block(
         buf,
@@ -719,21 +729,22 @@ fn render_process_table(
 
     let bottom_hints = Line::from(vec![
         Span::styled(
-            format!(" {} · ", range_txt),
+            format!(" {} ·", range_txt),
             Style::default().fg(props.palette.accent),
         ),
-        Span::styled("[/]", props.palette.highlight_style()),
-        Span::styled("Filter ", props.palette.dim_style()),
-        Span::styled("[e]", props.palette.highlight_style()),
-        Span::styled("Tree ", props.palette.dim_style()),
-        Span::styled("[Enter]", props.palette.highlight_style()),
-        Span::styled("Inspect ", props.palette.dim_style()),
-        Span::styled("[t/K/s]", props.palette.highlight_style()),
-        Span::styled("Sig ", props.palette.dim_style()),
-        Span::styled("[n]", props.palette.highlight_style()),
-        Span::styled("Nice ", props.palette.dim_style()),
-        Span::styled("[p]", props.palette.highlight_style()),
-        Span::styled("Pause ", props.palette.dim_style()),
+        Span::raw(" "),
+        Span::styled("/", props.palette.keycap_style()),
+        Span::styled(" Filter ", props.palette.dim_style()),
+        Span::styled("e", props.palette.keycap_style()),
+        Span::styled(" Tree ", props.palette.dim_style()),
+        Span::styled("Enter", props.palette.keycap_style()),
+        Span::styled(" Inspect ", props.palette.dim_style()),
+        Span::styled("t/K/s", props.palette.keycap_style()),
+        Span::styled(" Sig ", props.palette.dim_style()),
+        Span::styled("n", props.palette.keycap_style()),
+        Span::styled(" Nice ", props.palette.dim_style()),
+        Span::styled("p", props.palette.keycap_style()),
+        Span::styled(" Pause ", props.palette.dim_style()),
     ]);
 
     let title = if props.options.tree_mode {
@@ -1124,6 +1135,7 @@ fn centered_modal_rect(w_pct: u16, h_pct: u16, min_w: u16, min_h: u16, area: Rec
     Rect::new(x, y, w, h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_confirm_signal_modal(
     screen: Rect,
     buf: &mut Buffer,
@@ -1132,11 +1144,13 @@ fn render_confirm_signal_modal(
     signal: u8,
     signal_name: &'static str,
     palette: &ThemePalette,
+    icons: &IconSet,
 ) {
     let area = centered_modal_rect(48, 30, 34, 8, screen);
     if area.width < 20 || area.height < 6 {
         return;
     }
+    dim_backdrop(buf, *buf.area(), palette);
     Clear.render(area, buf);
     buf.set_style(area, Style::default().bg(palette.surface_elevated));
 
@@ -1147,7 +1161,7 @@ fn render_confirm_signal_modal(
     };
     let block = Block::default()
         .title(Span::styled(
-            format!(" ⚠ Confirm {} ({}) ", signal_name, signal),
+            format!(" {} Confirm {} ({}) ", icons.warn, signal_name, signal),
             Style::default().fg(border_col).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -1198,28 +1212,36 @@ fn render_signal_picker_modal(
     phase_secs: f32,
     reduced_motion: bool,
     palette: &ThemePalette,
+    icons: &IconSet,
 ) {
     let area = centered_modal_rect(58, 64, 38, 13, screen);
     if area.width < 26 || area.height < 8 {
         return;
     }
+    dim_backdrop(buf, *buf.area(), palette);
     Clear.render(area, buf);
     buf.set_style(area, Style::default().bg(palette.surface_elevated));
 
     let block = Block::default()
         .title(Span::styled(
             format!(
-                " 󰐥 Send Signal · PID {} ({}) ",
+                " {} Send Signal · PID {} ({}) ",
+                icons.signal,
                 pid,
                 truncate_chars(name, 16)
             ),
             palette.title_style(),
         ))
         .title_bottom(
-            Line::from(Span::styled(
-                " [↑↓] Pick  [0-9] Custom#  [Enter] Send  [Esc] Cancel ",
-                palette.dim_style(),
-            ))
+            hint_spans(
+                &[
+                    ("↑↓", "Pick"),
+                    ("0-9", "Custom#"),
+                    ("Enter", "Send"),
+                    ("Esc", "Cancel"),
+                ],
+                palette,
+            )
             .right_aligned(),
         )
         .borders(Borders::ALL)
@@ -1321,28 +1343,36 @@ fn render_priority_modal(
     ionice_level: u8,
     active_row: usize,
     palette: &ThemePalette,
+    icons: &IconSet,
 ) {
     let area = centered_modal_rect(56, 42, 38, 11, screen);
     if area.width < 26 || area.height < 8 {
         return;
     }
+    dim_backdrop(buf, *buf.area(), palette);
     Clear.render(area, buf);
     buf.set_style(area, Style::default().bg(palette.surface_elevated));
 
     let block = Block::default()
         .title(Span::styled(
             format!(
-                " 󰓅 Priority & I/O · PID {} ({}) ",
+                " {} Priority & I/O · PID {} ({}) ",
+                icons.power,
                 pid,
                 truncate_chars(name, 16)
             ),
             palette.title_style(),
         ))
         .title_bottom(
-            Line::from(Span::styled(
-                " [↑↓] Row  [←→] Adjust  [Enter] Apply  [Esc] Close ",
-                palette.dim_style(),
-            ))
+            hint_spans(
+                &[
+                    ("↑↓", "Row"),
+                    ("←→", "Adjust"),
+                    ("Enter", "Apply"),
+                    ("Esc", "Close"),
+                ],
+                palette,
+            )
             .right_aligned(),
         )
         .borders(Borders::ALL)

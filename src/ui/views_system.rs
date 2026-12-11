@@ -6,18 +6,23 @@ use ratatui::{
     text::{Line, Span},
     widgets::{
         canvas::{Canvas, Line as CanvasLine},
-        Sparkline, Widget,
+        Block, Borders, Sparkline, Widget,
     },
 };
 
 use crate::cli_tools::ToolsState;
 use crate::daemon::HardwareState;
+use crate::fonts::format_pt_size;
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
-    draw_divider, draw_smooth_bar, format_rate_kbs, format_uptime, pulse_color, truncate_chars,
+    draw_divider, draw_scrollbar, draw_smooth_bar, format_rate_kbs, format_uptime, pulse_color,
+    truncate_chars,
 };
-use crate::ui::theme::ThemePalette;
-use crate::ui::widgets::render_panel_block;
+use crate::ui::effects::AmbientMode;
+use crate::ui::header_art::HeaderLogoStyle;
+use crate::ui::icons::{GlyphMode, IconSet};
+use crate::ui::theme::{ThemePalette, UiDensity};
+use crate::ui::widgets::{hint_spans, render_panel_block};
 
 pub struct SystemViewProps<'a> {
     pub hardware: &'a HardwareState,
@@ -31,16 +36,27 @@ pub struct SystemViewProps<'a> {
     pub phase_secs: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
+    pub active_font: &'a str,
+    pub active_font_size: f32,
+    pub glyph_mode: GlyphMode,
+    pub header_style: HeaderLogoStyle,
+    pub density: UiDensity,
+    pub ambient_mode: AmbientMode,
 }
 
-pub const SYSTEM_ACTIONS: [(&str, &str); 7] = [
-    ("bat_oneshot", "⚡ Battery One-Shot 100% Charge"),
-    ("wifi_rescan", "󰖩 Rescan Wi-Fi Networks (nmcli)"),
-    ("refresh_all", "󰑐 Refresh All Hardware & CLI Backends"),
-    ("fx_cycle", "✿ Cycle Ambient Particle Shader"),
-    ("theme_cycle", "󰏘 Cycle Visual Color Theme"),
-    ("updates_check", "󰚰 Check Package Updates"),
-    ("net_ping", "󰓅 Ping Test (LAN + WAN)"),
+pub const SYSTEM_ACTIONS: [(&str, &str); 11] = [
+    ("font_studio", "Nerd Font Studio"),
+    ("theme_cycle", "Color Theme"),
+    ("glyph_cycle", "Glyph Pack"),
+    ("header_style_cycle", "Header Logo"),
+    ("density_toggle", "Layout Density"),
+    ("fx_cycle", "Ambient FX Mode"),
+    ("bat_oneshot", "Battery One-Shot 100% Charge"),
+    ("wifi_rescan", "Rescan Wi-Fi Networks (nmcli)"),
+    ("refresh_all", "Refresh All Hardware & CLI Backends"),
+    ("updates_check", "Check Package Updates"),
+    ("net_ping", "Ping Test (LAN + WAN)"),
 ];
 
 /// Render Tab 4 (System & Telemetry) as a 2x2 grid and return panel Rects.
@@ -86,10 +102,11 @@ fn render_cpu_canvas_panel(
         Span::styled(" ━ Temp°C ", Style::default().fg(props.palette.secondary)),
     ]);
 
+    let title = format!("¹ {} Live CPU & Thermal Telemetry", props.icons.cpu);
     let inner = render_panel_block(
         buf,
         area,
-        "¹ Live CPU & Thermal Telemetry",
+        &title,
         Some(bottom),
         focused,
         false,
@@ -101,12 +118,26 @@ fn render_cpu_canvas_panel(
         return;
     }
 
+    let core_count = props.telemetry.per_core_pct.len().min(24);
+    let cols: usize = if inner.width >= 54 && core_count > 12 {
+        6
+    } else {
+        4
+    };
+    let needed_core_rows = if core_count == 0 {
+        0
+    } else {
+        core_count.div_ceil(cols) as u16
+    };
+    let max_core_rows = if inner.height >= 10 { 4 } else { 2 };
+    let core_rows = needed_core_rows.min(max_core_rows);
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(4),
-            Constraint::Length(3),
+            Constraint::Length(core_rows),
         ])
         .split(inner);
 
@@ -186,12 +217,11 @@ fn render_cpu_canvas_panel(
             .render(canvas_area, buf);
     }
 
-    // Per-core mini bars (up to 16 cores in 2 columns)
+    // Per-core mini bars (up to 24 cores dynamically laid out in 4 or 6 columns)
     let cores_area = chunks[2];
-    if !props.telemetry.per_core_pct.is_empty() && cores_area.height >= 2 {
-        let max_cores = props.telemetry.per_core_pct.len().min(12);
-        let cols = 4u16;
-        let col_w = (cores_area.width / cols).max(6);
+    if !props.telemetry.per_core_pct.is_empty() && cores_area.height >= 1 {
+        let max_cores = (cols * cores_area.height as usize).min(24);
+        let col_w = (cores_area.width / cols as u16).max(6);
         for (i, &pct) in props
             .telemetry
             .per_core_pct
@@ -199,8 +229,8 @@ fn render_cpu_canvas_panel(
             .take(max_cores)
             .enumerate()
         {
-            let row = (i as u16) / cols;
-            let col = (i as u16) % cols;
+            let row = (i / cols) as u16;
+            let col = (i % cols) as u16;
             let y = cores_area.y + row;
             if y >= cores_area.bottom() {
                 break;
@@ -227,10 +257,11 @@ fn render_cpu_canvas_panel(
 }
 
 fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_>, focused: bool) {
+    let title = format!("² {} Memory, Swap & Net I/O", props.icons.storage);
     let inner = render_panel_block(
         buf,
         area,
-        "² Memory, Swap & Net I/O",
+        &title,
         None,
         focused,
         false,
@@ -242,14 +273,16 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
         return;
     }
 
+    let show_swap_bar = inner.height >= 9;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // RAM text
-            Constraint::Length(1), // RAM bar
-            Constraint::Length(1), // Swap + Uptime
-            Constraint::Length(1), // Net stats
-            Constraint::Min(2),    // Net RX/TX sparklines
+            Constraint::Length(1),                                 // RAM text
+            Constraint::Length(1),                                 // RAM bar
+            Constraint::Length(1),                                 // Swap + Uptime
+            Constraint::Length(if show_swap_bar { 1 } else { 0 }), // Swap bar
+            Constraint::Length(1),                                 // Net stats
+            Constraint::Min(2),                                    // Net RX/TX sparklines
         ])
         .split(inner);
 
@@ -306,6 +339,30 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
     ]);
     buf.set_line(chunks[2].x, chunks[2].y, &swap_line, chunks[2].width);
 
+    if show_swap_bar && chunks[3].width > 4 {
+        let swap_ratio = if props.telemetry.swap_total_mb > 0 {
+            (props.telemetry.swap_used_mb as f32 / props.telemetry.swap_total_mb as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        draw_smooth_bar(
+            buf,
+            Rect::new(
+                chunks[3].x + 1,
+                chunks[3].y,
+                chunks[3].width.saturating_sub(2),
+                1,
+            ),
+            swap_ratio,
+            props.palette.balanced,
+            props.palette.accent,
+            props.palette.text_dim,
+            panel_bg,
+            None,
+        );
+    }
+
     let net_line = Line::from(vec![
         Span::styled(
             format!(
@@ -329,31 +386,55 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
             props.palette.text_style(),
         ),
     ]);
-    buf.set_line(chunks[3].x, chunks[3].y, &net_line, chunks[3].width);
+    buf.set_line(chunks[4].x, chunks[4].y, &net_line, chunks[4].width);
 
-    if chunks[4].height >= 2 {
+    if chunks[5].height >= 2 {
         let spark_rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(chunks[4]);
+            .split(chunks[5]);
         let rx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_rx, 1.0);
         let tx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_tx, 1.0);
-        Sparkline::default()
-            .data(&rx_data)
-            .style(Style::default().fg(props.palette.primary))
-            .render(spark_rows[0], buf);
-        Sparkline::default()
-            .data(&tx_data)
-            .style(Style::default().fg(props.palette.secondary))
-            .render(spark_rows[1], buf);
+        if spark_rows[0].height >= 2 {
+            Sparkline::default()
+                .block(
+                    Block::default()
+                        .title(Span::styled(" RX Download ", props.palette.dim_style()))
+                        .borders(Borders::TOP)
+                        .border_style(props.palette.divider_style()),
+                )
+                .data(&rx_data)
+                .style(Style::default().fg(props.palette.primary))
+                .render(spark_rows[0], buf);
+            Sparkline::default()
+                .block(
+                    Block::default()
+                        .title(Span::styled(" TX Upload ", props.palette.dim_style()))
+                        .borders(Borders::TOP)
+                        .border_style(props.palette.divider_style()),
+                )
+                .data(&tx_data)
+                .style(Style::default().fg(props.palette.secondary))
+                .render(spark_rows[1], buf);
+        } else {
+            Sparkline::default()
+                .data(&rx_data)
+                .style(Style::default().fg(props.palette.primary))
+                .render(spark_rows[0], buf);
+            Sparkline::default()
+                .data(&tx_data)
+                .style(Style::default().fg(props.palette.secondary))
+                .render(spark_rows[1], buf);
+        }
     }
 }
 
 fn render_daemons_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_>, focused: bool) {
+    let title = format!("³ {} Daemons & Host Info", props.icons.daemon);
     let inner = render_panel_block(
         buf,
         area,
-        "³ Daemons & Host Info",
+        &title,
         None,
         focused,
         false,
@@ -435,24 +516,45 @@ fn render_daemons_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
             };
 
             let scope = if svc.user_unit { "user" } else { "sys " };
+            let badge_col = if svc.active {
+                props.palette.success
+            } else {
+                props.palette.warning
+            };
             let line = Line::from(vec![
-                Span::styled("  ● ", Style::default().fg(dot_col)),
+                Span::styled(
+                    format!("  {} ", props.icons.active_dot),
+                    Style::default().fg(dot_col),
+                ),
                 Span::styled(
                     format!("{:<16}", truncate_chars(&svc.name, 16)),
                     props.palette.text_style(),
                 ),
                 Span::styled(format!(" [{}] ", scope), props.palette.dim_style()),
                 Span::styled(
-                    &svc.state_text,
-                    Style::default().fg(if svc.active {
-                        props.palette.success
-                    } else {
-                        props.palette.warning
-                    }),
+                    format!(" {} ", svc.state_text),
+                    props.palette.badge_style(badge_col),
                 ),
             ]);
             buf.set_line(inner.x, y, &line, inner.width);
         }
+    }
+}
+
+fn action_icon<'a>(id: &str, icons: &'a IconSet) -> &'a str {
+    match id {
+        "font_studio" => icons.font,
+        "theme_cycle" => icons.theme,
+        "glyph_cycle" => icons.logo,
+        "header_style_cycle" => icons.logo,
+        "density_toggle" => icons.density,
+        "fx_cycle" => icons.fx,
+        "bat_oneshot" => icons.bolt,
+        "wifi_rescan" => icons.wifi,
+        "refresh_all" => icons.refresh,
+        "updates_check" => icons.update,
+        "net_ping" => icons.ping,
+        _ => icons.cli,
     }
 }
 
@@ -463,18 +565,17 @@ fn render_actions_matrix_panel(
     focused: bool,
 ) {
     let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [↑↓]", props.palette.highlight_style()),
-            Span::styled(" Select  ", props.palette.dim_style()),
-            Span::styled("[Enter]", props.palette.highlight_style()),
-            Span::styled(" Execute ", props.palette.dim_style()),
-        ])
+        hint_spans(
+            &[("↑↓", "Select"), ("←/→", "Cycle"), ("Enter", "Run")],
+            props.palette,
+        )
     });
 
+    let title = format!("⁴ {} Appearance & Quick Utilities", props.icons.cli);
     let inner = render_panel_block(
         buf,
         area,
-        "⁴ CLI Matrix & Quick Utilities",
+        &title,
         hint,
         focused,
         false,
@@ -503,7 +604,11 @@ fn render_actions_matrix_panel(
 
         let y = inner.y + cur_row;
         if y < inner.bottom() {
-            let sym = if *present { "●" } else { "○" };
+            let sym = if *present {
+                props.icons.active_dot
+            } else {
+                props.icons.inactive_dot
+            };
             let col = if *present {
                 props.palette.success
             } else {
@@ -536,49 +641,139 @@ fn render_actions_matrix_panel(
         cur_row as usize + 1
     };
 
-    // Actionable Quick Utilities
-    let use_div = inner.height >= matrix_rows as u16 + SYSTEM_ACTIONS.len() as u16 + 2;
-    let act_start = if use_div {
-        draw_divider(buf, inner, inner.y + matrix_rows as u16, props.palette);
-        inner.y + matrix_rows as u16 + 2
-    } else {
-        inner.y + matrix_rows as u16 + 1
-    };
-    if act_start < inner.bottom() {
-        buf.set_string(
-            inner.x + 1,
-            act_start - 1,
-            "Quick Actions:",
-            props.palette.dim_style(),
-        );
-        let sel = props.action_idx.min(SYSTEM_ACTIONS.len().saturating_sub(1));
-        for (i, (_id, label)) in SYSTEM_ACTIONS.iter().enumerate() {
-            let y = act_start + i as u16;
-            if y >= inner.bottom() {
-                break;
-            }
-            let is_sel = i == sel;
-            if is_sel && focused {
-                buf.set_style(
-                    Rect::new(inner.x, y, inner.width, 1),
-                    Style::default().bg(props.palette.row_highlight_bg()),
-                );
-            }
-            let line = Line::from(vec![
-                Span::styled(
-                    if is_sel && focused { " ▶ " } else { "   " },
-                    props.palette.highlight_style(),
+    let mut next_y = inner.y + matrix_rows as u16;
+    if next_y < inner.bottom().saturating_sub(2) {
+        draw_divider(buf, inner, next_y, props.palette);
+        next_y += 1;
+    }
+
+    // Live Appearance Summary Strip when height permits
+    if inner.bottom().saturating_sub(next_y) >= 5 {
+        let sw = props.palette.preset.swatch_colors();
+        let summary = Line::from(vec![
+            Span::styled(
+                format!(" {} ", props.icons.font),
+                Style::default().fg(props.palette.primary),
+            ),
+            Span::styled(
+                format!(
+                    "{} {}pt",
+                    truncate_chars(props.active_font, 16),
+                    format_pt_size(props.active_font_size)
                 ),
-                Span::styled(
-                    truncate_chars(label, inner.width.saturating_sub(4) as usize),
-                    if is_sel {
-                        props.palette.highlight_style()
-                    } else {
-                        props.palette.text_style()
-                    },
-                ),
-            ]);
-            buf.set_line(inner.x, y, &line, inner.width);
+                props.palette.text_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" │ ", props.palette.divider_style()),
+            Span::styled(
+                format!("{} ", props.palette.preset.name()),
+                Style::default().fg(props.palette.accent),
+            ),
+            Span::styled(props.icons.active_dot, Style::default().fg(sw[0])),
+            Span::styled(props.icons.active_dot, Style::default().fg(sw[1])),
+            Span::styled(props.icons.active_dot, Style::default().fg(sw[2])),
+            Span::styled(props.icons.active_dot, Style::default().fg(sw[3])),
+        ]);
+        buf.set_line(inner.x, next_y, &summary, inner.width);
+        next_y += 1;
+    }
+
+    if next_y >= inner.bottom() {
+        return;
+    }
+
+    let list_h = inner.bottom().saturating_sub(next_y) as usize;
+    let total = SYSTEM_ACTIONS.len();
+    let sel = props.action_idx.min(total.saturating_sub(1));
+    let scroll = sel.saturating_sub(list_h.saturating_sub(1));
+    let has_sb = total > list_h;
+    let row_w = inner.width.saturating_sub(if has_sb { 1 } else { 0 });
+
+    for (row_idx, (id, label)) in SYSTEM_ACTIONS.iter().skip(scroll).take(list_h).enumerate() {
+        let abs = scroll + row_idx;
+        let y = next_y + row_idx as u16;
+        let is_sel = abs == sel;
+        if is_sel && focused {
+            buf.set_style(
+                Rect::new(inner.x, y, row_w, 1),
+                Style::default().bg(props.palette.row_highlight_bg()),
+            );
         }
+
+        let val_badge: Option<String> = match *id {
+            "font_studio" => Some(format!(
+                "< {} {}pt >",
+                truncate_chars(props.active_font, 12),
+                format_pt_size(props.active_font_size)
+            )),
+            "theme_cycle" => Some(format!("< {} >", props.palette.preset.name())),
+            "glyph_cycle" => Some(format!("< {} >", props.glyph_mode.name())),
+            "header_style_cycle" => Some(format!("< {} >", props.header_style.name())),
+            "density_toggle" => Some(format!("< {} >", props.density.name())),
+            "fx_cycle" => Some(format!("< {} >", props.ambient_mode.name())),
+            _ => None,
+        };
+
+        let icon = action_icon(id, props.icons);
+        let badge_w = val_badge
+            .as_ref()
+            .map(|b| b.chars().count() + 2)
+            .unwrap_or(0);
+        let label_max = (row_w as usize).saturating_sub(6 + badge_w);
+        let label_txt = truncate_chars(label, label_max);
+
+        let mut spans = vec![
+            Span::styled(
+                if is_sel && focused {
+                    format!(" {} ", props.icons.cursor)
+                } else {
+                    "   ".into()
+                },
+                props.palette.highlight_style(),
+            ),
+            Span::styled(
+                format!("{} ", icon),
+                Style::default().fg(if is_sel {
+                    props.palette.primary
+                } else {
+                    props.palette.accent
+                }),
+            ),
+            Span::styled(
+                label_txt.clone(),
+                if is_sel {
+                    props.palette.highlight_style()
+                } else {
+                    props.palette.text_style()
+                },
+            ),
+        ];
+
+        if let Some(badge) = val_badge {
+            let used = 3 + icon.chars().count() + 1 + label_txt.chars().count();
+            let gap = (row_w as usize).saturating_sub(used + badge.chars().count() + 1);
+            if gap >= 1 {
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(
+                    badge,
+                    if is_sel {
+                        props.palette.badge_style(props.palette.secondary)
+                    } else {
+                        props.palette.muted_badge_style()
+                    },
+                ));
+            }
+        }
+        buf.set_line(inner.x, y, &Line::from(spans), row_w);
+    }
+
+    if has_sb {
+        draw_scrollbar(
+            buf,
+            Rect::new(inner.x, next_y, inner.width, list_h as u16),
+            total,
+            list_h,
+            scroll,
+            props.palette,
+        );
     }
 }

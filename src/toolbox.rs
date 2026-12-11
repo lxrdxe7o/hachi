@@ -197,7 +197,11 @@ pub(crate) fn parse_df(out: &str) -> Vec<DiskUsage> {
         if size == 0 {
             continue;
         }
-        let pct = f[5].trim_end_matches('%').parse::<u8>().unwrap_or(0).min(100);
+        let pct = f[5]
+            .trim_end_matches('%')
+            .parse::<u8>()
+            .unwrap_or(0)
+            .min(100);
         let target = f[6..].join(" ");
         if let Some(existing) = disks.iter_mut().find(|d| d.source == f[0]) {
             if !existing.targets.contains(&target) {
@@ -251,8 +255,7 @@ pub(crate) fn parse_journal(out: &str) -> Vec<JournalEntry> {
             continue;
         }
         let mut parts = line.splitn(3, ' ');
-        let (Some(ts), Some(_host), Some(rest)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(ts), Some(_host), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         let time = ts.get(11..19).unwrap_or(ts).to_string();
@@ -296,9 +299,9 @@ pub(crate) fn parse_ss_listen(out: &str) -> Vec<ListenSocket> {
         let proto = f[0].to_string();
 
         let tail = f[6..].join(" ");
-        let process = tail.split_once("((\"").and_then(|(_, r)| {
-            r.split('"').next().map(|s| s.to_string())
-        });
+        let process = tail
+            .split_once("((\"")
+            .and_then(|(_, r)| r.split('"').next().map(|s| s.to_string()));
         let pid = tail.split_once("pid=").and_then(|(_, r)| {
             r.chars()
                 .take_while(|c| c.is_ascii_digit())
@@ -508,10 +511,7 @@ async fn run_status(
     c_locale: bool,
 ) -> Result<(i32, String), String> {
     let mut command = Command::new(cmd);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
     if c_locale {
         command.env("LC_ALL", "C");
     }
@@ -784,10 +784,7 @@ async fn run_ping_test(avail: ToolAvailability, tx: broadcast::Sender<ToolboxUpd
             .unwrap_or_else(|| "timeout".into()),
         None => "n/a".into(),
     };
-    let wan_dead = wan
-        .as_ref()
-        .map(|r| r.loss_pct >= 100.0)
-        .unwrap_or(true);
+    let wan_dead = wan.as_ref().map(|r| r.loss_pct >= 100.0).unwrap_or(true);
     let loss = wan.as_ref().map(|r| r.loss_pct).unwrap_or(100.0);
     let message = format!("LAN {} · WAN {} ({:.0}% loss)", fmt(&lan), fmt(&wan), loss);
     let _ = tx.send(ToolboxUpdate::Ping { lan, wan });
@@ -863,8 +860,7 @@ async fn check_updates(avail: ToolAvailability, tx: broadcast::Sender<ToolboxUpd
         })
     };
 
-    let (dnf, pacman, apt, flatpak) =
-        tokio::join!(dnf_fut, checkupdates_fut, apt_fut, flatpak_fut);
+    let (dnf, pacman, apt, flatpak) = tokio::join!(dnf_fut, checkupdates_fut, apt_fut, flatpak_fut);
     let sources: Vec<UpdateSource> = [dnf, pacman, apt, flatpak].into_iter().flatten().collect();
 
     if sources.is_empty() {

@@ -1,4 +1,8 @@
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+};
 
 use crate::daemon::PowerProfile;
 use crate::ui::animation::{lerp_rgb, pulse_color};
@@ -52,6 +56,9 @@ pub enum ThemePreset {
     GoldenHachi,
     SakuraDusk,
     EmeraldMatrix,
+    TokyoNight,
+    CatppuccinMocha,
+    Kanagawa,
 }
 
 impl ThemePreset {
@@ -60,7 +67,22 @@ impl ThemePreset {
             Self::Ronin => Self::GoldenHachi,
             Self::GoldenHachi => Self::SakuraDusk,
             Self::SakuraDusk => Self::EmeraldMatrix,
-            Self::EmeraldMatrix => Self::Ronin,
+            Self::EmeraldMatrix => Self::TokyoNight,
+            Self::TokyoNight => Self::CatppuccinMocha,
+            Self::CatppuccinMocha => Self::Kanagawa,
+            Self::Kanagawa => Self::Ronin,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Ronin => Self::Kanagawa,
+            Self::GoldenHachi => Self::Ronin,
+            Self::SakuraDusk => Self::GoldenHachi,
+            Self::EmeraldMatrix => Self::SakuraDusk,
+            Self::TokyoNight => Self::EmeraldMatrix,
+            Self::CatppuccinMocha => Self::TokyoNight,
+            Self::Kanagawa => Self::CatppuccinMocha,
         }
     }
 
@@ -70,16 +92,91 @@ impl ThemePreset {
             Self::GoldenHachi => "Golden Hachi",
             Self::SakuraDusk => "Sakura Dusk",
             Self::EmeraldMatrix => "Emerald Matrix",
+            Self::TokyoNight => "Tokyo Night",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::Kanagawa => "Kanagawa",
         }
     }
 
-    pub fn all() -> [Self; 4] {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Ronin => "ronin",
+            Self::GoldenHachi => "golden_hachi",
+            Self::SakuraDusk => "sakura_dusk",
+            Self::EmeraldMatrix => "emerald_matrix",
+            Self::TokyoNight => "tokyo_night",
+            Self::CatppuccinMocha => "catppuccin_mocha",
+            Self::Kanagawa => "kanagawa",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "ronin" => Some(Self::Ronin),
+            "golden_hachi" | "goldenhachi" | "hachi" => Some(Self::GoldenHachi),
+            "sakura_dusk" | "sakuradusk" | "sakura" => Some(Self::SakuraDusk),
+            "emerald_matrix" | "emeraldmatrix" | "emerald" => Some(Self::EmeraldMatrix),
+            "tokyo_night" | "tokyonight" | "tokyo" => Some(Self::TokyoNight),
+            "catppuccin_mocha" | "catppuccin" | "mocha" => Some(Self::CatppuccinMocha),
+            "kanagawa" => Some(Self::Kanagawa),
+            _ => None,
+        }
+    }
+
+    pub fn all() -> [Self; 7] {
         [
             Self::Ronin,
             Self::GoldenHachi,
             Self::SakuraDusk,
             Self::EmeraldMatrix,
+            Self::TokyoNight,
+            Self::CatppuccinMocha,
+            Self::Kanagawa,
         ]
+    }
+
+    pub fn swatch_colors(self) -> [Color; 4] {
+        let p = ThemePalette::from_preset(self);
+        [p.primary, p.secondary, p.accent, p.success]
+    }
+}
+
+/// UI layout spacing density
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiDensity {
+    #[default]
+    Spacious,
+    Compact,
+}
+
+impl UiDensity {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Spacious => Self::Compact,
+            Self::Compact => Self::Spacious,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Spacious => "Spacious",
+            Self::Compact => "Compact",
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Spacious => "spacious",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "spacious" => Some(Self::Spacious),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
     }
 }
 
@@ -120,14 +217,14 @@ impl ThemePalette {
                 bg: Color::Rgb(13, 13, 21),
                 surface: Color::Rgb(22, 22, 34),
                 surface_elevated: Color::Rgb(32, 33, 50),
-                border: Color::Rgb(86, 90, 114),
+                border: Color::Rgb(96, 102, 130),
                 border_focus: colors::NEON_CYAN,
                 border_edit: colors::SAKURA_PINK,
                 primary: colors::NEON_CYAN,
                 secondary: colors::SAKURA_PINK,
                 accent: colors::HONEY_GOLD,
                 text: colors::GHOST_WHITE,
-                text_dim: Color::Rgb(124, 128, 152),
+                text_dim: Color::Rgb(146, 152, 178),
                 success: colors::CYBER_MINT,
                 warning: colors::EMBER_ORANGE,
                 danger: colors::RONIN_RED,
@@ -140,14 +237,14 @@ impl ThemePalette {
                 bg: Color::Rgb(16, 14, 12),
                 surface: Color::Rgb(28, 24, 18),
                 surface_elevated: Color::Rgb(42, 36, 26),
-                border: Color::Rgb(110, 96, 70),
+                border: Color::Rgb(122, 108, 82),
                 border_focus: Color::Rgb(255, 200, 50),
                 border_edit: Color::Rgb(255, 120, 40),
                 primary: Color::Rgb(255, 200, 50),
                 secondary: Color::Rgb(100, 210, 245),
                 accent: Color::Rgb(255, 145, 50),
                 text: Color::Rgb(245, 240, 230),
-                text_dim: Color::Rgb(145, 132, 110),
+                text_dim: Color::Rgb(164, 150, 126),
                 success: Color::Rgb(120, 225, 140),
                 warning: Color::Rgb(255, 165, 45),
                 danger: Color::Rgb(235, 70, 70),
@@ -160,14 +257,14 @@ impl ThemePalette {
                 bg: Color::Rgb(18, 12, 24),
                 surface: Color::Rgb(29, 20, 38),
                 surface_elevated: Color::Rgb(44, 30, 56),
-                border: Color::Rgb(115, 85, 135),
+                border: Color::Rgb(126, 96, 148),
                 border_focus: Color::Rgb(255, 115, 175),
                 border_edit: Color::Rgb(130, 230, 255),
                 primary: Color::Rgb(255, 115, 175),
                 secondary: Color::Rgb(130, 230, 255),
                 accent: Color::Rgb(255, 205, 120),
                 text: Color::Rgb(245, 234, 248),
-                text_dim: Color::Rgb(150, 126, 168),
+                text_dim: Color::Rgb(168, 144, 188),
                 success: Color::Rgb(110, 235, 185),
                 warning: Color::Rgb(255, 180, 90),
                 danger: Color::Rgb(250, 80, 100),
@@ -180,20 +277,80 @@ impl ThemePalette {
                 bg: Color::Rgb(9, 16, 14),
                 surface: Color::Rgb(16, 28, 24),
                 surface_elevated: Color::Rgb(24, 42, 36),
-                border: Color::Rgb(62, 112, 92),
+                border: Color::Rgb(76, 130, 108),
                 border_focus: Color::Rgb(55, 240, 165),
                 border_edit: Color::Rgb(255, 210, 75),
                 primary: Color::Rgb(55, 240, 165),
                 secondary: Color::Rgb(65, 200, 245),
                 accent: Color::Rgb(255, 210, 75),
                 text: Color::Rgb(226, 248, 238),
-                text_dim: Color::Rgb(108, 152, 132),
+                text_dim: Color::Rgb(132, 176, 156),
                 success: Color::Rgb(75, 250, 155),
                 warning: Color::Rgb(245, 190, 65),
                 danger: Color::Rgb(245, 75, 85),
                 quiet: Color::Rgb(75, 180, 235),
                 balanced: Color::Rgb(55, 240, 165),
                 performance: Color::Rgb(255, 145, 55),
+            },
+            ThemePreset::TokyoNight => Self {
+                preset,
+                bg: Color::Rgb(18, 20, 32),
+                surface: Color::Rgb(27, 30, 46),
+                surface_elevated: Color::Rgb(38, 42, 64),
+                border: Color::Rgb(88, 96, 138),
+                border_focus: Color::Rgb(122, 162, 247),
+                border_edit: Color::Rgb(187, 154, 247),
+                primary: Color::Rgb(122, 162, 247),
+                secondary: Color::Rgb(187, 154, 247),
+                accent: Color::Rgb(224, 175, 104),
+                text: Color::Rgb(192, 202, 245),
+                text_dim: Color::Rgb(140, 152, 198),
+                success: Color::Rgb(158, 206, 106),
+                warning: Color::Rgb(224, 175, 104),
+                danger: Color::Rgb(247, 118, 142),
+                quiet: Color::Rgb(187, 154, 247),
+                balanced: Color::Rgb(122, 162, 247),
+                performance: Color::Rgb(255, 158, 100),
+            },
+            ThemePreset::CatppuccinMocha => Self {
+                preset,
+                bg: Color::Rgb(20, 20, 32),
+                surface: Color::Rgb(30, 30, 46),
+                surface_elevated: Color::Rgb(46, 48, 68),
+                border: Color::Rgb(108, 112, 138),
+                border_focus: Color::Rgb(137, 180, 250),
+                border_edit: Color::Rgb(245, 194, 231),
+                primary: Color::Rgb(137, 180, 250),
+                secondary: Color::Rgb(245, 194, 231),
+                accent: Color::Rgb(249, 226, 175),
+                text: Color::Rgb(205, 214, 244),
+                text_dim: Color::Rgb(166, 173, 200),
+                success: Color::Rgb(166, 227, 161),
+                warning: Color::Rgb(250, 179, 135),
+                danger: Color::Rgb(243, 139, 168),
+                quiet: Color::Rgb(203, 166, 247),
+                balanced: Color::Rgb(116, 199, 236),
+                performance: Color::Rgb(250, 179, 135),
+            },
+            ThemePreset::Kanagawa => Self {
+                preset,
+                bg: Color::Rgb(22, 22, 29),
+                surface: Color::Rgb(31, 31, 40),
+                surface_elevated: Color::Rgb(46, 46, 62),
+                border: Color::Rgb(106, 104, 126),
+                border_focus: Color::Rgb(126, 156, 216),
+                border_edit: Color::Rgb(210, 126, 153),
+                primary: Color::Rgb(126, 156, 216),
+                secondary: Color::Rgb(210, 126, 153),
+                accent: Color::Rgb(230, 195, 132),
+                text: Color::Rgb(220, 215, 186),
+                text_dim: Color::Rgb(162, 158, 144),
+                success: Color::Rgb(152, 187, 108),
+                warning: Color::Rgb(255, 160, 102),
+                danger: Color::Rgb(228, 104, 118),
+                quiet: Color::Rgb(149, 127, 184),
+                balanced: Color::Rgb(126, 156, 216),
+                performance: Color::Rgb(255, 160, 102),
             },
         }
     }
@@ -238,6 +395,24 @@ impl ThemePalette {
         Style::default().fg(self.border_subtle())
     }
 
+    pub fn keycap_style(self) -> Style {
+        Style::default()
+            .fg(self.primary)
+            .bg(lerp_rgb(self.surface, self.primary, 0.14))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn badge_style(self, color: Color) -> Style {
+        Style::default()
+            .fg(color)
+            .bg(lerp_rgb(self.surface, color, 0.16))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn muted_badge_style(self) -> Style {
+        Style::default().fg(self.text_dim).bg(self.surface)
+    }
+
     pub fn border_style(
         self,
         focused: bool,
@@ -253,7 +428,7 @@ impl ThemePalette {
             };
             Style::default().fg(color).add_modifier(Modifier::BOLD)
         } else if focused {
-            let hi = lerp_rgb(self.border_focus, Color::Rgb(255, 255, 255), 0.20);
+            let hi = lerp_rgb(self.border_focus, Color::Rgb(255, 255, 255), 0.12);
             let color = if reduced_motion {
                 self.border_focus
             } else {
@@ -298,6 +473,29 @@ impl ThemePalette {
             self.warning
         } else {
             self.danger
+        }
+    }
+}
+
+/// Dim the underlying terminal buffer behind floating modals for crisp visual hierarchy.
+pub fn dim_backdrop(buf: &mut Buffer, area: Rect, palette: &ThemePalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let dim_factor = 0.58;
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                let fg = match cell.fg {
+                    Color::Reset => lerp_rgb(palette.text_dim, palette.bg, dim_factor),
+                    c => lerp_rgb(c, palette.bg, dim_factor),
+                };
+                let bg = match cell.bg {
+                    Color::Reset => palette.bg,
+                    c => lerp_rgb(c, palette.bg, dim_factor),
+                };
+                cell.set_fg(fg).set_bg(bg);
+            }
         }
     }
 }

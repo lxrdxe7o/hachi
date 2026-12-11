@@ -8,7 +8,12 @@ use ratatui::{
 };
 
 use crate::cli_tools::{CliToolsHandle, ToolIntent, ToolUpdate, ToolsState};
+use crate::config::{load_config, save_config, HachiConfig};
 use crate::daemon::{DaemonHandle, FanPreset, HardwareState, HardwareUpdate, PowerProfile};
+use crate::fonts::{
+    build_font_entries, format_pt_size, FontIntent, FontUpdate, FontsHandle, FontsState,
+    InstallJobState,
+};
 use crate::processes::{
     build_visible_rows, IoNiceClass, ProcessDetail, ProcessHandle, ProcessInfo, ProcessSnapshot,
     ProcessSummary, ProcessUpdate, ProcessViewOptions, VisibleProcessRow, COMMON_SIGNALS,
@@ -16,6 +21,7 @@ use crate::processes::{
 use crate::telemetry::{TelemetryHandle, TelemetryHistory, TelemetrySnapshot};
 use crate::toolbox::{ToolboxHandle, ToolboxIntent, ToolboxState, ToolboxUpdate};
 use crate::ui::animation::SpringValue;
+use crate::ui::font_modal::filter_font_entries;
 use crate::ui::theme::{ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
 use crate::ui::views_media_net::{render_media_net_view, MediaNetViewProps};
@@ -29,7 +35,10 @@ use crate::ui::widgets::{
     FanCurveGraph, FanCurveTarget, HeaderBar, HelpPopup, LayoutHitboxes, PowerProfileSelector,
     StatusBar, ToastView, TAB_COUNT,
 };
-use crate::ui::{AmbientEngine, AmbientMode, EffectManager};
+use crate::ui::{
+    AmbientEngine, AmbientMode, EffectManager, FontFilterTab, FontModalState, FontStudioPopup,
+    GlyphMode, HeaderLogoStyle, IconSet, UiDensity,
+};
 
 /// Legacy focus enum kept for compatibility
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,9 +238,7 @@ impl ProcessTabState {
 
     pub fn selected_process(&mut self) -> Option<ProcessInfo> {
         let idx = self.selected_idx;
-        self.cached_visible_rows()
-            .get(idx)
-            .map(|r| r.info.clone())
+        self.cached_visible_rows().get(idx).map(|r| r.info.clone())
     }
 }
 
@@ -242,6 +249,7 @@ pub struct App {
     cli_tools: CliToolsHandle,
     processes: ProcessHandle,
     toolbox_handle: ToolboxHandle,
+    fonts_handle: FontsHandle,
 
     pub state: HardwareState,
     pub telemetry: TelemetrySnapshot,
@@ -249,6 +257,7 @@ pub struct App {
     pub tools: ToolsState,
     pub proc_tab: ProcessTabState,
     pub toolbox: ToolboxState,
+    pub fonts: FontsState,
 
     pub active_tab: ActiveTab,
     pub panel_focus: [usize; TAB_COUNT],
@@ -273,12 +282,18 @@ pub struct App {
 
     pub show_help: bool,
     pub palette_modal: CommandPaletteState,
+    pub font_modal: FontModalState,
     toast: Option<ToastState>,
 
     pub effects: EffectManager,
     pub ambient: Option<AmbientEngine>,
+    initial_ambient: AmbientMode,
     pub theme: ThemePalette,
+    pub glyph_mode: GlyphMode,
+    pub header_style: HeaderLogoStyle,
+    pub density: UiDensity,
     pub reduced_motion: bool,
+    persist_config: bool,
     pub should_quit: bool,
 
     pub springs: UiSprings,
@@ -295,19 +310,50 @@ impl App {
         cli_tools: CliToolsHandle,
         processes: ProcessHandle,
         toolbox_handle: ToolboxHandle,
+        fonts_handle: FontsHandle,
     ) -> Self {
+        let cfg = load_config();
+        Self::with_config(
+            daemon,
+            telemetry_handle,
+            cli_tools,
+            processes,
+            toolbox_handle,
+            fonts_handle,
+            cfg,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_config(
+        daemon: DaemonHandle,
+        telemetry_handle: TelemetryHandle,
+        cli_tools: CliToolsHandle,
+        processes: ProcessHandle,
+        toolbox_handle: ToolboxHandle,
+        fonts_handle: FontsHandle,
+        cfg: HachiConfig,
+        persist_config: bool,
+    ) -> Self {
+        let fonts = FontsState {
+            target: cfg.font_target,
+            ..Default::default()
+        };
         Self {
             daemon,
             telemetry_handle,
             cli_tools,
             processes,
             toolbox_handle,
+            fonts_handle,
             state: HardwareState::default(),
             telemetry: TelemetrySnapshot::default(),
             history: TelemetryHistory::new(),
             tools: ToolsState::default(),
             proc_tab: ProcessTabState::default(),
             toolbox: ToolboxState::default(),
+            fonts,
             active_tab: ActiveTab::Overview,
             panel_focus: [0; TAB_COUNT],
             selected_profile: 1,
@@ -328,11 +374,17 @@ impl App {
             tb_journal_warnings: false,
             show_help: false,
             palette_modal: CommandPaletteState::default(),
+            font_modal: FontModalState::default(),
             toast: None,
             effects: EffectManager::new(),
             ambient: None,
-            theme: ThemePalette::from_preset(ThemePreset::Ronin),
-            reduced_motion: false,
+            initial_ambient: cfg.ambient,
+            theme: ThemePalette::from_preset(cfg.theme),
+            glyph_mode: cfg.glyph_mode,
+            header_style: cfg.header_style,
+            density: cfg.density,
+            reduced_motion: cfg.reduced_motion,
+            persist_config,
             should_quit: false,
             springs: UiSprings::default(),
             phase_secs: 0.0,
@@ -344,13 +396,36 @@ impl App {
 
     /// Create an isolated `App` for deterministic rendering/unit tests without spawning actors.
     pub fn new_detached() -> Self {
-        let mut app = Self::new(
+        use std::path::PathBuf;
+        let mut app = Self::with_config(
             DaemonHandle::detached(),
             TelemetryHandle::detached(),
             CliToolsHandle::detached(),
             ProcessHandle::detached(),
             ToolboxHandle::detached(),
+            FontsHandle::detached(),
+            HachiConfig::default(),
+            false,
         );
+        app.fonts.entries = build_font_entries(
+            &[
+                "MesloLGS NF".into(),
+                "JetBrainsMono Nerd Font".into(),
+                "Adwaita Mono".into(),
+            ],
+            &[
+                "MesloLGS NF".into(),
+                "JetBrainsMono Nerd Font".into(),
+                "Adwaita Mono".into(),
+            ],
+        );
+        app.fonts.active_family = "MesloLGS NF".into();
+        app.fonts.active_size = 12.0;
+        app.fonts.detected.ghostty = Some(PathBuf::from("/tmp/hachi-test-ghostty"));
+        app.fonts.detected.kitty = Some(PathBuf::from("/tmp/hachi-test-kitty"));
+        app.fonts.has_fc_list = true;
+        app.fonts.has_curl = true;
+        app.fonts.has_tar = true;
         app.state.connected = true;
         app.state.charge_limit = 80;
         app.state.kbd_max_brightness = 3;
@@ -377,7 +452,29 @@ impl App {
 
     pub fn init_ambient(&mut self, width: u16, height: u16) {
         let density = ((width as usize * height as usize) / 75).clamp(16, 110);
-        self.ambient = Some(AmbientEngine::new(width, height, density));
+        let mut engine = AmbientEngine::new(width, height, density);
+        engine.set_mode(self.initial_ambient);
+        self.ambient = Some(engine);
+    }
+
+    fn save_preferences(&self) {
+        if !self.persist_config {
+            return;
+        }
+        let cfg = HachiConfig {
+            theme: self.theme.preset,
+            ambient: self
+                .ambient
+                .as_ref()
+                .map(|a| a.mode())
+                .unwrap_or(self.initial_ambient),
+            glyph_mode: self.glyph_mode,
+            header_style: self.header_style,
+            density: self.density,
+            reduced_motion: self.reduced_motion,
+            font_target: self.fonts.target,
+        };
+        save_config(&cfg);
     }
 
     /// Backwards-compatible alias for `init_ambient`
@@ -511,25 +608,25 @@ impl App {
             match update {
                 ToolboxUpdate::SysInfo(info) => {
                     self.toolbox.sysinfo = info;
-                    self.tb_scroll[0] = self.tb_scroll[0]
-                        .min(self.toolbox.sysinfo.rows.len().saturating_sub(1));
+                    self.tb_scroll[0] =
+                        self.tb_scroll[0].min(self.toolbox.sysinfo.rows.len().saturating_sub(1));
                 }
                 ToolboxUpdate::Disks(disks) => {
                     self.toolbox.disks = disks;
-                    self.tb_scroll[1] = self.tb_scroll[1]
-                        .min(self.toolbox.disks.len().saturating_sub(1));
+                    self.tb_scroll[1] =
+                        self.tb_scroll[1].min(self.toolbox.disks.len().saturating_sub(1));
                 }
                 ToolboxUpdate::Health(health) => {
                     self.toolbox.health = health;
-                    self.tb_scroll[2] = self.tb_scroll[2]
-                        .min(self.toolbox.health.journal.len().saturating_sub(1));
+                    self.tb_scroll[2] =
+                        self.tb_scroll[2].min(self.toolbox.health.journal.len().saturating_sub(1));
                 }
                 ToolboxUpdate::Net(mut net) => {
                     net.ping_lan = self.toolbox.net.ping_lan.take();
                     net.ping_wan = self.toolbox.net.ping_wan.take();
                     self.toolbox.net = net;
-                    self.tb_scroll[3] = self.tb_scroll[3]
-                        .min(self.toolbox.net.sockets.len().saturating_sub(1));
+                    self.tb_scroll[3] =
+                        self.tb_scroll[3].min(self.toolbox.net.sockets.len().saturating_sub(1));
                 }
                 ToolboxUpdate::Ping { lan, wan } => {
                     self.toolbox.net.ping_lan = lan;
@@ -544,6 +641,67 @@ impl App {
                     if message.contains("No supported package manager") {
                         self.tb_updates_checking = false;
                     }
+                    self.set_toast(message, is_error);
+                }
+            }
+        }
+
+        while let Some(update) = self.fonts_handle.try_recv() {
+            match update {
+                FontUpdate::StateRefreshed(mut new_state) => {
+                    let prev_target = self.fonts.target;
+                    let prev_job = self.fonts.install_job.clone();
+                    new_state.target = prev_target;
+                    new_state.install_job = prev_job;
+                    self.fonts = *new_state;
+                    let matches_len = filter_font_entries(
+                        &self.fonts.entries,
+                        self.font_modal.filter_tab,
+                        &self.font_modal.query,
+                    )
+                    .len();
+                    self.font_modal.sync_selection(matches_len);
+                }
+                FontUpdate::Applied {
+                    family,
+                    size,
+                    summary,
+                } => {
+                    self.fonts.active_family = family.clone();
+                    self.fonts.active_size = size;
+                    self.effects
+                        .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
+                    self.set_toast(
+                        format!(
+                            "Font -> {} {}pt ({})",
+                            family,
+                            format_pt_size(size),
+                            summary
+                        ),
+                        false,
+                    );
+                }
+                FontUpdate::InstallProgress {
+                    id,
+                    display_name,
+                    stage,
+                } => {
+                    self.fonts.install_job = InstallJobState::Running {
+                        id,
+                        display_name,
+                        stage,
+                    };
+                }
+                FontUpdate::InstallFinished {
+                    id: _,
+                    family: _,
+                    success,
+                    message,
+                } => {
+                    self.fonts.install_job = InstallJobState::Idle;
+                    self.set_toast(message, !success);
+                }
+                FontUpdate::Toast { message, is_error } => {
                     self.set_toast(message, is_error);
                 }
             }
@@ -667,6 +825,7 @@ impl App {
         self.cli_tools.shutdown();
         self.processes.shutdown();
         self.toolbox_handle.shutdown();
+        self.fonts_handle.shutdown();
     }
 
     // =========================================================================
@@ -694,6 +853,12 @@ impl App {
         // Command palette modal input takes priority when open
         if self.palette_modal.open {
             self.handle_palette_key(key);
+            return;
+        }
+
+        // Nerd Font Studio modal input takes priority when open
+        if self.font_modal.open {
+            self.handle_font_modal_key(key);
             return;
         }
 
@@ -757,11 +922,231 @@ impl App {
         self.palette_modal.open = !self.palette_modal.open;
         if self.palette_modal.open {
             self.show_help = false;
+            self.font_modal.open = false;
             self.palette_modal.query.clear();
             self.palette_modal.selected = 0;
             let modal = centered_rect(64, 62, self.hitboxes.content_area);
             self.effects.trigger_modal_open(modal);
         }
+    }
+
+    fn open_font_studio(&mut self) {
+        self.show_help = false;
+        self.palette_modal.open = false;
+        self.font_modal.open = true;
+        self.font_modal.search_focused = false;
+        self.font_modal.query.clear();
+        self.font_modal.filter_tab = FontFilterTab::All;
+        let active_idx = self
+            .fonts
+            .entries
+            .iter()
+            .position(|e| {
+                e.family_name
+                    .eq_ignore_ascii_case(&self.fonts.active_family)
+                    || e.display_name
+                        .eq_ignore_ascii_case(&self.fonts.active_family)
+            })
+            .unwrap_or(0);
+        self.font_modal.selected = active_idx;
+        self.font_modal.sync_selection(self.fonts.entries.len());
+        self.fonts_handle.send(FontIntent::Refresh);
+        self.effects.trigger_modal_open(self.hitboxes.content_area);
+    }
+
+    fn adjust_font_size(&mut self, delta: f32) {
+        let next = (((self.fonts.active_size + delta) * 2.0).round() / 2.0).clamp(7.0, 28.0);
+        self.fonts.active_size = next;
+        self.fonts_handle.send(FontIntent::AdjustSize {
+            size: next,
+            target: self.fonts.target,
+        });
+    }
+
+    fn handle_font_modal_key(&mut self, key: KeyEvent) {
+        let filtered_len = filter_font_entries(
+            &self.fonts.entries,
+            self.font_modal.filter_tab,
+            &self.font_modal.query,
+        )
+        .len();
+        let page = self.font_modal.visible_rows.max(6);
+
+        if self.font_modal.search_focused {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.font_modal.search_focused = false;
+                }
+                KeyCode::Backspace => {
+                    self.font_modal.query.pop();
+                    self.font_modal.selected = 0;
+                    self.font_modal.scroll = 0;
+                }
+                KeyCode::Up => {
+                    self.font_modal.selected = self.font_modal.selected.saturating_sub(1);
+                    self.font_modal.sync_selection(filtered_len);
+                }
+                KeyCode::Down => {
+                    if filtered_len > 0 {
+                        self.font_modal.selected =
+                            (self.font_modal.selected + 1).min(filtered_len - 1);
+                    }
+                    self.font_modal.sync_selection(filtered_len);
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.font_modal.query.push(c);
+                    self.font_modal.selected = 0;
+                    self.font_modal.scroll = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.font_modal.open = false;
+            }
+            KeyCode::Char('/') => {
+                self.font_modal.search_focused = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.font_modal.selected = self.font_modal.selected.saturating_sub(1);
+                self.font_modal.sync_selection(filtered_len);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if filtered_len > 0 {
+                    self.font_modal.selected = (self.font_modal.selected + 1).min(filtered_len - 1);
+                }
+                self.font_modal.sync_selection(filtered_len);
+            }
+            KeyCode::PageUp => {
+                self.font_modal.selected = self.font_modal.selected.saturating_sub(page);
+                self.font_modal.sync_selection(filtered_len);
+            }
+            KeyCode::PageDown => {
+                if filtered_len > 0 {
+                    self.font_modal.selected =
+                        (self.font_modal.selected + page).min(filtered_len - 1);
+                }
+                self.font_modal.sync_selection(filtered_len);
+            }
+            KeyCode::Home => {
+                self.font_modal.selected = 0;
+                self.font_modal.sync_selection(filtered_len);
+            }
+            KeyCode::End => {
+                if filtered_len > 0 {
+                    self.font_modal.selected = filtered_len - 1;
+                }
+                self.font_modal.sync_selection(filtered_len);
+            }
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                self.font_modal.filter_tab = self.font_modal.filter_tab.next();
+                self.font_modal.selected = 0;
+                self.font_modal.scroll = 0;
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                self.font_modal.filter_tab = self.font_modal.filter_tab.prev();
+                self.font_modal.selected = 0;
+                self.font_modal.scroll = 0;
+            }
+            KeyCode::Char('t') => {
+                self.fonts.target = self
+                    .fonts
+                    .target
+                    .cycle_available(&self.fonts.detected, true);
+                self.save_preferences();
+                self.set_toast(
+                    format!("Font target -> {}", self.fonts.target.label()),
+                    false,
+                );
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.adjust_font_size(0.5);
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.adjust_font_size(-0.5);
+            }
+            KeyCode::Char('g') => {
+                self.execute_command("glyph_cycle");
+            }
+            KeyCode::Char('L') => {
+                self.execute_command("header_style_cycle");
+            }
+            KeyCode::Char('d') => {
+                self.execute_command("density_toggle");
+            }
+            KeyCode::Char('c') => {
+                self.execute_command("theme_cycle");
+            }
+            KeyCode::Char('r') => {
+                self.fonts_handle.send(FontIntent::Refresh);
+                self.set_toast("Refreshing Fontconfig catalog…", false);
+            }
+            KeyCode::Char('i') => {
+                let item = filter_font_entries(
+                    &self.fonts.entries,
+                    self.font_modal.filter_tab,
+                    &self.font_modal.query,
+                )
+                .get(self.font_modal.selected)
+                .cloned()
+                .cloned();
+                if let Some(entry) = item {
+                    if entry.installed {
+                        self.set_toast(
+                            format!("{} is already installed", entry.display_name),
+                            false,
+                        );
+                    } else if entry.archive_name.is_some() {
+                        self.start_font_install(entry.id, entry.display_name, false);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                let item = filter_font_entries(
+                    &self.fonts.entries,
+                    self.font_modal.filter_tab,
+                    &self.font_modal.query,
+                )
+                .get(self.font_modal.selected)
+                .cloned()
+                .cloned();
+                if let Some(entry) = item {
+                    if entry.installed {
+                        self.fonts.active_family = entry.family_name.clone();
+                        self.fonts_handle.send(FontIntent::ApplyFont {
+                            family: entry.family_name,
+                            size: self.fonts.active_size,
+                            target: self.fonts.target,
+                        });
+                    } else if entry.archive_name.is_some() {
+                        self.start_font_install(entry.id, entry.display_name, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start_font_install(&mut self, id: String, display_name: String, apply_after: bool) {
+        if !matches!(self.fonts.install_job, InstallJobState::Idle) {
+            self.set_toast("A Nerd Font installation is already running", false);
+            return;
+        }
+        self.fonts.install_job = InstallJobState::Running {
+            id: id.clone(),
+            display_name: display_name.clone(),
+            stage: "Starting download…".into(),
+        };
+        self.fonts_handle.send(FontIntent::InstallFont {
+            id,
+            apply_after,
+            size: self.fonts.active_size,
+            target: self.fonts.target,
+        });
+        self.set_toast(format!("Installing {}…", display_name), false);
     }
 
     fn handle_palette_key(&mut self, key: KeyEvent) {
@@ -890,6 +1275,14 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.execute_command("theme_cycle");
+                return;
+            }
+            KeyCode::Char('f') => {
+                self.open_font_studio();
+                return;
+            }
+            KeyCode::Char('d') => {
+                self.execute_command("density_toggle");
                 return;
             }
             KeyCode::Char('r') => {
@@ -1299,6 +1692,12 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.action_idx = (self.action_idx + 1).min(max_idx);
                 }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.cycle_system_appearance(false);
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    self.cycle_system_appearance(true);
+                }
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     if let Some((cmd_id, _)) = SYSTEM_ACTIONS.get(self.action_idx) {
                         self.execute_command(cmd_id);
@@ -1307,6 +1706,55 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    fn cycle_system_appearance(&mut self, forward: bool) {
+        let Some((cmd_id, _)) = SYSTEM_ACTIONS.get(self.action_idx) else {
+            return;
+        };
+        match *cmd_id {
+            "font_studio" => self.adjust_font_size(if forward { 0.5 } else { -0.5 }),
+            "theme_cycle" => {
+                let next = if forward {
+                    self.theme.preset.next()
+                } else {
+                    self.theme.preset.prev()
+                };
+                self.set_theme_preset(next);
+            }
+            "glyph_cycle" => {
+                self.glyph_mode = if forward {
+                    self.glyph_mode.next()
+                } else {
+                    self.glyph_mode.prev()
+                };
+                self.save_preferences();
+                self.set_toast(format!("Glyph Pack -> {}", self.glyph_mode.name()), false);
+            }
+            "header_style_cycle" => {
+                self.header_style = if forward {
+                    self.header_style.next()
+                } else {
+                    self.header_style.prev()
+                };
+                self.save_preferences();
+                self.set_toast(
+                    format!("Header Logo -> {}", self.header_style.name()),
+                    false,
+                );
+            }
+            "density_toggle" => self.execute_command("density_toggle"),
+            "fx_cycle" => self.execute_command("fx_cycle"),
+            _ => {}
+        }
+    }
+
+    fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.theme = ThemePalette::from_preset(preset);
+        self.effects
+            .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
+        self.save_preferences();
+        self.set_toast(format!("Theme -> {}", preset.name()), false);
     }
 
     fn toolbox_panel_len(&self, panel: usize) -> usize {
@@ -1769,6 +2217,26 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.font_modal.open {
+            let filtered_len = filter_font_entries(
+                &self.fonts.entries,
+                self.font_modal.filter_tab,
+                &self.font_modal.query,
+            )
+            .len();
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.font_modal.selected = self.font_modal.selected.saturating_sub(2);
+                    self.font_modal.sync_selection(filtered_len);
+                }
+                MouseEventKind::ScrollDown if filtered_len > 0 => {
+                    self.font_modal.selected = (self.font_modal.selected + 2).min(filtered_len - 1);
+                    self.font_modal.sync_selection(filtered_len);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.show_help
             || self.palette_modal.open
             || self.edit_mode != EditMode::None
@@ -1779,6 +2247,14 @@ impl App {
         let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.hitboxes.font_chip_rect.contains(pos) {
+                    self.open_font_studio();
+                    return;
+                }
+                if self.hitboxes.cmd_chip_rect.contains(pos) {
+                    self.toggle_command_palette();
+                    return;
+                }
                 for (i, rect) in self.hitboxes.tab_rects.iter().enumerate() {
                     if rect.contains(pos) {
                         self.switch_tab(ActiveTab::from_index(i));
@@ -1979,18 +2455,45 @@ impl App {
                 if let Some(ref mut amb) = self.ambient {
                     let next = amb.mode().next();
                     amb.set_mode(next);
+                    self.save_preferences();
                     self.set_toast(format!("Ambient FX -> {}", next.name()), false);
                 }
             }
+            "font_studio" => self.open_font_studio(),
+            "font_size_up" => self.adjust_font_size(0.5),
+            "font_size_down" => self.adjust_font_size(-0.5),
+            "glyph_cycle" => {
+                self.glyph_mode = self.glyph_mode.next();
+                self.save_preferences();
+                self.set_toast(format!("Glyph Pack -> {}", self.glyph_mode.name()), false);
+            }
+            "header_style_cycle" => {
+                self.header_style = self.header_style.next();
+                self.save_preferences();
+                self.set_toast(
+                    format!("Header Logo -> {}", self.header_style.name()),
+                    false,
+                );
+            }
+            "density_toggle" => {
+                self.density = self.density.toggle();
+                self.save_preferences();
+                self.set_toast(format!("Layout Density -> {}", self.density.name()), false);
+            }
             "theme_cycle" => {
                 let next = self.theme.preset.next();
-                self.theme = ThemePalette::from_preset(next);
-                self.effects
-                    .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
-                self.set_toast(format!("Theme -> {}", next.name()), false);
+                self.set_theme_preset(next);
             }
+            "theme_ronin" => self.set_theme_preset(ThemePreset::Ronin),
+            "theme_golden_hachi" => self.set_theme_preset(ThemePreset::GoldenHachi),
+            "theme_sakura_dusk" => self.set_theme_preset(ThemePreset::SakuraDusk),
+            "theme_emerald_matrix" => self.set_theme_preset(ThemePreset::EmeraldMatrix),
+            "theme_tokyo_night" => self.set_theme_preset(ThemePreset::TokyoNight),
+            "theme_catppuccin" => self.set_theme_preset(ThemePreset::CatppuccinMocha),
+            "theme_kanagawa" => self.set_theme_preset(ThemePreset::Kanagawa),
             "motion_toggle" => {
                 self.reduced_motion = !self.reduced_motion;
+                self.save_preferences();
                 self.set_toast(
                     if self.reduced_motion {
                         "Reduced motion enabled"
@@ -2080,6 +2583,7 @@ impl App {
 
         let buf = frame.buffer_mut();
         buf.set_style(area, Style::default().bg(self.theme.bg).fg(self.theme.text));
+        let icons = IconSet::for_mode(self.glyph_mode);
 
         // 1. Background Ambient FX Layer
         if !self.reduced_motion {
@@ -2089,12 +2593,24 @@ impl App {
         }
 
         // 2. Top-level Layout: Header + Main Tab Body + Status Bar
-        let header_h = if area.height >= 28 && area.width >= 82 {
-            8 // 1 row top pad + 5 rows HACHI logo + 1 row bottom pad + 1 row tab bar
-        } else if area.height >= 16 {
-            4 // 1 row top pad + 1 row compact title + 1 row bottom pad + 1 row tab bar
-        } else {
+        let header_h = if area.height < 14 {
             2
+        } else if self.density == UiDensity::Compact
+            || self.header_style == HeaderLogoStyle::Minimal
+        {
+            3
+        } else if self.header_style == HeaderLogoStyle::Katana
+            && area.height >= 22
+            && area.width >= 74
+        {
+            5
+        } else if self.header_style == HeaderLogoStyle::Cyber
+            && area.height >= 26
+            && area.width >= 82
+        {
+            7
+        } else {
+            3
         };
 
         let chunks = Layout::default()
@@ -2116,7 +2632,6 @@ impl App {
         }
 
         // 3. Render Header + Tab Bar
-        let mut tab_rects = [Rect::ZERO; TAB_COUNT];
         HeaderBar {
             active_tab: self.active_tab,
             hardware: &self.state,
@@ -2126,19 +2641,34 @@ impl App {
             rotor_angle: self.rotor_angle,
             reduced_motion: self.reduced_motion,
             palette: &self.theme,
+            icons: &icons,
+            logo_style: self.header_style,
+            density: self.density,
+            active_font: &self.fonts.active_family,
+            active_font_size: self.fonts.active_size,
         }
-        .render_with_hitboxes(chunks[0], buf, &mut tab_rects);
-        self.hitboxes.tab_rects = tab_rects;
+        .render_with_hitboxes(chunks[0], buf, &mut self.hitboxes);
 
         // 4. Render Active Tab View
         let content_inner = if chunks[1].width >= 20 && chunks[1].height >= 8 {
-            chunks[1].inner(Margin::new(1, if chunks[1].height >= 28 { 1 } else { 0 }))
+            let v_pad = if self.density == UiDensity::Spacious && chunks[1].height >= 28 {
+                1
+            } else {
+                0
+            };
+            chunks[1].inner(Margin::new(1, v_pad))
         } else {
             chunks[1]
         };
 
+        let ambient_mode = self
+            .ambient
+            .as_ref()
+            .map(|a| a.mode())
+            .unwrap_or(AmbientMode::Off);
+
         self.hitboxes.panel_rects = match self.active_tab {
-            ActiveTab::Overview => self.render_overview(content_inner, buf),
+            ActiveTab::Overview => self.render_overview(content_inner, buf, icons),
             ActiveTab::Hardware => render_hardware_view(
                 content_inner,
                 buf,
@@ -2158,6 +2688,7 @@ impl App {
                     rotor_angle: self.rotor_angle,
                     reduced_motion: self.reduced_motion,
                     palette: &self.theme,
+                    icons: &icons,
                 },
             ),
             ActiveTab::MediaNet => render_media_net_view(
@@ -2176,6 +2707,7 @@ impl App {
                     phase_secs: self.phase_secs,
                     reduced_motion: self.reduced_motion,
                     palette: &self.theme,
+                    icons: &icons,
                 },
             ),
             ActiveTab::System => render_system_view(
@@ -2193,6 +2725,13 @@ impl App {
                     phase_secs: self.phase_secs,
                     reduced_motion: self.reduced_motion,
                     palette: &self.theme,
+                    icons: &icons,
+                    active_font: &self.fonts.active_family,
+                    active_font_size: self.fonts.active_size,
+                    glyph_mode: self.glyph_mode,
+                    header_style: self.header_style,
+                    density: self.density,
+                    ambient_mode,
                 },
             ),
             ActiveTab::Processes => {
@@ -2220,6 +2759,7 @@ impl App {
                         phase_secs: self.phase_secs,
                         reduced_motion: self.reduced_motion,
                         palette: &self.theme,
+                        icons: &icons,
                     },
                 );
                 let panels = p_hits.panel_rects.clone();
@@ -2238,17 +2778,20 @@ impl App {
                     phase_secs: self.phase_secs,
                     reduced_motion: self.reduced_motion,
                     palette: &self.theme,
+                    icons: &icons,
                 },
             ),
         };
 
         // 5. Render Status Bar
-        let ambient_mode = self
-            .ambient
-            .as_ref()
-            .map(|a| a.mode())
-            .unwrap_or(AmbientMode::Off);
         StatusBar::new(self.state.connected, ambient_mode, &self.theme)
+            .icons(icons)
+            .context(
+                self.active_tab,
+                &self.fonts.active_family,
+                self.fonts.active_size,
+                self.density,
+            )
             .phase(self.phase_secs, self.reduced_motion)
             .render(chunks[2], buf);
 
@@ -2270,21 +2813,48 @@ impl App {
 
         // 7. Modals
         if self.show_help {
-            let popup_area = centered_rect(72, 66, area);
+            let popup_area = centered_rect(76, 70, area);
             HelpPopup {
                 palette: &self.theme,
+                icons: &icons,
             }
             .render(popup_area, buf);
         } else if self.palette_modal.open {
-            let popup_area = centered_rect(64, 62, area);
+            let cp_w = ((area.width as u32 * 64) / 100)
+                .clamp(54, 88)
+                .min(area.width as u32) as u16;
+            let cp_h = ((area.height as u32 * 62) / 100)
+                .clamp(12, 28)
+                .min(area.height as u32) as u16;
+            let popup_area = Rect::new(
+                area.x + area.width.saturating_sub(cp_w) / 2,
+                area.y + area.height.saturating_sub(cp_h) / 2,
+                cp_w,
+                cp_h,
+            );
             CommandPalettePopup {
                 query: &self.palette_modal.query,
                 selected: self.palette_modal.selected,
                 phase_secs: self.phase_secs,
                 reduced_motion: self.reduced_motion,
                 palette: &self.theme,
+                icons: &icons,
             }
             .render(popup_area, buf);
+        } else if self.font_modal.open {
+            let vis = FontStudioPopup {
+                fonts: &self.fonts,
+                modal: &self.font_modal,
+                palette: &self.theme,
+                icons: &icons,
+                glyph_mode: self.glyph_mode,
+                header_style: self.header_style,
+                density: self.density,
+                phase_secs: self.phase_secs,
+                reduced_motion: self.reduced_motion,
+            }
+            .render_modal(area, buf);
+            self.font_modal.visible_rows = vis;
         }
 
         // 8. Process active TachyonFX shader effects
@@ -2295,7 +2865,12 @@ impl App {
         self.render_with_delta(frame, Duration::from_millis(16));
     }
 
-    fn render_overview(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) -> Vec<Rect> {
+    fn render_overview(
+        &self,
+        area: Rect,
+        buf: &mut ratatui::buffer::Buffer,
+        icons: IconSet,
+    ) -> Vec<Rect> {
         if area.width < 12 || area.height < 6 {
             return Vec::new();
         }
@@ -2315,6 +2890,7 @@ impl App {
         let focused_panel = self.current_panel();
 
         PowerProfileSelector::new(self.state.power_profile, &self.theme)
+            .icons(icons)
             .selected(self.selected_profile)
             .focused(focused_panel == 0)
             .auto_profiles(self.state.ac_profile, self.state.battery_profile)
@@ -2329,6 +2905,7 @@ impl App {
             .and_then(|u| u.time_to_empty.as_deref().or(u.time_to_full.as_deref()));
 
         BatteryKatana::new(self.state.charge_limit, &self.telemetry, &self.theme)
+            .icons(icons)
             .animated_values(
                 self.springs.battery_charge.value(),
                 self.springs.battery_limit.value(),
@@ -2350,6 +2927,7 @@ impl App {
             &self.history,
             &self.theme,
         )
+        .icons(icons)
         .target(self.fan_target)
         .preset(self.fan_preset)
         .supported(self.state.fan_curves_supported)

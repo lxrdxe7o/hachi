@@ -11,8 +11,9 @@ use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
     draw_divider, draw_scrollbar, draw_smooth_bar, format_rate_kbs, lerp_rgb, truncate_chars,
 };
+use crate::ui::icons::IconSet;
 use crate::ui::theme::ThemePalette;
-use crate::ui::widgets::render_panel_block;
+use crate::ui::widgets::{hint_spans, render_panel_block};
 
 pub struct MediaNetViewProps<'a> {
     pub tools: &'a ToolsState,
@@ -27,6 +28,7 @@ pub struct MediaNetViewProps<'a> {
     pub phase_secs: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
 }
 
 /// Render Tab 3 (Media & Net) as a 3-column interactive deck and return panel Rects.
@@ -69,19 +71,14 @@ pub fn render_media_net_view(
 }
 
 fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>, focused: bool) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [←/→]", props.palette.highlight_style()),
-            Span::styled(" Vol  ", props.palette.dim_style()),
-            Span::styled("[Enter]", props.palette.highlight_style()),
-            Span::styled(" Mute/Sink ", props.palette.dim_style()),
-        ])
-    });
+    let hint =
+        focused.then(|| hint_spans(&[("←/→", "Vol"), ("Enter", "Mute/Sink")], props.palette));
 
+    let title = format!("¹ {} PipeWire Audio (wpctl)", props.icons.audio);
     let inner = render_panel_block(
         buf,
         area,
-        "¹ PipeWire Audio (wpctl)",
+        &title,
         hint,
         focused,
         false,
@@ -141,11 +138,15 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
     };
     let spk_line = Line::from(vec![
         Span::styled(
-            if sel_spk && focused { " ▶ " } else { "   " },
+            if sel_spk && focused {
+                format!(" {} ", props.icons.cursor)
+            } else {
+                "   ".into()
+            },
             props.palette.highlight_style(),
         ),
         Span::styled(
-            "󰕾 Output  ",
+            format!("{} Output  ", props.icons.audio),
             if sel_spk {
                 props.palette.text_style().add_modifier(Modifier::BOLD)
             } else {
@@ -203,11 +204,15 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
     };
     let mic_line = Line::from(vec![
         Span::styled(
-            if sel_mic && focused { " ▶ " } else { "   " },
+            if sel_mic && focused {
+                format!(" {} ", props.icons.cursor)
+            } else {
+                "   ".into()
+            },
             props.palette.highlight_style(),
         ),
         Span::styled(
-            "󰍬 Mic     ",
+            format!("{} Mic     ", props.icons.mic),
             if sel_mic {
                 props.palette.text_style().add_modifier(Modifier::BOLD)
             } else {
@@ -269,11 +274,22 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
             }
             let line = Line::from(vec![
                 Span::styled(
-                    if is_sel && focused { " ▶ " } else { "   " },
+                    if is_sel && focused {
+                        format!(" {} ", props.icons.cursor)
+                    } else {
+                        "   ".into()
+                    },
                     props.palette.highlight_style(),
                 ),
                 Span::styled(
-                    if sink.is_default { "● " } else { "○ " },
+                    format!(
+                        "{} ",
+                        if sink.is_default {
+                            props.icons.active_dot
+                        } else {
+                            props.icons.inactive_dot
+                        }
+                    ),
                     Style::default().fg(if sink.is_default {
                         props.palette.success
                     } else {
@@ -353,24 +369,24 @@ fn render_audio_equalizer(
                 cell.set_symbol(sym)
                     .set_style(Style::default().fg(col_color));
             }
+            if r + 1 == rows && x + 1 < area.right() {
+                if let Some(gap_cell) = buf.cell_mut((x + 1, y)) {
+                    gap_cell.set_symbol("─").set_style(palette.divider_style());
+                }
+            }
         }
     }
 }
 
 fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>, focused: bool) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [Enter]", props.palette.highlight_style()),
-            Span::styled(" Connect/Toggle  ", props.palette.dim_style()),
-            Span::styled("[R]", props.palette.highlight_style()),
-            Span::styled(" Scan ", props.palette.dim_style()),
-        ])
-    });
+    let hint =
+        focused.then(|| hint_spans(&[("Enter", "Connect/Toggle"), ("R", "Scan")], props.palette));
 
+    let title = format!("² {} Wi-Fi & Network (nmcli)", props.icons.wifi);
     let inner = render_panel_block(
         buf,
         area,
-        "² Wi-Fi & Network (nmcli)",
+        &title,
         hint,
         focused,
         false,
@@ -396,7 +412,10 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
     // Row 0: Radio toggle + active SSID
     let sel_radio = props.wifi_idx == 0;
     if sel_radio && focused {
-        buf.set_style(chunks[0], Style::default().bg(props.palette.row_highlight_bg()));
+        buf.set_style(
+            chunks[0],
+            Style::default().bg(props.palette.row_highlight_bg()),
+        );
     }
     let radio_badge = if wifi.radio_enabled {
         Span::styled(
@@ -506,16 +525,24 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
         let lock = if net.security.is_empty() || net.security == "--" {
             " "
         } else {
-            "󰌾"
+            props.icons.lock
         };
         let ssid_w = row_w.saturating_sub(16) as usize;
         let line = Line::from(vec![
             Span::styled(
-                if is_sel && focused { " ▶ " } else { "   " },
+                if is_sel && focused {
+                    format!(" {} ", props.icons.cursor)
+                } else {
+                    "   ".into()
+                },
                 props.palette.highlight_style(),
             ),
             Span::styled(
-                if net.in_use { "● " } else { "  " },
+                if net.in_use {
+                    format!("{} ", props.icons.active_dot)
+                } else {
+                    "  ".into()
+                },
                 Style::default().fg(props.palette.success),
             ),
             Span::styled(
@@ -535,7 +562,14 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
         buf.set_line(list_area.x, y, &line, row_w);
     }
     if has_sb {
-        draw_scrollbar(buf, list_area, wifi.networks.len(), max_rows, scroll, props.palette);
+        draw_scrollbar(
+            buf,
+            list_area,
+            wifi.networks.len(),
+            max_rows,
+            scroll,
+            props.palette,
+        );
     }
 }
 
@@ -545,17 +579,13 @@ fn render_bluetooth_panel(
     props: &MediaNetViewProps<'_>,
     focused: bool,
 ) {
-    let hint = focused.then(|| {
-        Line::from(vec![
-            Span::styled(" [Enter]", props.palette.highlight_style()),
-            Span::styled(" Toggle Power/Conn ", props.palette.dim_style()),
-        ])
-    });
+    let hint = focused.then(|| hint_spans(&[("Enter", "Toggle Power/Conn")], props.palette));
 
+    let title = format!("³ {} Bluetooth & RFKill", props.icons.bluetooth);
     let inner = render_panel_block(
         buf,
         area,
-        "³ Bluetooth & RFKill",
+        &title,
         hint,
         focused,
         false,
@@ -586,7 +616,10 @@ fn render_bluetooth_panel(
     // Row 0: Adapter power toggle (idx 0)
     let sel_power = props.bt_idx == 0;
     if sel_power && focused {
-        buf.set_style(chunks[0], Style::default().bg(props.palette.row_highlight_bg()));
+        buf.set_style(
+            chunks[0],
+            Style::default().bg(props.palette.row_highlight_bg()),
+        );
     }
     let pwr_badge = if bt.powered {
         Span::styled(
@@ -644,11 +677,22 @@ fn render_bluetooth_panel(
             let name_w = dev_area.width.saturating_sub(10) as usize;
             let line = Line::from(vec![
                 Span::styled(
-                    if is_sel && focused { " ▶ " } else { "   " },
+                    if is_sel && focused {
+                        format!(" {} ", props.icons.cursor)
+                    } else {
+                        "   ".into()
+                    },
                     props.palette.highlight_style(),
                 ),
                 Span::styled(
-                    if dev.connected { "󰂱 " } else { "󰂯 " },
+                    format!(
+                        "{} ",
+                        if dev.connected {
+                            props.icons.bluetooth_conn
+                        } else {
+                            props.icons.bluetooth
+                        }
+                    ),
                     Style::default().fg(if dev.connected {
                         props.palette.primary
                     } else {

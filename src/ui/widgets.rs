@@ -8,11 +8,17 @@ use ratatui::{
 
 use crate::cli_tools::ToolsState;
 use crate::daemon::{FanCurve, FanPoint, FanPreset, HardwareState, PowerProfile};
+use crate::fonts::format_pt_size;
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
-use crate::ui::animation::{draw_smooth_bar, lerp_rgb, pulse_color, rotor_glyph, truncate_chars};
+use crate::ui::animation::{
+    draw_divider, draw_smooth_bar, lerp_rgb, pulse_color, rotor_glyph, truncate_chars,
+};
 use crate::ui::effects::AmbientMode;
-use crate::ui::header_art::{bee_badge, render_animated_header_logo};
-use crate::ui::theme::ThemePalette;
+use crate::ui::header_art::{
+    bee_badge_for_mode, render_animated_header_logo, render_katana_header_logo, HeaderLogoStyle,
+};
+use crate::ui::icons::IconSet;
+use crate::ui::theme::{dim_backdrop, ThemePalette, UiDensity};
 
 /// Number of primary navigation tabs
 pub const TAB_COUNT: usize = 6;
@@ -104,6 +110,32 @@ impl ActiveTab {
             Self::Toolbox => "󰦬",
         }
     }
+
+    pub fn icon_for(self, icons: &IconSet) -> &'static str {
+        match self {
+            Self::Overview => icons.tab_overview,
+            Self::Hardware => icons.tab_hardware,
+            Self::MediaNet => icons.tab_media_net,
+            Self::System => icons.tab_system,
+            Self::Processes => icons.tab_processes,
+            Self::Toolbox => icons.tab_toolbox,
+        }
+    }
+}
+
+/// Shared keycap hint bar builder for consistent panel footers.
+pub fn hint_spans<'a>(items: &[(&'a str, &'a str)], palette: &ThemePalette) -> Line<'a> {
+    let mut spans = Vec::with_capacity(items.len() * 3 + 2);
+    spans.push(Span::raw(" "));
+    for (idx, (key, desc)) in items.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(*key, palette.keycap_style()));
+        spans.push(Span::styled(format!(" {}", desc), palette.dim_style()));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
 }
 
 /// Which fan curve is selected for display/editing
@@ -137,6 +169,8 @@ pub struct LayoutHitboxes {
     pub panel_rects: Vec<Rect>,
     pub header_area: Rect,
     pub content_area: Rect,
+    pub font_chip_rect: Rect,
+    pub cmd_chip_rect: Rect,
 }
 
 /// Toast notification state
@@ -257,10 +291,88 @@ pub const COMMANDS: &[CommandEntry] = &[
         hint: "Sakura / Rain / Embers / Off",
     },
     CommandEntry {
+        id: "font_studio",
+        category: "FONT",
+        label: "Open Nerd Font Studio",
+        hint: "Switch terminal Nerd Font & size",
+    },
+    CommandEntry {
+        id: "font_size_up",
+        category: "FONT",
+        label: "Terminal Font Size +0.5pt",
+        hint: "Increase active terminal font size",
+    },
+    CommandEntry {
+        id: "font_size_down",
+        category: "FONT",
+        label: "Terminal Font Size -0.5pt",
+        hint: "Decrease active terminal font size",
+    },
+    CommandEntry {
+        id: "glyph_cycle",
+        category: "UI",
+        label: "Cycle Glyph Pack (Nerd / Unicode / ASCII)",
+        hint: "Switch TUI icon mode",
+    },
+    CommandEntry {
+        id: "header_style_cycle",
+        category: "UI",
+        label: "Cycle Header Logo Style",
+        hint: "Cyber / Katana / Minimal",
+    },
+    CommandEntry {
+        id: "density_toggle",
+        category: "UI",
+        label: "Toggle Compact / Spacious Density",
+        hint: "Adjust header & grid spacing",
+    },
+    CommandEntry {
         id: "theme_cycle",
         category: "THEME",
         label: "Cycle Color Theme",
-        hint: "Ronin / Hachi / Dusk / Matrix",
+        hint: "Ronin / Hachi / Tokyo / Catppuccin / ...",
+    },
+    CommandEntry {
+        id: "theme_ronin",
+        category: "THEME",
+        label: "Set Theme: Ronin",
+        hint: "Void black, cyan & sakura",
+    },
+    CommandEntry {
+        id: "theme_golden_hachi",
+        category: "THEME",
+        label: "Set Theme: Golden Hachi",
+        hint: "Amber gold & warm obsidian",
+    },
+    CommandEntry {
+        id: "theme_sakura_dusk",
+        category: "THEME",
+        label: "Set Theme: Sakura Dusk",
+        hint: "Twilight plum & rose pink",
+    },
+    CommandEntry {
+        id: "theme_emerald_matrix",
+        category: "THEME",
+        label: "Set Theme: Emerald Matrix",
+        hint: "Deep jade & phosphor mint",
+    },
+    CommandEntry {
+        id: "theme_tokyo_night",
+        category: "THEME",
+        label: "Set Theme: Tokyo Night",
+        hint: "Indigo twilight & electric blue",
+    },
+    CommandEntry {
+        id: "theme_catppuccin",
+        category: "THEME",
+        label: "Set Theme: Catppuccin Mocha",
+        hint: "Mocha slate, sapphire & mauve",
+    },
+    CommandEntry {
+        id: "theme_kanagawa",
+        category: "THEME",
+        label: "Set Theme: Kanagawa",
+        hint: "Sumi ink, wave blue & lotus",
     },
     CommandEntry {
         id: "motion_toggle",
@@ -463,27 +575,112 @@ pub struct HeaderBar<'a> {
     pub rotor_angle: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
+    pub logo_style: HeaderLogoStyle,
+    pub density: UiDensity,
+    pub active_font: &'a str,
+    pub active_font_size: f32,
 }
 
 impl HeaderBar<'_> {
-    pub fn render_with_hitboxes(self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; TAB_COUNT]) {
+    pub fn render_with_hitboxes(self, area: Rect, buf: &mut Buffer, hitboxes: &mut LayoutHitboxes) {
         if area.width < 20 || area.height < 2 {
             return;
         }
 
         buf.set_style(area, Style::default().bg(self.palette.bg));
 
-        let compact = area.height < 8 || area.width < 82;
         let top_height = area.height.saturating_sub(1);
         let top_area = Rect::new(area.x, area.y, area.width, top_height);
         let tab_area = Rect::new(area.x, area.y + top_height, area.width, 1);
 
-        // Top section: Logo + Live Mini HUD
-        if compact {
-            let (left_wing, right_wing) = bee_badge(self.phase_secs, self.reduced_motion);
+        let use_cyber = self.density == UiDensity::Spacious
+            && self.logo_style == HeaderLogoStyle::Cyber
+            && top_height >= 6
+            && area.width >= 82;
+        let use_katana = !use_cyber
+            && self.density == UiDensity::Spacious
+            && self.logo_style != HeaderLogoStyle::Minimal
+            && top_height >= 4
+            && area.width >= 74;
+
+        if use_cyber {
+            let content_h = 5u16.min(top_height);
+            let logo_x = top_area.x + 3;
+            let logo_w = 36u16.min(top_area.width.saturating_sub(3));
+            let logo_area = Rect::new(logo_x, top_area.y, logo_w, content_h);
+            render_animated_header_logo(
+                buf,
+                logo_area,
+                self.phase_secs,
+                self.palette,
+                self.reduced_motion,
+            );
+
+            let sep_x = logo_x + 38;
+            if top_area.right() > sep_x + 2 {
+                for row in 0..content_h {
+                    buf.set_string(sep_x, top_area.y + row, "│", self.palette.divider_style());
+                }
+            }
+
+            let hud_x = sep_x + 2;
+            if top_area.right() > hud_x + 18 {
+                let hud_w = top_area.right().saturating_sub(hud_x + 2);
+                self.render_hud_pills(Rect::new(hud_x, top_area.y, hud_w, 4.min(content_h)), buf);
+            }
+
+            if top_height >= 6 {
+                let rule = "─".repeat(top_area.width as usize);
+                buf.set_string(
+                    top_area.x,
+                    top_area.y + 5,
+                    rule,
+                    self.palette.divider_style(),
+                );
+            }
+        } else if use_katana {
+            let content_h = 3u16.min(top_height);
+            let logo_x = top_area.x + 2;
+            let logo_w = 34u16.min(top_area.width.saturating_sub(2));
+            render_katana_header_logo(
+                buf,
+                Rect::new(logo_x, top_area.y, logo_w, content_h),
+                self.phase_secs,
+                self.palette,
+                self.reduced_motion,
+                self.icons.mode,
+            );
+
+            let sep_x = logo_x + 36;
+            if top_area.right() > sep_x + 2 {
+                for row in 0..content_h {
+                    buf.set_string(sep_x, top_area.y + row, "│", self.palette.divider_style());
+                }
+            }
+
+            let hud_x = sep_x + 2;
+            if top_area.right() > hud_x + 18 {
+                let hud_w = top_area.right().saturating_sub(hud_x + 2);
+                self.render_hud_pills(Rect::new(hud_x, top_area.y, hud_w, content_h), buf);
+            }
+
+            if top_height >= 4 {
+                let rule = "─".repeat(top_area.width as usize);
+                buf.set_string(
+                    top_area.x,
+                    top_area.y + 3,
+                    rule,
+                    self.palette.divider_style(),
+                );
+            }
+        } else {
+            let (left_wing, right_wing) =
+                bee_badge_for_mode(self.phase_secs, self.reduced_motion, self.icons.mode);
+            let prof_color = self.palette.profile_color(self.hardware.power_profile);
             let logo = Line::from(vec![
                 Span::styled(
-                    format!("{left_wing}蜂{right_wing} "),
+                    format!("{left_wing}{}{right_wing} ", self.icons.bee),
                     Style::default()
                         .fg(self.palette.accent)
                         .add_modifier(Modifier::BOLD),
@@ -494,22 +691,20 @@ impl HeaderBar<'_> {
                         .fg(self.palette.primary)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" · ", self.palette.dim_style()),
+                Span::raw("  "),
                 Span::styled(
-                    self.hardware.power_profile.as_str(),
-                    Style::default()
-                        .fg(self.palette.profile_color(self.hardware.power_profile))
-                        .add_modifier(Modifier::BOLD),
+                    format!(" {} ", self.hardware.power_profile.as_str().to_uppercase()),
+                    self.palette.badge_style(prof_color),
                 ),
             ]);
-            let logo_y = top_area.y + top_height / 2;
+            let logo_y = top_area.y;
             buf.set_line(
                 top_area.x + 2,
                 logo_y,
                 &logo,
                 top_area.width.saturating_sub(4),
             );
-            if top_area.width >= 46 {
+            if top_area.width >= 50 {
                 let temp_txt = self
                     .telemetry
                     .cpu_temp_c
@@ -523,12 +718,24 @@ impl HeaderBar<'_> {
                 let right_hud = Line::from(vec![
                     Span::styled("CPU ", self.palette.dim_style()),
                     Span::styled(
+                        format!("{:.0}% ", self.telemetry.cpu_usage_pct),
+                        self.palette.text_style().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
                         temp_txt,
-                        Style::default().fg(self
-                            .palette
-                            .temp_color(self.telemetry.cpu_temp_c.unwrap_or(50.0))),
+                        Style::default()
+                            .fg(self
+                                .palette
+                                .temp_color(self.telemetry.cpu_temp_c.unwrap_or(50.0)))
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(" │ ", self.palette.divider_style()),
+                    Span::styled("FAN ", self.palette.dim_style()),
+                    Span::styled(
+                        format!("{} ", self.telemetry.primary_fan_rpm),
+                        Style::default().fg(self.palette.primary),
+                    ),
+                    Span::styled("│ ", self.palette.divider_style()),
                     Span::styled("BAT ", self.palette.dim_style()),
                     Span::styled(
                         format!("{}% ", bat_pct),
@@ -536,41 +743,28 @@ impl HeaderBar<'_> {
                     ),
                 ]);
                 let rw = right_hud.width() as u16;
-                if top_area.width > rw + 24 {
+                if top_area.width > rw + 28 {
                     let rx = top_area.right().saturating_sub(rw + 1);
                     buf.set_line(rx, logo_y, &right_hud, rw);
                 }
             }
-        } else {
-            // Left: Big animated HACHI logo with breathing padding on all sides
-            let pad_left = 4u16;
-            let logo_x = top_area.x + pad_left;
-            let logo_y = top_area.y + top_height.saturating_sub(5) / 2;
-            let logo_w = 36u16.min(top_area.width.saturating_sub(pad_left));
-            let logo_area = Rect::new(logo_x, logo_y, logo_w, 5.min(top_height));
-            render_animated_header_logo(
-                buf,
-                logo_area,
-                self.phase_secs,
-                self.palette,
-                self.reduced_motion,
-            );
-
-            // Right: Live Hardware HUD summary pills aligned vertically with padded logo
-            let hud_x = logo_x + 42;
-            let hud_y = top_area.y + top_height.saturating_sub(4) / 2;
-            if top_area.right() > hud_x + 18 {
-                let hud_w = top_area.right().saturating_sub(hud_x + 2);
-                self.render_hud_pills(Rect::new(hud_x, hud_y, hud_w, 4.min(top_height)), buf);
+            if top_height >= 2 {
+                let rule = "─".repeat(top_area.width as usize);
+                buf.set_string(
+                    top_area.x,
+                    top_area.y + 1,
+                    rule,
+                    self.palette.divider_style(),
+                );
             }
         }
 
-        // Bottom row: 6 interactive tab buttons
-        self.render_tabs(tab_area, buf, tab_rects);
+        // Bottom row: 6 interactive tab buttons + clickable Font & Palette chips
+        self.render_tabs(tab_area, buf, hitboxes);
     }
 
     fn render_hud_pills(&self, area: Rect, buf: &mut Buffer) {
-        let (lw, rw) = bee_badge(self.phase_secs, self.reduced_motion);
+        let (lw, rw) = bee_badge_for_mode(self.phase_secs, self.reduced_motion, self.icons.mode);
         let model = if self.telemetry.product_name.is_empty() {
             "ASUS Control Center"
         } else {
@@ -578,24 +772,24 @@ impl HeaderBar<'_> {
         };
         let prof_color = self.palette.profile_color(self.hardware.power_profile);
 
-        // Row 0: Machine identity & active profile badge
+        // Row 0: Machine identity & active profile pill
         if area.height >= 1 {
-            let max_model = (area.width as usize).saturating_sub(22);
+            let max_model = (area.width as usize).saturating_sub(24);
             let line0 = Line::from(vec![
                 Span::styled(
-                    format!("{lw}蜂{rw} "),
+                    format!("{lw}{}{rw} ", self.icons.bee),
                     Style::default()
                         .fg(self.palette.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(truncate_chars(model, max_model), self.palette.text_style()),
+                Span::styled(
+                    truncate_chars(model, max_model),
+                    self.palette.text_style().add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("  "),
                 Span::styled(
                     format!(" {} ", self.hardware.power_profile.as_str().to_uppercase()),
-                    Style::default()
-                        .fg(self.palette.bg)
-                        .bg(prof_color)
-                        .add_modifier(Modifier::BOLD),
+                    self.palette.badge_style(prof_color),
                 ),
             ]);
             buf.set_line(area.x, area.y, &line0, area.width);
@@ -606,7 +800,7 @@ impl HeaderBar<'_> {
             let temp_c = self.telemetry.cpu_temp_c.unwrap_or(0.0);
             let temp_color = self.palette.temp_color(temp_c);
             let rotor = if self.reduced_motion {
-                "◉"
+                self.icons.active_dot
             } else {
                 rotor_glyph(self.rotor_angle)
             };
@@ -649,7 +843,11 @@ impl HeaderBar<'_> {
             } else {
                 self.hardware.charge_limit
             };
-            let ac_badge = if bat.ac_online { "⚡AC" } else { "BAT" };
+            let ac_badge = if bat.ac_online {
+                format!("{}AC", self.icons.bolt)
+            } else {
+                "BAT".into()
+            };
             let vol_str = if !self.tools.available.wpctl {
                 "N/A".into()
             } else if self.tools.audio.sink_muted {
@@ -690,7 +888,7 @@ impl HeaderBar<'_> {
             buf.set_line(area.x, area.y + 2, &line2, area.width);
         }
 
-        // Row 3: Memory + Tuned badge
+        // Row 3: Memory + Tuned + Active Font
         if area.height >= 4 {
             let mem_txt = if self.telemetry.mem_total_mb > 0 {
                 format!(
@@ -712,7 +910,7 @@ impl HeaderBar<'_> {
                 Span::styled(" │ ", self.palette.divider_style()),
                 Span::styled("TUNED ", self.palette.dim_style()),
                 Span::styled(
-                    truncate_chars(tuned_txt, 22),
+                    truncate_chars(tuned_txt, 18),
                     Style::default().fg(self.palette.secondary),
                 ),
             ]);
@@ -720,10 +918,10 @@ impl HeaderBar<'_> {
         }
     }
 
-    fn render_tabs(&self, area: Rect, buf: &mut Buffer, tab_rects: &mut [Rect; TAB_COUNT]) {
+    fn render_tabs(&self, area: Rect, buf: &mut Buffer, hitboxes: &mut LayoutHitboxes) {
         buf.set_style(area, Style::default().bg(self.palette.surface));
 
-        let compact_tabs = area.width < 112;
+        let compact_tabs = area.width < 116;
         let mut x = area.x + if compact_tabs { 1 } else { 2 };
 
         for (idx, tab) in ActiveTab::all().iter().enumerate() {
@@ -732,7 +930,7 @@ impl HeaderBar<'_> {
                     buf.set_string(x, area.y, "│", self.palette.divider_style());
                     x += 1;
                 } else {
-                    tab_rects[idx] = Rect::ZERO;
+                    hitboxes.tab_rects[idx] = Rect::ZERO;
                     continue;
                 }
             }
@@ -742,28 +940,19 @@ impl HeaderBar<'_> {
             let label_txt = if compact_tabs {
                 format!(" {} ", tab.short_label())
             } else {
-                format!(" {} {} ", tab.icon(), tab.label())
+                format!(" {} {} ", tab.icon_for(self.icons), tab.label())
             };
             let w = (num_txt.chars().count() + label_txt.chars().count()) as u16;
             if x >= area.right() {
-                tab_rects[idx] = Rect::ZERO;
+                hitboxes.tab_rects[idx] = Rect::ZERO;
                 continue;
             }
             let avail_w = w.min(area.right().saturating_sub(x));
             let rect = Rect::new(x, area.y, avail_w, 1);
-            tab_rects[idx] = rect;
+            hitboxes.tab_rects[idx] = rect;
 
             if is_active {
-                let bg = if self.reduced_motion {
-                    self.palette.primary
-                } else {
-                    pulse_color(
-                        self.palette.primary,
-                        lerp_rgb(self.palette.primary, Color::Rgb(255, 255, 255), 0.12),
-                        self.phase_secs,
-                        0.35,
-                    )
-                };
+                let bg = self.palette.primary;
                 let full_text = format!("{}{}", num_txt, label_txt);
                 buf.set_string(
                     x,
@@ -794,26 +983,44 @@ impl HeaderBar<'_> {
             x += avail_w;
         }
 
-        // Right-aligned quick command hint
-        let hint_w = 11u16;
-        if area.right() > x + hint_w + 1 {
-            let hx = area.right().saturating_sub(hint_w + 1);
-            let p_line = Line::from(vec![
+        // Right-aligned clickable chips: [f] Font + [:] Cmd
+        hitboxes.font_chip_rect = Rect::ZERO;
+        hitboxes.cmd_chip_rect = Rect::ZERO;
+
+        let cmd_w = 6u16;
+        let font_chip_label = format!(" {} ", truncate_chars(self.active_font, 12));
+        let font_chip_w = (1 + font_chip_label.chars().count()) as u16;
+
+        let mut right_edge = area.right().saturating_sub(1);
+        if right_edge > x + cmd_w + 2 {
+            let cx = right_edge.saturating_sub(cmd_w);
+            let c_line = Line::from(vec![
+                Span::styled(":", self.palette.keycap_style()),
                 Span::styled(
-                    " : ",
-                    Style::default()
-                        .fg(self.palette.accent)
-                        .bg(self.palette.surface)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "Palette ",
+                    " Cmd ",
                     Style::default()
                         .fg(self.palette.text_dim)
                         .bg(self.palette.surface),
                 ),
             ]);
-            buf.set_line(hx, area.y, &p_line, hint_w);
+            buf.set_line(cx, area.y, &c_line, cmd_w);
+            hitboxes.cmd_chip_rect = Rect::new(cx, area.y, cmd_w, 1);
+            right_edge = cx.saturating_sub(1);
+        }
+
+        if right_edge > x + font_chip_w + 2 {
+            let fx = right_edge.saturating_sub(font_chip_w);
+            let f_line = Line::from(vec![
+                Span::styled("f", self.palette.keycap_style()),
+                Span::styled(
+                    font_chip_label,
+                    Style::default()
+                        .fg(self.palette.text)
+                        .bg(self.palette.surface),
+                ),
+            ]);
+            buf.set_line(fx, area.y, &f_line, font_chip_w);
+            hitboxes.font_chip_rect = Rect::new(fx, area.y, font_chip_w, 1);
         }
     }
 }
@@ -833,7 +1040,7 @@ pub struct PowerProfileSelector<'a> {
     phase_secs: f32,
     reduced_motion: bool,
     palette: &'a ThemePalette,
-    title: &'a str,
+    icons: IconSet,
 }
 
 impl<'a> PowerProfileSelector<'a> {
@@ -848,8 +1055,13 @@ impl<'a> PowerProfileSelector<'a> {
             phase_secs: 0.0,
             reduced_motion: false,
             palette,
-            title: "¹ Power Profile",
+            icons: IconSet::nerd(),
         }
+    }
+
+    pub fn icons(mut self, icons: IconSet) -> Self {
+        self.icons = icons;
+        self
     }
 
     pub fn selected(mut self, selected: usize) -> Self {
@@ -882,21 +1094,15 @@ impl<'a> PowerProfileSelector<'a> {
 
 impl Widget for PowerProfileSelector<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let bottom_hint = if self.focused {
-            Some(Line::from(vec![
-                Span::styled(" [Enter]", self.palette.highlight_style()),
-                Span::styled(" Set  ", self.palette.dim_style()),
-                Span::styled("[a/b]", self.palette.highlight_style()),
-                Span::styled(" AC/Bat ", self.palette.dim_style()),
-            ]))
-        } else {
-            None
-        };
+        let bottom_hint = self
+            .focused
+            .then(|| hint_spans(&[("Enter", "Set"), ("a/b", "AC/Bat")], self.palette));
 
+        let title = format!("¹ {} Power Profile", self.icons.power);
         let inner = render_panel_block(
             buf,
             area,
-            self.title,
+            &title,
             bottom_hint,
             self.focused,
             false,
@@ -909,19 +1115,43 @@ impl Widget for PowerProfileSelector<'_> {
             return;
         }
 
+        let bar_3 = if self.icons.mode == crate::ui::icons::GlyphMode::Ascii {
+            "==="
+        } else {
+            "▪▪▪"
+        };
+        let bar_5 = if self.icons.mode == crate::ui::icons::GlyphMode::Ascii {
+            "====="
+        } else {
+            "▪▪▪▪▪"
+        };
+        let bar_7 = if self.icons.mode == crate::ui::icons::GlyphMode::Ascii {
+            "======="
+        } else {
+            "▪▪▪▪▪▪▪"
+        };
+
         let profiles = [
-            (PowerProfile::Quiet, "󰤃 Quiet", "Silent / low power", "━━━"),
+            (
+                PowerProfile::Quiet,
+                self.icons.profile_quiet,
+                "Quiet",
+                "Silent / low power",
+                bar_3,
+            ),
             (
                 PowerProfile::Balanced,
-                "󰛲 Balanced",
+                self.icons.profile_balanced,
+                "Balanced",
                 "Adaptive efficiency",
-                "━━━━━",
+                bar_5,
             ),
             (
                 PowerProfile::Performance,
-                "󰓅 Performance",
+                self.icons.profile_performance,
+                "Performance",
                 "Maximum TDP & cooling",
-                "━━━━━━━",
+                bar_7,
             ),
         ];
 
@@ -935,73 +1165,81 @@ impl Widget for PowerProfileSelector<'_> {
             ])
             .split(inner);
 
-        for (i, (profile, name, desc, power_bar)) in profiles.iter().enumerate() {
+        for (i, (profile, icon, name, desc, power_bar)) in profiles.iter().enumerate() {
             let is_selected = self.selected == i;
             let is_active = self.current == *profile;
             let base_col = self.palette.profile_color(*profile);
-            let prof_col = if is_active && !self.reduced_motion {
-                pulse_color(base_col, Color::Rgb(255, 255, 255), self.phase_secs, 0.8)
-            } else {
-                base_col
-            };
-            let profile_style = Style::default().fg(prof_col).add_modifier(Modifier::BOLD);
+            let profile_style = Style::default().fg(base_col).add_modifier(Modifier::BOLD);
 
-            let indicator = if is_active { "◉" } else { "○" };
+            let indicator = if is_active {
+                self.icons.active_dot
+            } else {
+                self.icons.inactive_dot
+            };
             let bracket = if is_selected && self.focused {
-                "▶"
+                self.icons.cursor
             } else if is_selected {
                 "▸"
             } else {
                 " "
             };
 
-            let power_indicator = if is_active {
-                Span::styled(format!(" {}", power_bar), profile_style)
-            } else {
-                Span::raw("")
-            };
-
-            let line = Line::from(vec![
-                Span::styled(
-                    format!(" {} ", bracket),
-                    if is_selected {
-                        self.palette.highlight_style()
-                    } else {
-                        self.palette.dim_style()
-                    },
-                ),
-                Span::styled(
-                    indicator,
-                    if is_active {
-                        profile_style
-                    } else {
-                        self.palette.dim_style()
-                    },
-                ),
-                Span::styled(
-                    format!(" {}", name),
-                    if is_active || is_selected {
-                        profile_style
-                    } else {
-                        self.palette.dim_style()
-                    },
-                ),
-                power_indicator,
-            ]);
-
-            let desc_line = Line::from(vec![
-                Span::raw("      "),
-                Span::styled(
-                    *desc,
-                    if is_active {
-                        Style::default().fg(base_col)
-                    } else {
-                        self.palette.dim_style()
-                    },
-                ),
-            ]);
-
             if let Some(chunk) = chunks.get(i) {
+                if is_selected && self.focused && chunk.height >= 1 {
+                    buf.set_style(
+                        Rect::new(chunk.x, chunk.y, chunk.width, 1),
+                        Style::default().bg(self.palette.row_highlight_bg()),
+                    );
+                }
+
+                let mut spans = vec![
+                    Span::styled(
+                        format!(" {} ", bracket),
+                        if is_selected {
+                            self.palette.highlight_style()
+                        } else {
+                            self.palette.dim_style()
+                        },
+                    ),
+                    Span::styled(
+                        indicator,
+                        if is_active {
+                            profile_style
+                        } else {
+                            self.palette.dim_style()
+                        },
+                    ),
+                    Span::styled(
+                        format!(" {} {}", icon, name),
+                        if is_active || is_selected {
+                            profile_style
+                        } else {
+                            self.palette.dim_style()
+                        },
+                    ),
+                ];
+
+                if is_active {
+                    spans.push(Span::styled(format!("  {}", power_bar), profile_style));
+                    if chunk.width >= 30 {
+                        spans.push(Span::raw(" "));
+                        spans.push(Span::styled(" ACTIVE ", self.palette.badge_style(base_col)));
+                    }
+                }
+
+                let line = Line::from(spans);
+                let desc_line = Line::from(vec![
+                    Span::raw("      "),
+                    Span::styled(
+                        *desc,
+                        if is_active {
+                            Style::default().fg(base_col)
+                        } else {
+                            self.palette.dim_style()
+                        },
+                    ),
+                ]);
+
                 if chunk.height >= 2 {
                     buf.set_line(chunk.x, chunk.y, &line, chunk.width);
                     buf.set_line(chunk.x, chunk.y + 1, &desc_line, chunk.width);
@@ -1060,6 +1298,7 @@ pub struct BatteryKatana<'a> {
     phase_secs: f32,
     reduced_motion: bool,
     palette: &'a ThemePalette,
+    icons: IconSet,
 }
 
 impl<'a> BatteryKatana<'a> {
@@ -1084,7 +1323,13 @@ impl<'a> BatteryKatana<'a> {
             phase_secs: 0.0,
             reduced_motion: false,
             palette,
+            icons: IconSet::nerd(),
         }
+    }
+
+    pub fn icons(mut self, icons: IconSet) -> Self {
+        self.icons = icons;
+        self
     }
 
     pub fn animated_values(mut self, charge_anim: f32, limit_anim: f32) -> Self {
@@ -1118,27 +1363,24 @@ impl<'a> BatteryKatana<'a> {
 impl Widget for BatteryKatana<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let bottom_hint = if self.editing {
-            Some(Line::from(vec![
-                Span::styled(" [←/→]", self.palette.highlight_style()),
-                Span::styled(" Limit  ", self.palette.dim_style()),
-                Span::styled("[Enter]", self.palette.highlight_style()),
-                Span::styled(" Apply ", self.palette.dim_style()),
-            ]))
+            Some(hint_spans(
+                &[("←/→", "Limit"), ("Enter", "Apply"), ("Esc", "Cancel")],
+                self.palette,
+            ))
         } else if self.focused {
-            Some(Line::from(vec![
-                Span::styled(" [Enter]", self.palette.highlight_style()),
-                Span::styled(" Edit  ", self.palette.dim_style()),
-                Span::styled("[o]", self.palette.highlight_style()),
-                Span::styled(" 100% Once ", self.palette.dim_style()),
-            ]))
+            Some(hint_spans(
+                &[("Enter", "Edit"), ("o", "100% Once")],
+                self.palette,
+            ))
         } else {
             None
         };
 
+        let title = format!("² {} Battery Katana", self.icons.battery);
         let inner = render_panel_block(
             buf,
             area,
-            "² Battery Katana",
+            &title,
             bottom_hint,
             self.focused,
             self.editing,
@@ -1151,15 +1393,30 @@ impl Widget for BatteryKatana<'_> {
             return;
         }
 
+        let rich_mode = inner.height >= 8;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // Limit + Live Charge header
-                Constraint::Length(1), // Forged Katana blade
-                Constraint::Length(1), // Scale / guard legend
-                Constraint::Length(1), // Health + Wh
-                Constraint::Min(0),    // Cycles / Voltage / Wattage
-            ])
+            .constraints(if rich_mode {
+                vec![
+                    Constraint::Length(1), // Row 0: Charge + Limit
+                    Constraint::Length(1), // Row 1: Katana blade
+                    Constraint::Length(1), // Row 2: Dynamic aligned ticks
+                    Constraint::Length(1), // Row 3: Divider
+                    Constraint::Length(1), // Row 4: Health + Wh + Health bar
+                    Constraint::Length(1), // Row 5: Limit presets
+                    Constraint::Min(0),    // Row 6: Cycles / Voltage / Draw
+                ]
+            } else {
+                vec![
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(0),
+                    Constraint::Length(1),
+                    Constraint::Length(0),
+                    Constraint::Min(0),
+                ]
+            })
             .split(inner);
 
         let bat = &self.telemetry.battery;
@@ -1200,14 +1457,15 @@ impl Widget for BatteryKatana<'_> {
                     .fg(limit_color)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled("  ", self.palette.dim_style()),
             Span::styled(
-                format!("  {}", truncate_chars(&status_label, 14)),
-                Style::default().fg(self.palette.accent),
+                format!(" {} ", truncate_chars(&status_label, 14)),
+                self.palette.badge_style(self.palette.accent),
             ),
         ]);
         buf.set_line(chunks[0].x, chunks[0].y, &header_line, chunks[0].width);
 
-        // Row 1: Forged Katana Blade
+        // Row 1: Forged Katana Blade + Row 2: Dynamic aligned ticks
         let blade_row = chunks[1];
         if blade_row.width > 8 {
             let handle = " ┃┫";
@@ -1266,30 +1524,51 @@ impl Widget for BatteryKatana<'_> {
                     .fg(limit_color)
                     .add_modifier(Modifier::BOLD),
             );
+
+            // Dynamic scale ticks aligned directly under blade_rect
+            if chunks[2].height >= 1 && blade_w >= 18 {
+                let tick_y = chunks[2].y;
+                let ticks: [(u16, &str); 5] = [
+                    (0, "0%"),
+                    (25, "25%"),
+                    (50, "50%"),
+                    (75, "75%"),
+                    (100, "100%"),
+                ];
+                let span_w = blade_w.saturating_sub(1);
+                for (pct, lbl) in ticks {
+                    let lbl_len = lbl.chars().count() as u16;
+                    let raw_x = blade_rect.x + ((pct as u32 * span_w as u32) / 100) as u16;
+                    let tx = if pct == 100 {
+                        blade_rect.right().saturating_sub(lbl_len).max(blade_rect.x)
+                    } else if pct == 0 {
+                        blade_rect.x
+                    } else {
+                        raw_x.saturating_sub(lbl_len / 2)
+                    };
+                    if tx + lbl_len <= chunks[2].right() {
+                        buf.set_string(tx, tick_y, lbl, self.palette.dim_style());
+                    }
+                }
+            }
         }
 
-        // Row 2: Scale markers
-        if chunks[2].height >= 1 && chunks[2].width >= 24 {
-            let scale = "   0%      25%     50%     75%    100%";
-            buf.set_string(
-                chunks[2].x,
-                chunks[2].y,
-                truncate_chars(scale, chunks[2].width as usize),
-                self.palette.dim_style(),
-            );
+        if rich_mode && chunks[3].height >= 1 {
+            draw_divider(buf, inner, chunks[3].y, self.palette);
         }
 
-        // Row 3: Health & Watt-hours
-        if chunks[3].height >= 1 && bat.present {
+        // Row 4: Health & Watt-hours + mini health bar
+        if chunks[4].height >= 1 && bat.present {
+            let health_col = if bat.health_pct >= 75.0 {
+                self.palette.success
+            } else {
+                self.palette.warning
+            };
             let mut spans = vec![
                 Span::styled(" Health ", self.palette.dim_style()),
                 Span::styled(
                     format!("{:.1}%", bat.health_pct),
-                    Style::default().fg(if bat.health_pct >= 75.0 {
-                        self.palette.success
-                    } else {
-                        self.palette.warning
-                    }),
+                    Style::default().fg(health_col).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!(" ({:.1}/{:.1}Wh)", bat.energy_full_wh, bat.energy_design_wh),
@@ -1302,16 +1581,56 @@ impl Widget for BatteryKatana<'_> {
                     Style::default().fg(self.palette.primary),
                 ));
             }
-            buf.set_line(
-                chunks[3].x,
-                chunks[3].y,
-                &Line::from(spans),
-                chunks[3].width,
-            );
+            let health_line = Line::from(spans);
+            let lw = health_line.width() as u16;
+            buf.set_line(chunks[4].x, chunks[4].y, &health_line, chunks[4].width);
+
+            if rich_mode && chunks[4].width > lw + 10 {
+                let bar_x = chunks[4].x + lw + 2;
+                let bar_w = chunks[4].right().saturating_sub(bar_x + 1);
+                if bar_w >= 4 {
+                    draw_smooth_bar(
+                        buf,
+                        Rect::new(bar_x, chunks[4].y, bar_w, 1),
+                        (bat.health_pct / 100.0).clamp(0.0, 1.0),
+                        health_col,
+                        self.palette.primary,
+                        self.palette.text_dim,
+                        self.palette.panel_bg(self.focused, self.editing),
+                        None,
+                    );
+                }
+            }
         }
 
-        // Row 4: Cycles / Voltage / Draw
-        if chunks[4].height >= 1 && bat.present {
+        // Row 5: Charge limit preset bracket pills
+        if rich_mode && chunks[5].height >= 1 {
+            let desk_active = self.charge_limit <= 65;
+            let bal_active = (66..=85).contains(&self.charge_limit);
+            let travel_active = self.charge_limit > 85;
+            let pill = |label: &'static str, active: bool| -> Span<'static> {
+                if active {
+                    Span::styled(
+                        format!(" {} ", label),
+                        self.palette.badge_style(limit_color),
+                    )
+                } else {
+                    Span::styled(format!(" {} ", label), self.palette.muted_badge_style())
+                }
+            };
+            let presets_line = Line::from(vec![
+                Span::styled(" Mode   ", self.palette.dim_style()),
+                pill("60% Desk", desk_active),
+                Span::raw(" "),
+                pill("80% Balanced", bal_active),
+                Span::raw(" "),
+                pill("100% Travel", travel_active),
+            ]);
+            buf.set_line(chunks[5].x, chunks[5].y, &presets_line, chunks[5].width);
+        }
+
+        // Row 6: Cycles / Voltage / Draw
+        if chunks[6].height >= 1 && bat.present {
             let cycles = bat
                 .cycle_count
                 .map(|c| c.to_string())
@@ -1324,10 +1643,12 @@ impl Widget for BatteryKatana<'_> {
                 Span::styled(" · ", self.palette.dim_style()),
                 Span::styled(
                     format!("{:.1}W", bat.power_watts),
-                    Style::default().fg(self.palette.accent),
+                    Style::default()
+                        .fg(self.palette.accent)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]);
-            buf.set_line(chunks[4].x, chunks[4].y, &detail, chunks[4].width);
+            buf.set_line(chunks[6].x, chunks[6].y, &detail, chunks[6].width);
         }
     }
 }
@@ -1347,6 +1668,7 @@ pub struct FanCurveGraph<'a> {
     rotor_angle: f32,
     reduced_motion: bool,
     palette: &'a ThemePalette,
+    icons: IconSet,
 }
 
 impl<'a> FanCurveGraph<'a> {
@@ -1370,7 +1692,13 @@ impl<'a> FanCurveGraph<'a> {
             rotor_angle: 0.0,
             reduced_motion: false,
             palette,
+            icons: IconSet::nerd(),
         }
+    }
+
+    pub fn icons(mut self, icons: IconSet) -> Self {
+        self.icons = icons;
+        self
     }
 
     pub fn target(mut self, target: FanCurveTarget) -> Self {
@@ -1420,19 +1748,23 @@ impl Widget for FanCurveGraph<'_> {
             )
         } else if self.curve.enabled {
             Span::styled(
-                " ● Custom Active ",
+                format!(" {} Custom Active ", self.icons.active_dot),
                 Style::default()
                     .fg(self.palette.success)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(" ○ Auto Curve ", self.palette.dim_style())
+            Span::styled(
+                format!(" {} Auto Curve ", self.icons.inactive_dot),
+                self.palette.dim_style(),
+            )
         };
 
+        let title = format!("³ {} Thermal & Fan Curve", self.icons.fan);
         let inner = render_panel_block(
             buf,
             area,
-            "³ Thermal & Fan Curve",
+            &title,
             Some(Line::from(status_span)),
             self.focused,
             self.editing,
@@ -1477,13 +1809,18 @@ impl Widget for FanCurveGraph<'_> {
             .map(|t| format!("{:.0}°C", t))
             .unwrap_or_else(|| "--".into());
         let rotor = if self.reduced_motion {
-            "◉"
+            self.icons.active_dot
         } else {
             rotor_glyph(self.rotor_angle)
         };
-        let top_strip = Line::from(vec![
+        let active_points: &[FanPoint] = match self.target {
+            FanCurveTarget::Cpu => &self.curve.cpu_curve,
+            FanCurveTarget::Gpu => &self.curve.gpu_curve,
+        };
+
+        let mut strip_spans = vec![
             Span::styled(
-                format!(" [{}]", self.target.label()),
+                format!(" {} ", self.target.label()),
                 Style::default()
                     .fg(self.palette.bg)
                     .bg(self.palette.primary)
@@ -1493,7 +1830,7 @@ impl Widget for FanCurveGraph<'_> {
                 format!(" Preset:{}", self.preset.label()),
                 Style::default().fg(self.palette.secondary),
             ),
-            Span::styled("   ", self.palette.dim_style()),
+            Span::styled("  ", self.palette.dim_style()),
             Span::styled(
                 format!("{} {} RPM", rotor, self.telemetry.primary_fan_rpm),
                 Style::default()
@@ -1509,12 +1846,29 @@ impl Widget for FanCurveGraph<'_> {
             ),
             Span::styled(" · NVMe ", self.palette.dim_style()),
             Span::styled(nvme_txt, self.palette.text_style()),
-        ]);
-        buf.set_line(chunks[0].x, chunks[0].y, &top_strip, chunks[0].width);
+        ];
 
-        // 2) Curve graph area
+        if let Some(idx) = self.selected_point {
+            if let Some(pt) = active_points.get(idx) {
+                strip_spans.push(Span::raw("  "));
+                strip_spans.push(Span::styled(
+                    format!(" Node #{}: {}°C->{}% ", idx + 1, pt.temp, pt.speed),
+                    self.palette.badge_style(self.palette.danger),
+                ));
+            }
+        }
+        buf.set_line(
+            chunks[0].x,
+            chunks[0].y,
+            &Line::from(strip_spans),
+            chunks[0].width,
+        );
+
+        // 2) Curve graph area with clean left/bottom axes
         let graph_outer = chunks[1];
-        let graph_height = graph_outer.height.saturating_sub(2) as usize;
+        let show_axis_line = graph_outer.height >= 7;
+        let label_rows = if show_axis_line { 2 } else { 1 };
+        let graph_height = graph_outer.height.saturating_sub(label_rows) as usize;
         let graph_width = graph_outer.width.saturating_sub(7) as usize;
         if graph_height >= 3 && graph_width >= 10 {
             let graph_area = Rect {
@@ -1526,28 +1880,36 @@ impl Widget for FanCurveGraph<'_> {
 
             draw_grid(buf, &graph_area, self.palette);
 
+            for y in graph_area.y..graph_area.bottom() {
+                buf.set_string(graph_outer.x + 5, y, "│", self.palette.divider_style());
+            }
+
             for i in 0..=4 {
                 let y = graph_outer.y + ((graph_height.saturating_sub(1)) as u16 * i / 4);
                 let label = format!("{:>3}%", 100 - (i * 25));
-                if y < graph_outer.bottom() {
+                if y < graph_area.bottom() {
                     buf.set_string(graph_outer.x, y, &label, self.palette.dim_style());
-                    buf.set_string(graph_outer.x + 4, y, "╴", self.palette.dim_style());
+                    buf.set_string(graph_outer.x + 5, y, "┤", self.palette.divider_style());
+                }
+            }
+
+            if show_axis_line {
+                let axis_y = graph_area.bottom();
+                if axis_y < graph_outer.bottom() {
+                    buf.set_string(graph_outer.x + 5, axis_y, "└", self.palette.divider_style());
+                    let h_line = "─".repeat(graph_width);
+                    buf.set_string(graph_area.x, axis_y, h_line, self.palette.divider_style());
                 }
             }
 
             let x_labels = ["30°", "50°", "70°", "90°", "100°"];
-            let x_label_y = graph_area.bottom();
-            if x_label_y < graph_outer.bottom() {
+            let x_label_y = graph_outer.bottom().saturating_sub(1);
+            if x_label_y >= graph_area.bottom() {
                 for (i, label) in x_labels.iter().enumerate() {
                     let x = graph_area.x + ((graph_width.saturating_sub(4)) as u16 * i as u16 / 4);
                     buf.set_string(x, x_label_y, label, self.palette.dim_style());
                 }
             }
-
-            let active_points: &[FanPoint] = match self.target {
-                FanCurveTarget::Cpu => &self.curve.cpu_curve,
-                FanCurveTarget::Gpu => &self.curve.gpu_curve,
-            };
 
             let coords: Vec<(f32, f32)> = active_points
                 .iter()
@@ -1662,6 +2024,7 @@ impl Widget for FanCurveGraph<'_> {
             let spark_cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .spacing(1)
                 .split(chunks[2]);
 
             let temp_data = TelemetryHistory::as_u64_sparkline(&self.history.temp, 1.0);
@@ -1676,7 +2039,7 @@ impl Widget for FanCurveGraph<'_> {
                     Block::default()
                         .title(Span::styled(temp_title, self.palette.dim_style()))
                         .borders(Borders::TOP)
-                        .border_style(Style::default().fg(self.palette.border)),
+                        .border_style(self.palette.divider_style()),
                 )
                 .data(&temp_data)
                 .max(100)
@@ -1689,7 +2052,7 @@ impl Widget for FanCurveGraph<'_> {
                     Block::default()
                         .title(Span::styled(cpu_title, self.palette.dim_style()))
                         .borders(Borders::TOP)
-                        .border_style(Style::default().fg(self.palette.border)),
+                        .border_style(self.palette.divider_style()),
                 )
                 .data(&cpu_data)
                 .max(100)
@@ -1699,29 +2062,26 @@ impl Widget for FanCurveGraph<'_> {
 
         // 4) Controls hint line
         let help = if self.editing {
-            Line::from(vec![
-                Span::styled(" [↑↓]", self.palette.highlight_style()),
-                Span::styled(" Speed  ", self.palette.dim_style()),
-                Span::styled("[←→]", self.palette.highlight_style()),
-                Span::styled(" Node  ", self.palette.dim_style()),
-                Span::styled("[p]", self.palette.highlight_style()),
-                Span::styled(" Preset  ", self.palette.dim_style()),
-                Span::styled("[Enter]", self.palette.highlight_style()),
-                Span::styled(" Save  ", self.palette.dim_style()),
-                Span::styled("[Esc]", self.palette.highlight_style()),
-                Span::styled(" Back", self.palette.dim_style()),
-            ])
+            hint_spans(
+                &[
+                    ("↑↓", "Speed"),
+                    ("←→", "Node"),
+                    ("p", "Preset"),
+                    ("Enter", "Save"),
+                    ("Esc", "Back"),
+                ],
+                self.palette,
+            )
         } else if self.focused {
-            Line::from(vec![
-                Span::styled(" [Enter]", self.palette.highlight_style()),
-                Span::styled(" Edit  ", self.palette.dim_style()),
-                Span::styled("[c]", self.palette.highlight_style()),
-                Span::styled(" CPU/GPU  ", self.palette.dim_style()),
-                Span::styled("[p]", self.palette.highlight_style()),
-                Span::styled(" Preset  ", self.palette.dim_style()),
-                Span::styled("[e]", self.palette.highlight_style()),
-                Span::styled(" Toggle", self.palette.dim_style()),
-            ])
+            hint_spans(
+                &[
+                    ("Enter", "Edit"),
+                    ("c", "CPU/GPU"),
+                    ("p", "Preset"),
+                    ("e", "Toggle"),
+                ],
+                self.palette,
+            )
         } else {
             Line::from(Span::styled(
                 " ◎ Live operating point   [c] CPU/GPU   [p] Preset",
@@ -1941,6 +2301,11 @@ pub struct StatusBar<'a> {
     connected: bool,
     ambient_mode: AmbientMode,
     palette: &'a ThemePalette,
+    icons: IconSet,
+    active_tab: ActiveTab,
+    active_font: &'a str,
+    active_font_size: f32,
+    density: UiDensity,
     phase_secs: f32,
     reduced_motion: bool,
 }
@@ -1951,9 +2316,33 @@ impl<'a> StatusBar<'a> {
             connected,
             ambient_mode,
             palette,
+            icons: IconSet::nerd(),
+            active_tab: ActiveTab::Overview,
+            active_font: "Nerd Font",
+            active_font_size: 12.0,
+            density: UiDensity::Spacious,
             phase_secs: 0.0,
             reduced_motion: false,
         }
+    }
+
+    pub fn icons(mut self, icons: IconSet) -> Self {
+        self.icons = icons;
+        self
+    }
+
+    pub fn context(
+        mut self,
+        active_tab: ActiveTab,
+        active_font: &'a str,
+        active_font_size: f32,
+        density: UiDensity,
+    ) -> Self {
+        self.active_tab = active_tab;
+        self.active_font = active_font;
+        self.active_font_size = active_font_size;
+        self.density = density;
+        self
     }
 
     pub fn phase(mut self, phase_secs: f32, reduced_motion: bool) -> Self {
@@ -1972,87 +2361,91 @@ impl Widget for StatusBar<'_> {
         buf.set_style(area, Style::default().bg(self.palette.surface));
 
         let conn_col = if self.connected {
-            if self.reduced_motion {
-                self.palette.success
-            } else {
-                pulse_color(
-                    self.palette.success,
-                    self.palette.primary,
-                    self.phase_secs,
-                    0.7,
-                )
-            }
+            self.palette.success
         } else {
             self.palette.danger
         };
 
         let conn_txt = if self.connected {
-            " ● asusd "
+            format!(" {} asusd ", self.icons.active_dot)
         } else {
-            " ○ offline "
+            format!(" {} offline ", self.icons.inactive_dot)
         };
 
+        let font_label = format!(
+            " {} {} {}pt ",
+            self.icons.font,
+            truncate_chars(self.active_font, 14),
+            format_pt_size(self.active_font_size)
+        );
+
         let mut left_spans = vec![
-            Span::styled(
-                conn_txt,
-                Style::default().fg(conn_col).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(conn_txt, self.palette.badge_style(conn_col)),
             Span::styled("│", self.palette.divider_style()),
-            Span::styled(
-                format!(" FX:{} ", self.ambient_mode.name()),
-                Style::default().fg(self.palette.secondary),
-            ),
-            Span::styled("│", self.palette.divider_style()),
-            Span::styled(
-                format!(" Theme:{} ", self.palette.preset.name()),
-                Style::default().fg(self.palette.accent),
-            ),
+            Span::styled(font_label, Style::default().fg(self.palette.primary)),
         ];
-        if self.reduced_motion {
+        if area.width >= 76 {
             left_spans.push(Span::styled("│", self.palette.divider_style()));
-            left_spans.push(Span::styled(" RM ", self.palette.dim_style()));
+            left_spans.push(Span::styled(
+                format!(" {} {} ", self.icons.active_dot, self.palette.preset.name()),
+                Style::default().fg(self.palette.accent),
+            ));
+        }
+        if area.width >= 96 {
+            left_spans.push(Span::styled("│", self.palette.divider_style()));
+            left_spans.push(Span::styled(
+                format!(" {} {} ", self.icons.fx, self.ambient_mode.name()),
+                Style::default().fg(self.palette.secondary),
+            ));
+        }
+        if self.density == UiDensity::Compact && area.width >= 60 {
+            left_spans.push(Span::styled("│", self.palette.divider_style()));
+            left_spans.push(Span::styled(" CMP ", self.palette.muted_badge_style()));
+        }
+        if self.reduced_motion && area.width >= 60 {
+            left_spans.push(Span::styled("│", self.palette.divider_style()));
+            left_spans.push(Span::styled(" RM ", self.palette.muted_badge_style()));
         }
         let left_line = Line::from(left_spans);
         buf.set_line(area.x, area.y, &left_line, area.width);
 
-        let key_style = Style::default()
-            .fg(self.palette.primary)
-            .add_modifier(Modifier::BOLD);
-        let dim = self.palette.dim_style();
-        let hint_line = Line::from(vec![
-            Span::raw(" "),
-            Span::styled("1-6", key_style),
-            Span::styled(":tabs  ", dim),
-            Span::styled("Tab", key_style),
-            Span::styled(":panel  ", dim),
-            Span::styled(":", key_style),
-            Span::styled("cmd  ", dim),
-            Span::styled("s", key_style),
-            Span::styled(":fx  ", dim),
-            Span::styled("t", key_style),
-            Span::styled(":theme  ", dim),
-            Span::styled("r", key_style),
-            Span::styled(":refresh  ", dim),
-            Span::styled("?", key_style),
-            Span::styled(":help  ", dim),
-            Span::styled("q", key_style),
-            Span::styled(":quit ", dim),
-        ]);
+        let hint_line = if self.active_tab == ActiveTab::Processes {
+            hint_spans(
+                &[
+                    ("/", "filter"),
+                    ("e", "tree"),
+                    ("s", "sig"),
+                    (":", "cmd"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ],
+                self.palette,
+            )
+        } else {
+            hint_spans(
+                &[
+                    ("1-6", "tabs"),
+                    ("f", "font"),
+                    ("t", "theme"),
+                    ("d", "density"),
+                    (":", "cmd"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ],
+                self.palette,
+            )
+        };
+
         let left_len = left_line.width() as u16;
         let hint_len = hint_line.width() as u16;
-        if area.width > left_len + hint_len + 2 {
+        if area.width > left_len + hint_len + 1 {
             let hx = area.right().saturating_sub(hint_len);
             buf.set_line(hx, area.y, &hint_line, hint_len);
         } else if area.width > left_len + 16 {
-            let short_hint = Line::from(vec![
-                Span::raw(" "),
-                Span::styled("?", key_style),
-                Span::styled(":help  ", dim),
-                Span::styled(":", key_style),
-                Span::styled("cmd  ", dim),
-                Span::styled("q", key_style),
-                Span::styled(":quit ", dim),
-            ]);
+            let short_hint = hint_spans(
+                &[("f", "font"), (":", "cmd"), ("?", "help"), ("q", "quit")],
+                self.palette,
+            );
             let sh_len = short_hint.width() as u16;
             if area.width > left_len + sh_len + 1 {
                 let hx = area.right().saturating_sub(sh_len);
@@ -2128,6 +2521,19 @@ pub fn render_toast_banner(
 
 pub struct HelpPopup<'a> {
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
+}
+
+impl HelpPopup<'_> {
+    fn key_row<'a>(&self, key: &'a str, desc: &'a str) -> Line<'a> {
+        let padded = format!("{:<14}", key);
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(padded, self.palette.keycap_style()),
+            Span::raw(" "),
+            Span::styled(desc, self.palette.text_style()),
+        ])
+    }
 }
 
 impl Widget for HelpPopup<'_> {
@@ -2135,18 +2541,17 @@ impl Widget for HelpPopup<'_> {
         if area.width < 24 || area.height < 10 {
             return;
         }
+        let full_screen = *buf.area();
+        dim_backdrop(buf, full_screen, self.palette);
         Clear.render(area, buf);
         buf.set_style(area, Style::default().bg(self.palette.surface_elevated));
 
         let block = Block::default()
             .title(Span::styled(
-                " 󰋖 HACHI Keybindings & Controls ",
+                format!(" {} HACHI Keybindings & Controls ", self.icons.help),
                 self.palette.title_style(),
             ))
-            .title_bottom(
-                Line::from(Span::styled(" [Esc / ?] Close ", self.palette.dim_style()))
-                    .right_aligned(),
-            )
+            .title_bottom(hint_spans(&[("Esc / ?", "Close")], self.palette).right_aligned())
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.palette.primary))
@@ -2181,57 +2586,64 @@ impl Widget for HelpPopup<'_> {
                 "Tabs & Navigation",
                 self.palette.highlight_style(),
             )),
-            Line::from("  1 - 6          Switch Tab directly"),
-            Line::from("  [ / ]          Previous / Next Tab"),
-            Line::from("  Tab / S-Tab    Cycle panels in tab"),
-            Line::from("  H / L          Previous / Next panel"),
-            Line::from("  j / k / ↑ / ↓  Navigate items"),
-            Line::from("  ← / → / h / l  Adjust slider / node"),
-            Line::from("  Enter / Space  Confirm / Toggle / Edit"),
-            Line::from("  Mouse Click    Focus tab, row, or sort"),
-            Line::from("  Scroll Wheel   Scroll or adjust gauge"),
+            self.key_row("1 - 6", "Switch Tab directly"),
+            self.key_row("[ / ]", "Previous / Next Tab"),
+            self.key_row("Tab / S-Tab", "Cycle panels in tab"),
+            self.key_row("H / L", "Previous / Next panel"),
+            self.key_row("j / k / ↑ / ↓", "Navigate items"),
+            self.key_row("← / → / h / l", "Adjust slider / cycle"),
+            self.key_row("Enter / Space", "Confirm / Toggle / Edit"),
+            self.key_row("Mouse Click", "Focus tab, chip, row, sort"),
+            self.key_row("Scroll Wheel", "Scroll or adjust gauge"),
             Line::from(""),
             Line::from(Span::styled(
                 "Tab 5: Processes (btop)",
                 self.palette.highlight_style(),
             )),
-            Line::from("  f / /          Filter (!term negates)"),
-            Line::from("  e / Space      Tree mode / Collapse node"),
-            Line::from("  ← / → / r      Sort column / Reverse"),
-            Line::from("  c / M / A / u  Core%, Mem%, Aggr, Mine"),
+            self.key_row("f / /", "Filter (!term negates)"),
+            self.key_row("e / Space", "Tree mode / Collapse node"),
+            self.key_row("← / → / r", "Sort column / Reverse"),
+            self.key_row("c / M / A / u", "Core%, Mem%, Aggr, Mine"),
             Line::from(""),
             Line::from(Span::styled(
                 "Tab 6: Toolbox",
                 self.palette.highlight_style(),
             )),
-            Line::from("  Enter / u / p  Fastfetch, Updates, Ping"),
-            Line::from("  e (Health)     Errors <-> Warnings"),
-            Line::from("  j/k PgUp/PgDn  Scroll focused list"),
+            self.key_row("Enter / u / p", "Fastfetch, Updates, Ping"),
+            self.key_row("e (Health)", "Errors <-> Warnings"),
+            self.key_row("j/k PgUp/Dn", "Scroll focused list"),
         ];
 
         let right_text = vec![
             Line::from(Span::styled(
-                "Global & Tools",
+                "Appearance & Global",
                 self.palette.highlight_style(),
             )),
-            Line::from("  : or Ctrl+P    Open Command Palette"),
-            Line::from("  s              Cycle Ambient FX mode"),
-            Line::from("  t              Cycle Color Theme"),
-            Line::from("  m              Toggle Reduced Motion"),
-            Line::from("  r              Refresh all backends"),
-            Line::from("  ? / Esc        Help / Cancel"),
-            Line::from("  q / Ctrl+C     Quit"),
+            self.key_row("f (Tabs 1-4,6)", "Open Nerd Font Studio"),
+            self.key_row(": or Ctrl+P", "Open Command Palette"),
+            self.key_row("t / d", "Cycle Theme / Toggle Density"),
+            self.key_row("s / m", "Cycle Ambient FX / Motion"),
+            self.key_row("r", "Refresh all backends"),
+            self.key_row("? / Esc", "Help / Cancel"),
+            self.key_row("q / Ctrl+C", "Quit"),
             Line::from(""),
             Line::from(Span::styled(
-                "Processes & Quick Actions",
+                "Font Studio Modal",
                 self.palette.highlight_style(),
             )),
-            Line::from("  Enter (Proc)   Detailed Inspector"),
-            Line::from("  t / K / s / n  TERM, KILL, Sig, Nice/IO"),
-            Line::from("  p / F          Pause / Follow PID"),
-            Line::from("  a / b / o      AC/Bat profile, 100% Once"),
-            Line::from("  c / p / e      Fan CPU/GPU, Preset, En"),
-            Line::from("  R (MediaNet)   Rescan Wi-Fi networks"),
+            self.key_row("Enter / i", "Apply / Install Nerd Font"),
+            self.key_row("+ / -", "Adjust terminal font size"),
+            self.key_row("t / Tab / /", "Target / Filter / Search"),
+            self.key_row("g / L / d / c", "Glyphs / Logo / Dens / Theme"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Processes & Hardware",
+                self.palette.highlight_style(),
+            )),
+            self.key_row("Enter (Proc)", "Detailed Inspector"),
+            self.key_row("t / K / s / n", "TERM, KILL, Sig, Nice/IO"),
+            self.key_row("a / b / o", "AC/Bat profile, 100% Once"),
+            self.key_row("c / p / e", "Fan CPU/GPU, Preset, En"),
         ];
 
         Paragraph::new(left_text)
@@ -2256,6 +2668,7 @@ pub struct CommandPalettePopup<'a> {
     pub phase_secs: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
 }
 
 impl Widget for CommandPalettePopup<'_> {
@@ -2263,19 +2676,21 @@ impl Widget for CommandPalettePopup<'_> {
         if area.width < 30 || area.height < 8 {
             return;
         }
+        let full_screen = *buf.area();
+        dim_backdrop(buf, full_screen, self.palette);
         Clear.render(area, buf);
         buf.set_style(area, Style::default().bg(self.palette.surface_elevated));
 
         let block = Block::default()
             .title(Span::styled(
-                " 󰘳 Command Palette ",
+                format!(" {} Command Palette ", self.icons.palette),
                 self.palette.title_style(),
             ))
             .title_bottom(
-                Line::from(Span::styled(
-                    " [↑/↓] Select  [Enter] Run  [Esc] Close ",
-                    self.palette.dim_style(),
-                ))
+                hint_spans(
+                    &[("↑/↓", "Select"), ("Enter", "Run"), ("Esc", "Close")],
+                    self.palette,
+                )
                 .right_aligned(),
             )
             .borders(Borders::ALL)
@@ -2367,9 +2782,10 @@ impl Widget for CommandPalettePopup<'_> {
                 "POWER" => self.palette.performance,
                 "BATTERY" => self.palette.success,
                 "LIGHT" => self.palette.accent,
+                "FONT" | "UI" => self.palette.secondary,
                 "AUDIO" | "TOOLS" => self.palette.primary,
                 "NET" | "BT" => self.palette.balanced,
-                _ => self.palette.secondary,
+                _ => self.palette.accent,
             };
 
             let label_max = (inner.width as usize).saturating_sub(13);
@@ -2378,7 +2794,11 @@ impl Widget for CommandPalettePopup<'_> {
 
             let mut spans = vec![
                 Span::styled(
-                    if is_sel { " ▶ " } else { "   " },
+                    if is_sel {
+                        format!(" {} ", self.icons.cursor)
+                    } else {
+                        "   ".into()
+                    },
                     self.palette.highlight_style(),
                 ),
                 Span::styled(

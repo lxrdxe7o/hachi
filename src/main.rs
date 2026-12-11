@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 mod app;
 mod cli_tools;
+mod config;
 mod daemon;
 mod error;
+mod fonts;
 mod processes;
 mod telemetry;
 mod toolbox;
@@ -30,6 +32,7 @@ use tokio::time::{interval, MissedTickBehavior};
 use crate::app::App;
 use crate::cli_tools::CliToolsHandle;
 use crate::daemon::DaemonHandle;
+use crate::fonts::FontsHandle;
 use crate::processes::ProcessHandle;
 use crate::telemetry::TelemetryHandle;
 use crate::toolbox::ToolboxHandle;
@@ -66,8 +69,9 @@ async fn main() -> Result<()> {
     let cli_tools = CliToolsHandle::spawn();
     let processes = ProcessHandle::spawn();
     let toolbox = ToolboxHandle::spawn();
+    let fonts = FontsHandle::spawn();
 
-    let mut app = App::new(daemon, telemetry, cli_tools, processes, toolbox);
+    let mut app = App::new(daemon, telemetry, cli_tools, processes, toolbox, fonts);
 
     let size = terminal.size()?;
     app.init_ambient(size.width, size.height);

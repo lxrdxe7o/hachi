@@ -31,8 +31,12 @@ detected at startup and missing integrations are reported instead of blocking th
 - **System toolbox** — system information, disk usage, failed system services,
   journal errors/warnings, package updates, listening sockets, and LAN/WAN ping tests.
 - **Animated terminal UI** — 60 FPS springs, smooth gauges, ambient particle modes,
-  tachyonfx transitions, four themes, reduced-motion mode, mouse support, and a fuzzy
-  command palette.
+  tachyonfx transitions, seven themes (`Ronin`, `Golden Hachi`, `Sakura Dusk`,
+  `Emerald Matrix`, `Tokyo Night`, `Catppuccin Mocha`, `Kanagawa`), Nerd Font Studio
+  with live terminal font switching & one-click installation from `ryanoasis/nerd-fonts`,
+  Nerd/Unicode/ASCII glyph packs, header logo styles (`Cyber`, `Katana`, `Minimal`),
+  Compact/Spacious density, reduced-motion mode, mouse support, and a fuzzy command
+  palette.
 
 ## Installation
 
@@ -92,7 +96,7 @@ Press `?` for the in-app help popup, `:` or `Ctrl+P` for the command palette, an
 | **Overview** | `1` | Power profiles, AC/battery auto-profiles, battery charge limiter and one-shot 100%, editable CPU/GPU fan curves, and live fan telemetry |
 | **Hardware** | `2` | Display and keyboard backlight, GPU mode, CPU scaling, tuned profiles, and an `hwmon` sensor/fan matrix |
 | **Media & Net** | `3` | PipeWire/PulseAudio deck, sink selection and mute, Wi-Fi radio and network manager, Bluetooth, and RFKill |
-| **System** | `4` | Braille CPU/temperature plots, per-core and memory bars, network sparklines, systemd service monitor, CLI backend matrix, and quick actions |
+| **System** | `4` | Braille CPU/temperature plots, up to 24 per-core bars, memory/swap and network sparklines, systemd service monitor, CLI backend matrix, and inline Appearance & quick actions |
 | **Processes** | `5` | Process table and tree, live filtering, sorting, CPU/memory modes, pause/follow controls, inspection graphs, signals, nice and ionice |
 | **Toolbox** | `6` | Fastfetch/system information, disk usage, systemd health and journal filtering, package update sources, network routes, ping tests, and listening sockets |
 
@@ -107,10 +111,14 @@ Press `?` for the in-app help popup, `:` or `Ctrl+P` for the command palette, an
 | `Enter` / `Space` | Confirm, toggle, or edit |
 | `:` / `Ctrl+P` | Open command palette |
 | `Ctrl+P` / `Ctrl+N` | Previous/next command-palette result |
+| `f` | Open Nerd Font Studio (Tabs 1–4, 6) |
 | `s` | Cycle ambient effect |
-| `t` | Cycle theme |
+| `t` | Cycle color theme |
+| `d` | Toggle Compact / Spacious layout density |
 | `m` | Toggle reduced motion |
 | `r` | Refresh hardware and CLI backends |
+| `+` / `-` / `i` / `t` (Font Studio) | Adjust font size, install missing Nerd Font, or cycle terminal backend |
+| `g` / `L` / `d` / `c` (Font Studio) | Cycle glyph pack, header logo style, density, or theme |
 | `a` / `b` | Cycle AC/battery auto-profiles on Overview |
 | `o` | Enable one-shot 100% charge on Overview |
 | `c` / `p` / `e` | Switch fan curve target, cycle preset, or toggle fan curves |
@@ -131,6 +139,8 @@ Press `?` for the in-app help popup, `:` or `Ctrl+P` for the command palette, an
 src/
 ├── main.rs              # Tokio event loop and terminal lifecycle
 ├── app.rs               # Application state, input handling, and rendering state
+├── config.rs            # Persistent appearance preferences (~/.config/hachi/config.conf)
+├── fonts.rs             # Nerd Font catalog, Fontconfig discovery, terminal config & installer actor
 ├── daemon.rs            # ASUS D-Bus and UPower hardware actor
 ├── telemetry.rs         # Async /proc and /sys telemetry poller
 ├── processes.rs         # /proc scanner, tree/filter/sort engine, signals and priority
@@ -140,9 +150,11 @@ src/
 ├── tests.rs             # Unit, parser, and Ratatui TestBackend tests
 └── ui/
     ├── animation.rs     # Springs and smooth rendering primitives
-    ├── theme.rs         # Theme palettes and semantic color ramps
+    ├── theme.rs         # 7 theme palettes, density modes, keycap/badge styles & backdrop dimming
+    ├── icons.rs         # Unified Nerd / Unicode / ASCII glyph pack
     ├── effects.rs       # TachyonFX transitions and ambient particles
-    ├── header_art.rs    # Animated header artwork
+    ├── header_art.rs    # Animated Cyber / Katana / Minimal header artwork
+    ├── font_modal.rs    # Interactive Nerd Font Studio & typography preview modal
     ├── widgets.rs       # Shared widgets, modals, header, tabs, and command palette
     ├── views_hardware.rs
     ├── views_media_net.rs
