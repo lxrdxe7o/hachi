@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="assets/header.svg" width="800" alt="Hachi">
-
 [Features](#features) • [Installation](#installation) • [Usage](#usage) • [Tabs](#tabs) • [Keybindings](#keybindings) • [Development](#development)
 
 </div>
@@ -183,8 +181,6 @@ non-blocking. External commands should have a timeout and degrade cleanly when a
 is absent or inaccessible.
 
 <div align="center">
-
-<img src="assets/footer.svg" width="800" alt="Made for ASUS ROG Linux users">
 
 </div>
 
