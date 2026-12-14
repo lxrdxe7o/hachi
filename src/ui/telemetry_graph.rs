@@ -54,7 +54,13 @@ impl MonotoneSpline {
     pub(crate) fn new(samples: &[f32]) -> Self {
         let y: Vec<f32> = samples
             .iter()
-            .map(|&v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 })
+            .map(|&v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let n = y.len();
         if n == 0 {
@@ -221,13 +227,25 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
         .cpu_history
         .iter()
         .copied()
-        .map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 })
+        .map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mut temp_pts: Vec<f32> = props
         .temp_history
         .iter()
         .copied()
-        .map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 })
+        .map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     let cpu_live = if props.cpu_live.is_finite() {
@@ -263,15 +281,7 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
         render_right_axis(plot_area, buf, temp_display, ascii, props.palette);
     }
     if show_bottom_ruler {
-        render_bottom_ruler(
-            area,
-            plot_area,
-            buf,
-            left_w > 0,
-            right_w > 0,
-            props,
-            ascii,
-        );
+        render_bottom_ruler(area, plot_area, buf, left_w > 0, right_w > 0, props, ascii);
     }
 
     let _ = bottom_h;
@@ -490,7 +500,17 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
         };
         let val = cpu_val[dx].unwrap_or(0.0);
         if let Some(py) = prev_cpu {
-            rasterize_gapless_segment(&mut grid, w, h, dx, py, cy, val, true, plot_area.height >= 6);
+            rasterize_gapless_segment(
+                &mut grid,
+                w,
+                h,
+                dx,
+                py,
+                cy,
+                val,
+                true,
+                plot_area.height >= 6,
+            );
         } else {
             set_curve_dot(&mut grid, w, h, dx, cy, val, true);
         }
@@ -573,7 +593,7 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
     } else {
         -10.0
     };
-    let scan_cx = if scan_u >= 0.0 && scan_u <= 1.0 && w > 1 {
+    let scan_cx = if (0.0..=1.0).contains(&scan_u) && w > 1 {
         Some((scan_u * (w - 1) as f32).round() as usize)
     } else {
         None
@@ -649,7 +669,11 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                 }
                 if temp_display >= 72.0 && u_y >= 0.80 {
                     let heat_t = ((temp_display - 72.0) / 22.0).clamp(0.0, 1.0);
-                    bg = lerp_rgb(bg, props.palette.danger, (0.06 + 0.08 * alert_pulse) * heat_t);
+                    bg = lerp_rgb(
+                        bg,
+                        props.palette.danger,
+                        (0.06 + 0.08 * alert_pulse) * heat_t,
+                    );
                 }
                 if let Some(scx) = scrub_cx {
                     if scx.abs_diff(cx) <= 1 {
@@ -748,7 +772,11 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                     Color::Reset
                 } else if can_blend {
                     let core = lerp_rgb(props.palette.primary, props.palette.accent, 0.55);
-                    lerp_rgb(panel_bg, core, (0.35 + cell_data.spark_energy * 0.65).clamp(0.0, 1.0))
+                    lerp_rgb(
+                        panel_bg,
+                        core,
+                        (0.35 + cell_data.spark_energy * 0.65).clamp(0.0, 1.0),
+                    )
                 } else {
                     props.palette.accent
                 };
@@ -790,8 +818,8 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                         props.palette.accent,
                         (u_y * 0.45 + wave_avg * 0.15).clamp(0.0, 0.65),
                     );
-                    let intensity =
-                        (0.22 + u_y * 0.32 + wave_avg * 0.12 + scan_intensity * 0.22).clamp(0.16, 0.72);
+                    let intensity = (0.22 + u_y * 0.32 + wave_avg * 0.12 + scan_intensity * 0.22)
+                        .clamp(0.16, 0.72);
                     lerp_rgb(panel_bg, base, intensity)
                 } else {
                     props.palette.primary
@@ -823,7 +851,11 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                 let fg = if props.palette.no_color {
                     Color::Reset
                 } else if can_blend {
-                    lerp_rgb(panel_bg, props.palette.primary, 0.30 + scan_intensity * 0.25)
+                    lerp_rgb(
+                        panel_bg,
+                        props.palette.primary,
+                        0.30 + scan_intensity * 0.25,
+                    )
                 } else {
                     props.palette.text_dim
                 };
@@ -867,19 +899,17 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
     // Radar scanline intersection flare
     if let Some(scx) = scan_cx {
         let sx = plot_area.x + scx as u16;
-        for maybe_cy in [scan_cpu_cy, scan_temp_cy] {
-            if let Some(scy) = maybe_cy {
-                let sy = plot_area.y + scy as u16;
-                if let Some(cell) = buf.cell_mut((sx, sy)) {
-                    let flare_fg = if props.palette.no_color {
-                        Color::Reset
-                    } else if can_blend {
-                        Color::Rgb(255, 255, 255)
-                    } else {
-                        props.palette.accent
-                    };
-                    cell.set_fg(flare_fg);
-                }
+        for scy in [scan_cpu_cy, scan_temp_cy].into_iter().flatten() {
+            let sy = plot_area.y + scy as u16;
+            if let Some(cell) = buf.cell_mut((sx, sy)) {
+                let flare_fg = if props.palette.no_color {
+                    Color::Reset
+                } else if can_blend {
+                    Color::Rgb(255, 255, 255)
+                } else {
+                    props.palette.accent
+                };
+                cell.set_fg(flare_fg);
             }
         }
     }
@@ -912,7 +942,10 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                         px,
                         py,
                         marker,
-                        Style::default().fg(marker_col).bg(panel_bg).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(marker_col)
+                            .bg(panel_bg)
+                            .add_modifier(Modifier::BOLD),
                     );
 
                     let arrow = if ascii { "^" } else { "▲" };
@@ -922,7 +955,7 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                     if tag_y < plot_area.bottom() {
                         let tag_x = if px + 2 + tag_w <= plot_area.right() {
                             Some(px + 2)
-                        } else if px >= plot_area.x + tag_w + 1 {
+                        } else if px > plot_area.x + tag_w {
                             Some(px - tag_w - 1)
                         } else {
                             None
@@ -937,7 +970,10 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                                 tx,
                                 tag_y,
                                 &tag,
-                                Style::default().fg(tag_col).bg(panel_bg).add_modifier(Modifier::BOLD),
+                                Style::default()
+                                    .fg(tag_col)
+                                    .bg(panel_bg)
+                                    .add_modifier(Modifier::BOLD),
                             );
                         }
                     }
@@ -962,24 +998,34 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                     head_x,
                     cr,
                     sym,
-                    Style::default().fg(fg).bg(panel_bg).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(fg)
+                        .bg(panel_bg)
+                        .add_modifier(Modifier::BOLD),
                 );
             } else {
                 let cpu_sym = if ascii { "o" } else { "◉" };
                 let temp_sym = if ascii { "+" } else { "◎" };
                 let cpu_fg = head_pulse_color(props.palette.primary, props, can_blend);
-                let temp_fg = head_pulse_color(props.palette.temp_color(temp_live), props, can_blend);
+                let temp_fg =
+                    head_pulse_color(props.palette.temp_color(temp_live), props, can_blend);
                 buf.set_string(
                     head_x,
                     cr,
                     cpu_sym,
-                    Style::default().fg(cpu_fg).bg(panel_bg).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(cpu_fg)
+                        .bg(panel_bg)
+                        .add_modifier(Modifier::BOLD),
                 );
                 buf.set_string(
                     head_x,
                     tr,
                     temp_sym,
-                    Style::default().fg(temp_fg).bg(panel_bg).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(temp_fg)
+                        .bg(panel_bg)
+                        .add_modifier(Modifier::BOLD),
                 );
             }
         } else if let Some(cr) = cpu_head_row {
@@ -989,7 +1035,10 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
                 head_x,
                 cr,
                 cpu_sym,
-                Style::default().fg(cpu_fg).bg(panel_bg).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(cpu_fg)
+                    .bg(panel_bg)
+                    .add_modifier(Modifier::BOLD),
             );
         }
     }
@@ -1036,9 +1085,15 @@ pub fn render_telemetry_scope(area: Rect, buf: &mut Buffer, props: &TelemetryGra
         );
 
         let pill = if plot_area.width >= 30 {
-            format!(" T-{}s │ {:.0}% │ {:.0}°C ", frame.secs_ago, frame.cpu, frame.temp)
+            format!(
+                " T-{}s │ {:.0}% │ {:.0}°C ",
+                frame.secs_ago, frame.cpu, frame.temp
+            )
         } else {
-            format!(" T-{}s {:.0}% {:.0}° ", frame.secs_ago, frame.cpu, frame.temp)
+            format!(
+                " T-{}s {:.0}% {:.0}° ",
+                frame.secs_ago, frame.cpu, frame.temp
+            )
         };
         let pill_w = pill.chars().count() as u16;
         if pill_w + 2 <= plot_area.width {
@@ -1088,7 +1143,7 @@ fn render_left_axis(
 
     for &i in ticks {
         let pct = 100 - i * 25;
-        let y = plot_area.y + ((ph.saturating_sub(1) as u16) * i as u16 / 4);
+        let y = plot_area.y + (ph.saturating_sub(1) * i as u16 / 4);
         if y < plot_area.bottom() {
             buf.set_string(area.x, y, format!("{:>3}%", pct), palette.dim_style());
             buf.set_string(axis_x, y, "┤", palette.divider_style());
@@ -1133,7 +1188,7 @@ fn render_right_axis(
 
     for &i in ticks {
         let deg = 100 - i * 25;
-        let y = plot_area.y + ((ph.saturating_sub(1) as u16) * i as u16 / 4);
+        let y = plot_area.y + (ph.saturating_sub(1) * i as u16 / 4);
         if y < plot_area.bottom() {
             buf.set_string(axis_x, y, "├", palette.divider_style());
             let label = format!("{:>3}°", deg);
@@ -1183,7 +1238,12 @@ fn render_bottom_ruler(
         buf.set_string(area.x + 4, ruler_y, "└", props.palette.divider_style());
     }
     if has_right_axis {
-        buf.set_string(plot_area.right(), ruler_y, "┘", props.palette.divider_style());
+        buf.set_string(
+            plot_area.right(),
+            ruler_y,
+            "┘",
+            props.palette.divider_style(),
+        );
     }
 
     let scroll_shift = if !props.reduced_motion && props.scrub_frame.is_none() {
@@ -1284,7 +1344,11 @@ fn height_cpu_color(palette: &ThemePalette, val: f32) -> Color {
         lerp_rgb(palette.primary, palette.accent, (v / 55.0) * 0.45)
     } else if v <= 82.0 {
         let t = (v - 55.0) / 27.0;
-        lerp_rgb(lerp_rgb(palette.primary, palette.accent, 0.45), palette.accent, t)
+        lerp_rgb(
+            lerp_rgb(palette.primary, palette.accent, 0.45),
+            palette.accent,
+            t,
+        )
     } else {
         let t = ((v - 82.0) / 18.0).clamp(0.0, 1.0);
         lerp_rgb(palette.accent, palette.danger, t)
@@ -1401,9 +1465,7 @@ fn find_local_cpu_peaks(
         }
         let left = dx.saturating_sub(4);
         let right = (dx + 4).min(cpu_val.len().saturating_sub(1));
-        let is_local_max = (left..=right).all(|nx| {
-            cpu_val[nx].is_none_or(|nv| val >= nv - 0.01)
-        });
+        let is_local_max = (left..=right).all(|nx| cpu_val[nx].is_none_or(|nv| val >= nv - 0.01));
         if is_local_max {
             candidates.push(PeakCandidate { dx, dy, val });
         }

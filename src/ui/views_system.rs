@@ -2,12 +2,8 @@ use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
-    symbols::Marker,
     text::{Line, Span},
-    widgets::{
-        canvas::{Canvas, Line as CanvasLine},
-        Block, Borders, Sparkline, Widget,
-    },
+    widgets::{Block, Borders, Sparkline, Widget},
 };
 
 use crate::cli_tools::ToolsState;
@@ -16,11 +12,12 @@ use crate::fonts::format_pt_size;
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
     draw_divider, draw_scrollbar, draw_smooth_bar, format_rate_kbs, format_uptime, pulse_color,
-    truncate_chars,
+    truncate_chars, SpringValue,
 };
 use crate::ui::effects::AmbientMode;
 use crate::ui::header_art::HeaderLogoStyle;
 use crate::ui::icons::{GlyphMode, IconSet};
+use crate::ui::telemetry_graph::{render_telemetry_scope, TelemetryGraphProps};
 use crate::ui::theme::{ThemePalette, UiDensity};
 use crate::ui::widgets::{hint_spans, render_panel_block};
 
@@ -33,6 +30,10 @@ pub struct SystemViewProps<'a> {
     pub action_idx: usize,
     pub cpu_anim: f32,
     pub mem_anim: f32,
+    pub temp_anim: f32,
+    pub telemetry_pulse_age: f32,
+    pub per_core_anim: &'a [SpringValue],
+    pub per_core_peaks: &'a [f32],
     pub phase_secs: f32,
     pub reduced_motion: bool,
     pub palette: &'a ThemePalette,
@@ -115,26 +116,73 @@ fn render_cpu_canvas_panel(
     props: &SystemViewProps<'_>,
     focused: bool,
 ) {
-    let bottom = if props.scrub_offset.is_some() && focused {
-        hint_spans(
-            &[
-                ("←/→", "Scrub"),
-                ("Enter/0", "Live"),
-                ("━", "CPU"),
-                ("━", "Temp"),
-            ],
-            props.palette,
-        )
-    } else if focused {
-        hint_spans(
-            &[("←/→", "Time-Machine"), ("━", "CPU%"), ("━", "Temp°C")],
-            props.palette,
-        )
+    let ascii = props.glyph_mode == GlyphMode::Ascii;
+    let swatch_line = if ascii { "-" } else { "━" };
+    let swatch_dash = if ascii { "~" } else { "┄" };
+    let bottom = if focused {
+        let mut spans = vec![Span::raw(" ")];
+        if props.scrub_offset.is_some() {
+            spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            spans.push(Span::styled(" Scrub ", props.palette.dim_style()));
+            spans.push(Span::styled("Enter/0", props.palette.keycap_style()));
+            spans.push(Span::styled(" Live", props.palette.dim_style()));
+        } else {
+            spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            spans.push(Span::styled(" Time-Machine", props.palette.dim_style()));
+        }
+        spans.push(Span::styled(
+            format!(" {swatch_line} "),
+            Style::default()
+                .fg(props.palette.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled("CPU%", props.palette.dim_style()));
+        spans.push(Span::styled(
+            format!(" {swatch_line} "),
+            Style::default()
+                .fg(props.palette.secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled("Temp°C", props.palette.dim_style()));
+        if area.width >= 54 {
+            spans.push(Span::styled(
+                format!(" {swatch_dash} "),
+                Style::default()
+                    .fg(props.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled("EMA", props.palette.dim_style()));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
     } else {
-        Line::from(vec![
-            Span::styled(" ━ CPU% ", Style::default().fg(props.palette.primary)),
-            Span::styled(" ━ Temp°C ", Style::default().fg(props.palette.secondary)),
-        ])
+        let mut spans = vec![
+            Span::styled(
+                format!(" {swatch_line} "),
+                Style::default()
+                    .fg(props.palette.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("CPU%", props.palette.dim_style()),
+            Span::styled(
+                format!("  {swatch_line} "),
+                Style::default()
+                    .fg(props.palette.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("Temp°C", props.palette.dim_style()),
+        ];
+        if area.width >= 42 {
+            spans.push(Span::styled(
+                format!("  {swatch_dash} "),
+                Style::default()
+                    .fg(props.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled("EMA", props.palette.dim_style()));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
     };
 
     let title = format!("¹ {} Live CPU & Thermal Telemetry", props.icons.cpu);
@@ -202,15 +250,46 @@ fn render_cpu_canvas_panel(
             ),
         ])
     } else {
-        Line::from(vec![
-            Span::styled(" Usage ", props.palette.dim_style()),
+        let dot_sym = if ascii { "*" } else { "◉" };
+        let dot_col = if props.reduced_motion || props.palette.no_color {
+            props.palette.success
+        } else {
+            pulse_color(
+                props.palette.success,
+                props.palette.primary,
+                props.phase_secs,
+                0.9,
+            )
+        };
+        let trend_delta = cpu_trend_delta(&props.history.cpu, props.cpu_anim);
+        let (trend_sym, trend_style) = if trend_delta > 2.5 {
+            (
+                if ascii { "^" } else { "↗" },
+                Style::default()
+                    .fg(props.palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if trend_delta < -2.5 {
+            (
+                if ascii { "v" } else { "↘" },
+                Style::default()
+                    .fg(props.palette.success)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (if ascii { "-" } else { "·" }, props.palette.dim_style())
+        };
+        let mut spans = vec![
+            Span::styled(format!(" {dot_sym} "), Style::default().fg(dot_col)),
+            Span::styled("Usage ", props.palette.dim_style()),
             Span::styled(
                 format!("{:.1}%", props.cpu_anim),
                 Style::default()
                     .fg(props.palette.primary)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   Pkg Temp ", props.palette.dim_style()),
+            Span::styled(trend_sym, trend_style),
+            Span::styled("  Pkg Temp ", props.palette.dim_style()),
             Span::styled(
                 temp_txt,
                 Style::default()
@@ -221,14 +300,23 @@ fn render_cpu_canvas_panel(
             ),
             Span::styled(
                 format!(
-                    "   Load {:.2} {:.2} {:.2}",
+                    "  Load {:.2} {:.2} {:.2}",
                     props.telemetry.load_avg.0,
                     props.telemetry.load_avg.1,
                     props.telemetry.load_avg.2
                 ),
                 props.palette.dim_style(),
             ),
-        ])
+        ];
+        if chunks[0].width >= 66 && props.telemetry.cpu_freq_mhz > 0 {
+            spans.push(Span::styled(
+                format!("  {:.2}GHz", props.telemetry.cpu_freq_mhz as f32 / 1000.0),
+                Style::default()
+                    .fg(props.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        Line::from(spans)
     };
     buf.set_line(chunks[0].x, chunks[0].y, &hdr, chunks[0].width);
 
@@ -263,57 +351,33 @@ fn render_cpu_canvas_panel(
 
     let panel_bg = props.palette.panel_bg(focused, false);
 
-    // High-res Braille line plot of CPU% + Temp°C
+    // Multi-layered animated dual-channel Braille telemetry oscilloscope
     let canvas_area = chunks[2];
     if canvas_area.height >= 3 && canvas_area.width >= 10 {
-        let cpu_pts: Vec<f32> = props.history.cpu.iter().copied().collect();
-        let temp_pts: Vec<f32> = props.history.temp.iter().copied().collect();
-        let cpu_col = props.palette.primary;
-        let temp_col = props.palette.secondary;
-        let cursor_col = props.palette.accent;
-        let cursor_x = scrub_frame.map(|f| (90.0 - 1.0 - f.secs_ago as f64).clamp(0.0, 90.0));
-
-        Canvas::default()
-            .background_color(panel_bg)
-            .marker(Marker::Braille)
-            .x_bounds([0.0, 90.0])
-            .y_bounds([0.0, 100.0])
-            .paint(move |ctx| {
-                if let Some(cx) = cursor_x {
-                    ctx.draw(&CanvasLine {
-                        x1: cx,
-                        y1: 0.0,
-                        x2: cx,
-                        y2: 100.0,
-                        color: cursor_col,
-                    });
-                }
-                if cpu_pts.len() >= 2 {
-                    let offset = 90.0 - cpu_pts.len() as f64;
-                    for (i, w) in cpu_pts.windows(2).enumerate() {
-                        ctx.draw(&CanvasLine {
-                            x1: offset + i as f64,
-                            y1: w[0].clamp(0.0, 100.0) as f64,
-                            x2: offset + (i + 1) as f64,
-                            y2: w[1].clamp(0.0, 100.0) as f64,
-                            color: cpu_col,
-                        });
-                    }
-                }
-                if temp_pts.len() >= 2 {
-                    let offset = 90.0 - temp_pts.len() as f64;
-                    for (i, w) in temp_pts.windows(2).enumerate() {
-                        ctx.draw(&CanvasLine {
-                            x1: offset + i as f64,
-                            y1: w[0].clamp(0.0, 100.0) as f64,
-                            x2: offset + (i + 1) as f64,
-                            y2: w[1].clamp(0.0, 100.0) as f64,
-                            color: temp_col,
-                        });
-                    }
-                }
-            })
-            .render(canvas_area, buf);
+        let temp_live = props
+            .telemetry
+            .cpu_temp_c
+            .map(|_| props.temp_anim)
+            .or_else(|| props.history.temp.back().copied())
+            .unwrap_or(props.temp_anim);
+        render_telemetry_scope(
+            canvas_area,
+            buf,
+            &TelemetryGraphProps {
+                cpu_history: &props.history.cpu,
+                temp_history: &props.history.temp,
+                cpu_live: props.cpu_anim,
+                temp_live,
+                sample_pulse_age: props.telemetry_pulse_age,
+                scrub_frame,
+                focused,
+                zoomed: props.zoomed_panel == Some(0),
+                phase_secs: props.phase_secs,
+                reduced_motion: props.reduced_motion,
+                glyph_mode: props.glyph_mode,
+                palette: props.palette,
+            },
+        );
     }
 
     // Per-core mini bars (up to 24 cores dynamically laid out in 4 or 6 columns)
@@ -321,6 +385,7 @@ fn render_cpu_canvas_panel(
     if !props.telemetry.per_core_pct.is_empty() && cores_area.height >= 1 {
         let max_cores = (cols * cores_area.height as usize).min(24);
         let col_w = (cores_area.width / cols as u16).max(6);
+        let pip_sym = if ascii { "|" } else { "▕" };
         for (i, &pct) in props
             .telemetry
             .per_core_pct
@@ -334,25 +399,74 @@ fn render_cpu_canvas_panel(
             if y >= cores_area.bottom() {
                 break;
             }
+            let anim_pct = props
+                .per_core_anim
+                .get(i)
+                .map(|s| s.value())
+                .unwrap_or(pct)
+                .clamp(0.0, 100.0);
+            let peak_pct = props
+                .per_core_peaks
+                .get(i)
+                .copied()
+                .unwrap_or(anim_pct)
+                .clamp(0.0, 100.0);
+            let label_style = if anim_pct >= 80.0 {
+                Style::default()
+                    .fg(props.palette.danger)
+                    .add_modifier(Modifier::BOLD)
+            } else if anim_pct >= 55.0 {
+                Style::default()
+                    .fg(props.palette.warning)
+                    .add_modifier(Modifier::BOLD)
+            } else if anim_pct >= 18.0 {
+                Style::default().fg(props.palette.primary)
+            } else {
+                props.palette.dim_style()
+            };
             let x = cores_area.x + col * col_w;
             let label = format!("C{:02} ", i);
-            buf.set_string(x, y, &label, props.palette.dim_style());
+            buf.set_string(x, y, &label, label_style);
             let bar_x = x + 4;
             let bar_w = col_w.saturating_sub(5);
             if bar_w >= 2 && bar_x + bar_w <= cores_area.right() {
+                let end_col = if anim_pct >= 75.0 {
+                    props.palette.danger
+                } else {
+                    props.palette.secondary
+                };
+                let shimmer = (!props.reduced_motion && anim_pct > 3.0)
+                    .then_some(props.phase_secs + i as f32 * 0.28);
                 draw_smooth_bar(
                     buf,
                     Rect::new(bar_x, y, bar_w, 1),
-                    (pct / 100.0).clamp(0.0, 1.0),
+                    (anim_pct / 100.0).clamp(0.0, 1.0),
                     props.palette.primary,
-                    props.palette.secondary,
+                    end_col,
                     props.palette.text_dim,
                     panel_bg,
-                    None,
+                    shimmer,
                 );
+                if peak_pct > anim_pct + 6.0 && bar_w >= 3 {
+                    let peak_col = ((peak_pct / 100.0) * (bar_w - 1) as f32).round() as u16;
+                    let px = bar_x + peak_col.min(bar_w - 1);
+                    if let Some(cell) = buf.cell_mut((px, y)) {
+                        cell.set_symbol(pip_sym)
+                            .set_style(Style::default().fg(props.palette.accent).bg(panel_bg));
+                    }
+                }
             }
         }
     }
+}
+
+fn cpu_trend_delta(history: &std::collections::VecDeque<f32>, live: f32) -> f32 {
+    if history.len() < 2 {
+        return 0.0;
+    }
+    let window = history.len().min(4);
+    let sum: f32 = history.iter().rev().take(window).copied().sum();
+    live - (sum / window as f32)
 }
 
 fn min_avg_max(iter: impl Iterator<Item = f32>) -> Option<(f32, f32, f32)> {

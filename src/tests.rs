@@ -55,6 +55,7 @@ use crate::ui::animation::{
 };
 use crate::ui::chassis::{ChassisBlueprint, ChassisNode};
 use crate::ui::font_modal::{filter_font_entries, FontFilterTab};
+use crate::ui::telemetry_graph::{compute_ema, MonotoneSpline};
 use crate::ui::theme::{parse_theme_toml, ThemePalette, ThemePreset};
 use crate::ui::views_processes::ProcessModal;
 use crate::ui::widgets::{filter_commands, ActiveTab};
@@ -2348,5 +2349,226 @@ fn test_portop_sockets_which_key_osc52_and_export() {
             demo: false,
             out_path: Some("r.md".into())
         })
+    );
+}
+
+#[test]
+fn test_telemetry_scope_spline_ema_and_render_modes() {
+    // 1. MonotoneSpline knot accuracy, zero overshoot, and edge cases
+    let empty_spline = MonotoneSpline::new(&[]);
+    assert_eq!(empty_spline.eval(0.0), 0.0);
+    let single_spline = MonotoneSpline::new(&[42.5]);
+    assert_eq!(single_spline.eval(0.0), 42.5);
+
+    let spike = [5.0f32, 5.0, 95.0, 12.0, 10.0];
+    let spline = MonotoneSpline::new(&spike);
+    for (idx, &expected) in spike.iter().enumerate() {
+        assert!(
+            (spline.eval(idx as f32) - expected).abs() < 1e-4,
+            "knot {idx} mismatch"
+        );
+    }
+
+    let mut prev_up = spline.eval(1.0);
+    for step in 1..=100 {
+        let t = 1.0 + step as f32 / 100.0;
+        let v = spline.eval(t);
+        assert!(
+            (5.0 - 1e-4..=95.0 + 1e-4).contains(&v),
+            "overshoot on rise: {v}"
+        );
+        assert!(
+            v >= prev_up - 1e-4,
+            "non-monotonic rise at t={t}: {v} < {prev_up}"
+        );
+        prev_up = v;
+    }
+
+    let mut prev_down = spline.eval(2.0);
+    for step in 1..=100 {
+        let t = 2.0 + step as f32 / 100.0;
+        let v = spline.eval(t);
+        assert!(
+            (12.0 - 1e-4..=95.0 + 1e-4).contains(&v),
+            "overshoot on fall: {v}"
+        );
+        assert!(
+            v <= prev_down + 1e-4,
+            "non-monotonic fall at t={t}: {v} > {prev_down}"
+        );
+        prev_down = v;
+    }
+
+    // 2. EMA computation accuracy
+    assert!(compute_ema(&[], 0.25).is_empty());
+    let ema = compute_ema(&[10.0, 30.0, 50.0], 0.5);
+    assert_eq!(ema.len(), 3);
+    assert!((ema[0] - 10.0).abs() < 1e-4);
+    assert!((ema[1] - 20.0).abs() < 1e-4);
+    assert!((ema[2] - 35.0).abs() < 1e-4);
+
+    // 3. Render System tab across sizes, themes, transparency, no_color, reduced_motion, Ascii, partial/full history, zoomed, scrub
+    let make_history = |count: usize| -> TelemetryHistory {
+        let mut h = TelemetryHistory::new();
+        for i in 0..count {
+            let t = i as f32 * 0.25;
+            let cpu = if i == count / 2 {
+                92.0
+            } else {
+                (22.0 + (t * 0.8).sin() * 14.0).clamp(4.0, 96.0)
+            };
+            let temp = (48.0 + (t * 0.5).cos() * 8.0 + cpu * 0.2).clamp(36.0, 92.0);
+            let snap = TelemetrySnapshot {
+                cpu_usage_pct: cpu,
+                cpu_temp_c: Some(temp),
+                primary_fan_rpm: 2400,
+                ..Default::default()
+            };
+            h.push_snapshot(&snap);
+        }
+        h
+    };
+
+    let mut app = App::new_detached();
+    app.telemetry.per_core_pct = (0..16).map(|i| 15.0 + (i as f32 * 4.5)).collect();
+    app.telemetry.cpu_freq_mhz = 3850;
+    app.active_tab = ActiveTab::System;
+    app.panel_focus[ActiveTab::System.index()] = 0;
+
+    for count in [15usize, 90usize] {
+        app.history = make_history(count);
+        for (w, h) in [(140, 42), (82, 24), (40, 12)] {
+            app.resize(w, h);
+            for (preset, transparent, no_color, reduced, glyph) in [
+                (ThemePreset::Ronin, false, false, false, GlyphMode::Nerd),
+                (
+                    ThemePreset::NativeAnsi,
+                    true,
+                    false,
+                    false,
+                    GlyphMode::Unicode,
+                ),
+                (ThemePreset::Ronin, true, false, false, GlyphMode::Ascii),
+                (ThemePreset::Ronin, false, true, true, GlyphMode::Ascii),
+            ] {
+                app.theme = if no_color {
+                    ThemePalette::from_preset(preset).into_monochrome()
+                } else {
+                    ThemePalette::from_preset(preset).with_transparent(transparent)
+                };
+                app.transparent = transparent;
+                app.no_color = no_color;
+                app.reduced_motion = reduced;
+                app.glyph_mode = glyph;
+
+                let backend = TestBackend::new(w, h);
+                let mut terminal = Terminal::new(backend).unwrap();
+
+                app.zoomed_panel = None;
+                app.scrub_offset = None;
+                terminal
+                    .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                    .unwrap();
+
+                app.zoomed_panel = Some(0);
+                terminal
+                    .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                    .unwrap();
+
+                app.zoomed_panel = None;
+                app.scrub_offset = Some(4);
+                terminal
+                    .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                    .unwrap();
+            }
+        }
+    }
+
+    // 4. Verify live animation produces distinct buffer frames & legend colors are distinct
+    let mut anim_app = App::new_detached();
+    if let Some(ref mut amb) = anim_app.ambient {
+        amb.set_mode(AmbientMode::Off);
+    }
+    anim_app.effects.clear();
+    anim_app.theme = ThemePalette::from_preset(ThemePreset::Ronin);
+    anim_app.history = make_history(45);
+    anim_app.telemetry.per_core_pct = vec![35.0; 8];
+    anim_app.telemetry.cpu_usage_pct = 35.0;
+    anim_app.telemetry.cpu_temp_c = Some(62.0);
+    anim_app.springs.cpu_pct.snap(35.0);
+    anim_app.springs.cpu_temp.snap(62.0);
+    anim_app.active_tab = ActiveTab::System;
+    anim_app.panel_focus[ActiveTab::System.index()] = 0;
+
+    // Pacing check: 60Hz on ActiveTab::System when !reduced_motion, IDLE when reduced_motion
+    assert_eq!(anim_app.pacing_mode().0, "60Hz");
+    anim_app.reduced_motion = true;
+    assert_eq!(anim_app.pacing_mode().0, "IDLE");
+    anim_app.reduced_motion = false;
+
+    // Prime one render and clear boot cascade so only oscilloscope shaders run
+    {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| anim_app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        anim_app.effects.clear();
+    }
+
+    let capture_frame = |a: &mut App,
+                         phase: f32|
+     -> (
+        Vec<(String, ratatui::style::Color, ratatui::style::Color)>,
+        ratatui::layout::Rect,
+    ) {
+        a.phase_secs = phase;
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| a.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p0 = a.hitboxes.panel_rects[0];
+        let buf = terminal.backend().buffer();
+        let mut cells = Vec::new();
+        for y in p0.y..p0.bottom() {
+            for x in p0.x..p0.right() {
+                let c = &buf[(x, y)];
+                cells.push((c.symbol().to_string(), c.fg, c.bg));
+            }
+        }
+        (cells, p0)
+    };
+
+    let (frame_a, p0) = capture_frame(&mut anim_app, 0.25);
+    let (frame_b, _) = capture_frame(&mut anim_app, 1.35);
+    assert_ne!(
+        frame_a, frame_b,
+        "Expected live oscilloscope animation to evolve across phases"
+    );
+
+    // Verify bottom legend swatches have distinct CPU (primary) and Temp (secondary) colors
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| anim_app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let bottom_y = p0.bottom() - 1;
+    let bottom_row: String = (p0.x..p0.right())
+        .map(|x| buf[(x, bottom_y)].symbol().to_string())
+        .collect::<Vec<_>>()
+        .join("");
+    let cpu_pos = bottom_row.find("CPU%").expect("CPU% legend missing");
+    let temp_pos = bottom_row.find("Temp°C").expect("Temp°C legend missing");
+    let cpu_swatch_x = p0.x + bottom_row[..cpu_pos].chars().count() as u16 - 2;
+    let temp_swatch_x = p0.x + bottom_row[..temp_pos].chars().count() as u16 - 2;
+    assert_eq!(buf[(cpu_swatch_x, bottom_y)].symbol(), "━");
+    assert_eq!(buf[(temp_swatch_x, bottom_y)].symbol(), "━");
+    assert_eq!(buf[(cpu_swatch_x, bottom_y)].fg, anim_app.theme.primary);
+    assert_eq!(buf[(temp_swatch_x, bottom_y)].fg, anim_app.theme.secondary);
+    assert_ne!(
+        buf[(cpu_swatch_x, bottom_y)].fg,
+        buf[(temp_swatch_x, bottom_y)].fg
     );
 }
