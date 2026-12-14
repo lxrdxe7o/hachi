@@ -43,6 +43,9 @@ pub struct SystemViewProps<'a> {
     pub header_style: HeaderLogoStyle,
     pub density: UiDensity,
     pub ambient_mode: AmbientMode,
+    pub theme_name: &'a str,
+    pub zoomed_panel: Option<usize>,
+    pub scrub_offset: Option<usize>,
 }
 
 pub const SYSTEM_ACTIONS: [(&str, &str); 11] = [
@@ -59,10 +62,25 @@ pub const SYSTEM_ACTIONS: [(&str, &str); 11] = [
     ("net_ping", "Ping Test (LAN + WAN)"),
 ];
 
-/// Render Tab 4 (System & Telemetry) as a 2x2 grid and return panel Rects.
+/// Render Tab 4 (System & Telemetry) as a 2x2 grid (or zoomed panel) and return panel Rects.
 pub fn render_system_view(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_>) -> Vec<Rect> {
     if area.width < 16 || area.height < 6 {
         return Vec::new();
+    }
+
+    if let Some(zoomed) = props.zoomed_panel {
+        let mut rects = vec![Rect::ZERO; 4];
+        if zoomed < 4 {
+            rects[zoomed] = area;
+        }
+        match zoomed {
+            0 => render_cpu_canvas_panel(area, buf, props, true),
+            1 => render_mem_net_panel(area, buf, props, true),
+            2 => render_daemons_panel(area, buf, props, true),
+            3 => render_actions_matrix_panel(area, buf, props, true),
+            _ => {}
+        }
+        return rects;
     }
 
     let rows = Layout::default()
@@ -97,10 +115,27 @@ fn render_cpu_canvas_panel(
     props: &SystemViewProps<'_>,
     focused: bool,
 ) {
-    let bottom = Line::from(vec![
-        Span::styled(" ━ CPU% ", Style::default().fg(props.palette.primary)),
-        Span::styled(" ━ Temp°C ", Style::default().fg(props.palette.secondary)),
-    ]);
+    let bottom = if props.scrub_offset.is_some() && focused {
+        hint_spans(
+            &[
+                ("←/→", "Scrub"),
+                ("Enter/0", "Live"),
+                ("━", "CPU"),
+                ("━", "Temp"),
+            ],
+            props.palette,
+        )
+    } else if focused {
+        hint_spans(
+            &[("←/→", "Time-Machine"), ("━", "CPU%"), ("━", "Temp°C")],
+            props.palette,
+        )
+    } else {
+        Line::from(vec![
+            Span::styled(" ━ CPU% ", Style::default().fg(props.palette.primary)),
+            Span::styled(" ━ Temp°C ", Style::default().fg(props.palette.secondary)),
+        ])
+    };
 
     let title = format!("¹ {} Live CPU & Thermal Telemetry", props.icons.cpu);
     let inner = render_panel_block(
@@ -131,11 +166,14 @@ fn render_cpu_canvas_panel(
     };
     let max_core_rows = if inner.height >= 10 { 4 } else { 2 };
     let core_rows = needed_core_rows.min(max_core_rows);
+    let show_stats = props.zoomed_panel == Some(0) && inner.height >= 12;
+    let stats_h = if show_stats { 1 } else { 0 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
+            Constraint::Length(stats_h),
             Constraint::Min(4),
             Constraint::Length(core_rows),
         ])
@@ -146,42 +184,94 @@ fn render_cpu_canvas_panel(
         .cpu_temp_c
         .map(|t| format!("{:.0}°C", t))
         .unwrap_or_else(|| "--°C".into());
-    let hdr = Line::from(vec![
-        Span::styled(" Usage ", props.palette.dim_style()),
-        Span::styled(
-            format!("{:.1}%", props.cpu_anim),
-            Style::default()
-                .fg(props.palette.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("   Pkg Temp ", props.palette.dim_style()),
-        Span::styled(
-            temp_txt,
-            Style::default()
-                .fg(props
-                    .palette
-                    .temp_color(props.telemetry.cpu_temp_c.unwrap_or(50.0)))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                "   Load {:.2} {:.2} {:.2}",
-                props.telemetry.load_avg.0, props.telemetry.load_avg.1, props.telemetry.load_avg.2
+    let scrub_frame = props
+        .scrub_offset
+        .and_then(|k| props.history.sample_from_end(k));
+    let hdr = if let Some(frame) = scrub_frame {
+        Line::from(vec![
+            Span::styled(
+                format!(" ⏮ T-{}s ", frame.secs_ago),
+                props.palette.badge_style(props.palette.accent),
             ),
-            props.palette.dim_style(),
-        ),
-    ]);
+            Span::styled(
+                format!(
+                    " CPU {:.0}% · {:.0}°C · {:.0}RPM · {:.1}W",
+                    frame.cpu, frame.temp, frame.fan_rpm, frame.power_w
+                ),
+                props.palette.text_style().add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" Usage ", props.palette.dim_style()),
+            Span::styled(
+                format!("{:.1}%", props.cpu_anim),
+                Style::default()
+                    .fg(props.palette.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   Pkg Temp ", props.palette.dim_style()),
+            Span::styled(
+                temp_txt,
+                Style::default()
+                    .fg(props
+                        .palette
+                        .temp_color(props.telemetry.cpu_temp_c.unwrap_or(50.0)))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "   Load {:.2} {:.2} {:.2}",
+                    props.telemetry.load_avg.0,
+                    props.telemetry.load_avg.1,
+                    props.telemetry.load_avg.2
+                ),
+                props.palette.dim_style(),
+            ),
+        ])
+    };
     buf.set_line(chunks[0].x, chunks[0].y, &hdr, chunks[0].width);
+
+    if show_stats {
+        let cpu_stats = min_avg_max(props.history.cpu.iter().copied());
+        let temp_stats = min_avg_max(props.history.temp.iter().copied().filter(|&t| t > 0.0));
+        let mut stats_spans = vec![Span::styled(" Window ", props.palette.dim_style())];
+        if let Some((min_c, avg_c, max_c)) = cpu_stats {
+            stats_spans.push(Span::styled(
+                format!("CPU Min/Avg/Max {:.0}/{:.0}/{:.0}%", min_c, avg_c, max_c),
+                Style::default().fg(props.palette.primary),
+            ));
+        } else {
+            stats_spans.push(Span::styled("CPU --/--/--%", props.palette.dim_style()));
+        }
+        stats_spans.push(Span::styled("  │  ", props.palette.divider_style()));
+        if let Some((min_t, avg_t, max_t)) = temp_stats {
+            stats_spans.push(Span::styled(
+                format!("Temp Min/Avg/Max {:.0}/{:.0}/{:.0}°C", min_t, avg_t, max_t),
+                Style::default().fg(props.palette.secondary),
+            ));
+        } else {
+            stats_spans.push(Span::styled("Temp --/--/--°C", props.palette.dim_style()));
+        }
+        buf.set_line(
+            chunks[1].x,
+            chunks[1].y,
+            &Line::from(stats_spans),
+            chunks[1].width,
+        );
+    }
 
     let panel_bg = props.palette.panel_bg(focused, false);
 
     // High-res Braille line plot of CPU% + Temp°C
-    let canvas_area = chunks[1];
+    let canvas_area = chunks[2];
     if canvas_area.height >= 3 && canvas_area.width >= 10 {
         let cpu_pts: Vec<f32> = props.history.cpu.iter().copied().collect();
         let temp_pts: Vec<f32> = props.history.temp.iter().copied().collect();
         let cpu_col = props.palette.primary;
         let temp_col = props.palette.secondary;
+        let cursor_col = props.palette.accent;
+        let cursor_x = scrub_frame.map(|f| (90.0 - 1.0 - f.secs_ago as f64).clamp(0.0, 90.0));
 
         Canvas::default()
             .background_color(panel_bg)
@@ -189,6 +279,15 @@ fn render_cpu_canvas_panel(
             .x_bounds([0.0, 90.0])
             .y_bounds([0.0, 100.0])
             .paint(move |ctx| {
+                if let Some(cx) = cursor_x {
+                    ctx.draw(&CanvasLine {
+                        x1: cx,
+                        y1: 0.0,
+                        x2: cx,
+                        y2: 100.0,
+                        color: cursor_col,
+                    });
+                }
                 if cpu_pts.len() >= 2 {
                     let offset = 90.0 - cpu_pts.len() as f64;
                     for (i, w) in cpu_pts.windows(2).enumerate() {
@@ -218,7 +317,7 @@ fn render_cpu_canvas_panel(
     }
 
     // Per-core mini bars (up to 24 cores dynamically laid out in 4 or 6 columns)
-    let cores_area = chunks[2];
+    let cores_area = chunks[3];
     if !props.telemetry.per_core_pct.is_empty() && cores_area.height >= 1 {
         let max_cores = (cols * cores_area.height as usize).min(24);
         let col_w = (cores_area.width / cols as u16).max(6);
@@ -256,8 +355,28 @@ fn render_cpu_canvas_panel(
     }
 }
 
+fn min_avg_max(iter: impl Iterator<Item = f32>) -> Option<(f32, f32, f32)> {
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for v in iter {
+        if v.is_finite() {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            sum += v;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some((min_v, sum / count as f32, max_v))
+    }
+}
+
 fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_>, focused: bool) {
-    let title = format!("² {} Memory, Swap & Net I/O", props.icons.storage);
+    let title = format!("² {} Memory, Power Recorder & Net", props.icons.storage);
     let inner = render_panel_block(
         buf,
         area,
@@ -273,16 +392,18 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
         return;
     }
 
-    let show_swap_bar = inner.height >= 9;
+    let show_swap_bar = inner.height >= 10;
+    let show_power_row = inner.height >= 8;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),                                 // RAM text
-            Constraint::Length(1),                                 // RAM bar
-            Constraint::Length(1),                                 // Swap + Uptime
-            Constraint::Length(if show_swap_bar { 1 } else { 0 }), // Swap bar
-            Constraint::Length(1),                                 // Net stats
-            Constraint::Min(2),                                    // Net RX/TX sparklines
+            Constraint::Length(1),                                  // RAM text
+            Constraint::Length(1),                                  // RAM bar
+            Constraint::Length(1),                                  // Swap + Uptime
+            Constraint::Length(if show_swap_bar { 1 } else { 0 }),  // Swap bar
+            Constraint::Length(if show_power_row { 1 } else { 0 }), // Power Flight Recorder
+            Constraint::Length(1),                                  // Net stats
+            Constraint::Min(2),                                     // Power + Net RX/TX sparklines
         ])
         .split(inner);
 
@@ -363,6 +484,37 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
         );
     }
 
+    if show_power_row {
+        let now_w = props.telemetry.battery.power_watts;
+        let avg_w = props.history.avg_power_watts().unwrap_or(now_w);
+        let eta = if !props.telemetry.battery.present {
+            "AC".into()
+        } else if props.telemetry.battery.ac_online {
+            "Charging".into()
+        } else if avg_w > 0.5 && props.telemetry.battery.energy_wh > 0.1 {
+            let hrs = props.telemetry.battery.energy_wh / avg_w;
+            let h = hrs.floor() as u32;
+            let m = ((hrs - h as f32) * 60.0).round() as u32;
+            format!("~{}h{:02}m", h, m)
+        } else {
+            "--".into()
+        };
+        let pwr_line = Line::from(vec![
+            Span::styled(" PWR  ", props.palette.dim_style()),
+            Span::styled(
+                format!("{:.1}W", now_w),
+                Style::default()
+                    .fg(props.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · avg {:.1}W · est {}", avg_w, eta),
+                props.palette.dim_style(),
+            ),
+        ]);
+        buf.set_line(chunks[4].x, chunks[4].y, &pwr_line, chunks[4].width);
+    }
+
     let net_line = Line::from(vec![
         Span::styled(
             format!(
@@ -386,16 +538,34 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
             props.palette.text_style(),
         ),
     ]);
-    buf.set_line(chunks[4].x, chunks[4].y, &net_line, chunks[4].width);
+    buf.set_line(chunks[5].x, chunks[5].y, &net_line, chunks[5].width);
 
-    if chunks[5].height >= 2 {
-        let spark_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(chunks[5]);
+    if chunks[6].height >= 2 {
+        let pwr_data = TelemetryHistory::as_u64_sparkline(&props.history.power_w, 10.0);
         let rx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_rx, 1.0);
         let tx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_tx, 1.0);
-        if spark_rows[0].height >= 2 {
+        if chunks[6].height >= 6 && pwr_data.iter().any(|&v| v > 0) {
+            let spark_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(34),
+                    Constraint::Percentage(33),
+                    Constraint::Percentage(33),
+                ])
+                .split(chunks[6]);
+            Sparkline::default()
+                .block(
+                    Block::default()
+                        .title(Span::styled(
+                            " Power Draw (0.1W) ",
+                            props.palette.dim_style(),
+                        ))
+                        .borders(Borders::TOP)
+                        .border_style(props.palette.divider_style()),
+                )
+                .data(&pwr_data)
+                .style(Style::default().fg(props.palette.accent))
+                .render(spark_rows[0], buf);
             Sparkline::default()
                 .block(
                     Block::default()
@@ -405,7 +575,7 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
                 )
                 .data(&rx_data)
                 .style(Style::default().fg(props.palette.primary))
-                .render(spark_rows[0], buf);
+                .render(spark_rows[1], buf);
             Sparkline::default()
                 .block(
                     Block::default()
@@ -415,16 +585,43 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
                 )
                 .data(&tx_data)
                 .style(Style::default().fg(props.palette.secondary))
-                .render(spark_rows[1], buf);
+                .render(spark_rows[2], buf);
         } else {
-            Sparkline::default()
-                .data(&rx_data)
-                .style(Style::default().fg(props.palette.primary))
-                .render(spark_rows[0], buf);
-            Sparkline::default()
-                .data(&tx_data)
-                .style(Style::default().fg(props.palette.secondary))
-                .render(spark_rows[1], buf);
+            let spark_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(chunks[6]);
+            if spark_rows[0].height >= 2 {
+                Sparkline::default()
+                    .block(
+                        Block::default()
+                            .title(Span::styled(" RX Download ", props.palette.dim_style()))
+                            .borders(Borders::TOP)
+                            .border_style(props.palette.divider_style()),
+                    )
+                    .data(&rx_data)
+                    .style(Style::default().fg(props.palette.primary))
+                    .render(spark_rows[0], buf);
+                Sparkline::default()
+                    .block(
+                        Block::default()
+                            .title(Span::styled(" TX Upload ", props.palette.dim_style()))
+                            .borders(Borders::TOP)
+                            .border_style(props.palette.divider_style()),
+                    )
+                    .data(&tx_data)
+                    .style(Style::default().fg(props.palette.secondary))
+                    .render(spark_rows[1], buf);
+            } else {
+                Sparkline::default()
+                    .data(&rx_data)
+                    .style(Style::default().fg(props.palette.primary))
+                    .render(spark_rows[0], buf);
+                Sparkline::default()
+                    .data(&tx_data)
+                    .style(Style::default().fg(props.palette.secondary))
+                    .render(spark_rows[1], buf);
+            }
         }
     }
 }
@@ -665,7 +862,7 @@ fn render_actions_matrix_panel(
             ),
             Span::styled(" │ ", props.palette.divider_style()),
             Span::styled(
-                format!("{} ", props.palette.preset.name()),
+                format!("{} ", props.theme_name),
                 Style::default().fg(props.palette.accent),
             ),
             Span::styled(props.icons.active_dot, Style::default().fg(sw[0])),
@@ -695,7 +892,7 @@ fn render_actions_matrix_panel(
         if is_sel && focused {
             buf.set_style(
                 Rect::new(inner.x, y, row_w, 1),
-                Style::default().bg(props.palette.row_highlight_bg()),
+                props.palette.row_highlight_style(),
             );
         }
 
@@ -705,7 +902,7 @@ fn render_actions_matrix_panel(
                 truncate_chars(props.active_font, 12),
                 format_pt_size(props.active_font_size)
             )),
-            "theme_cycle" => Some(format!("< {} >", props.palette.preset.name())),
+            "theme_cycle" => Some(format!("< {} >", props.theme_name)),
             "glyph_cycle" => Some(format!("< {} >", props.glyph_mode.name())),
             "header_style_cycle" => Some(format!("< {} >", props.header_style.name())),
             "density_toggle" => Some(format!("< {} >", props.density.name())),

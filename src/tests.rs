@@ -3,15 +3,31 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{backend::TestBackend, Terminal};
 
-use crate::app::{App, EditMode};
+use crate::app::{update_fan_point_monotonic, App, DragTarget, EditMode};
+use crate::audio_fft::{
+    compute_fft_bands, pcm_s16le_to_f32, SpectrumState, FFT_SIZE, SPECTRUM_BANDS,
+};
+use crate::cli::{
+    format_status_json, format_status_plain, format_status_tmux, format_status_waybar,
+    generate_completions, json_escape, parse_args, CliAction, FanCliAction, LaunchOverrides,
+    ProfileCliArg, ShellKind, StatusFormat,
+};
 use crate::cli_tools::{
-    parse_bluetoothctl_devices, parse_bluetoothctl_show, parse_nmcli_active, parse_nmcli_wifi_list,
+    parse_bluetoothctl_devices, parse_bluetoothctl_show, parse_lsof_gpu_users, parse_nmcli_active,
+    parse_nmcli_wifi_list, parse_nvidia_smi_apps, parse_nvidia_smi_query, parse_pactl_sink_inputs,
     parse_rfkill_list, parse_supergfx_modes, parse_tuned_list, parse_upower_info,
-    parse_wpctl_sinks, parse_wpctl_volume, AudioSink, ToolAvailability,
+    parse_wpctl_sinks, parse_wpctl_volume, AudioSink, AudioStream, ToolAvailability,
 };
 use crate::config::{parse_config, serialize_config, HachiConfig};
 use crate::daemon::{
-    format_fan_curve_data, parse_asusctl_fan_curve, FanCurve, FanPoint, PowerProfile,
+    aura_cli_args, format_fan_curve_data, format_rgb_hex, parse_asusctl_armoury_list,
+    parse_asusctl_fan_curve, parse_powerprofilesctl_get, thermal_rgb_for_temp, AuraLinkMode,
+    AuraMode, AuraSpeed, FanCurve, FanPoint, HardwareBackend, PowerProfile,
+};
+use crate::demo::DemoSim;
+use crate::diagnostics::{
+    base64_encode, build_diagnostic_json, build_diagnostic_markdown, evaluate_diagnostics,
+    format_osc52_copy, format_osc8_link, AlertSeverity,
 };
 use crate::fonts::{
     build_font_entries, parse_alacritty_font, parse_fc_list_families, parse_foot_font,
@@ -25,22 +41,24 @@ use crate::processes::{
     ProcessSummary, ProcessViewOptions,
 };
 use crate::telemetry::{
-    parse_proc_meminfo, parse_proc_net_dev, parse_proc_stat, TelemetryHistory, TelemetrySnapshot,
+    parse_proc_meminfo, parse_proc_net_dev, parse_proc_stat, BatteryTelemetry, TelemetryHistory,
+    TelemetrySnapshot,
 };
 use crate::toolbox::{
     fetch_disks, fetch_health, fetch_net, fetch_sysinfo, parse_apt_upgradable, parse_checkupdates,
     parse_df, parse_dnf_check_update, parse_failed_units, parse_fastfetch_logo,
     parse_fastfetch_pipe, parse_flatpak_updates, parse_ip_br_addr, parse_ip_route_default,
-    parse_journal, parse_ping, parse_ss_listen,
+    parse_journal, parse_ping, parse_ss_listen, ListenSocket,
 };
 use crate::ui::animation::{
     format_rate_kbs, format_uptime, lerp_rgb, rotor_glyph, truncate_chars, SpringValue,
 };
+use crate::ui::chassis::{ChassisBlueprint, ChassisNode};
 use crate::ui::font_modal::{filter_font_entries, FontFilterTab};
-use crate::ui::theme::{ThemePalette, ThemePreset};
+use crate::ui::theme::{parse_theme_toml, ThemePalette, ThemePreset};
 use crate::ui::views_processes::ProcessModal;
 use crate::ui::widgets::{filter_commands, ActiveTab};
-use crate::ui::{AmbientMode, GlyphMode, HeaderLogoStyle, UiDensity};
+use crate::ui::{AmbientMode, GlyphMode, HeaderLogoStyle, IconSet, UiDensity};
 
 #[test]
 fn test_power_profile_cycle() {
@@ -906,6 +924,8 @@ fn test_toolbox_tab_interactions_and_palette() {
 fn test_config_roundtrip() {
     let cfg = HachiConfig {
         theme: ThemePreset::TokyoNight,
+        custom_theme: None,
+        transparent: true,
         ambient: AmbientMode::CyberRain,
         glyph_mode: GlyphMode::Unicode,
         header_style: HeaderLogoStyle::Katana,
@@ -917,10 +937,21 @@ fn test_config_roundtrip() {
     let parsed = parse_config(&serialized);
     assert_eq!(parsed, cfg);
 
+    let custom_cfg = HachiConfig {
+        theme: ThemePreset::Ronin,
+        custom_theme: Some("gruvbox".into()),
+        transparent: false,
+        ..cfg.clone()
+    };
+    let parsed_custom = parse_config(&serialize_config(&custom_cfg));
+    assert_eq!(parsed_custom, custom_cfg);
+
     // Invalid keys and malformed lines fall back safely to defaults
     let messy = "# comment\nunknown_key = foo\ntheme = nonexistent\nreduced_motion = not_a_bool\ndensity = compact\n";
     let parsed_messy = parse_config(messy);
     assert_eq!(parsed_messy.theme, ThemePreset::Ronin);
+    assert_eq!(parsed_messy.custom_theme, None);
+    assert!(!parsed_messy.transparent);
     assert_eq!(parsed_messy.density, UiDensity::Compact);
     assert!(!parsed_messy.reduced_motion);
 }
@@ -1281,4 +1312,1041 @@ async fn toolbox_live() {
     assert!(!disks.is_empty());
     assert!(!net.sockets.is_empty());
     assert!(net.gateway.is_some());
+}
+
+#[test]
+fn test_cli_parser() {
+    // Default TUI launch + NO_COLOR env propagation
+    assert_eq!(
+        parse_args::<[&str; 0], &str>([], false).unwrap(),
+        CliAction::RunTui(LaunchOverrides::default())
+    );
+    assert_eq!(
+        parse_args(
+            [
+                "--demo",
+                "--tab",
+                "processes",
+                "--theme=kanagawa",
+                "--transparent",
+                "--no-fx",
+                "--reduced-motion",
+                "--compact",
+                "--perf"
+            ],
+            true
+        )
+        .unwrap(),
+        CliAction::RunTui(LaunchOverrides {
+            demo: true,
+            tab: Some(ActiveTab::Processes),
+            theme: Some("kanagawa".into()),
+            transparent: Some(true),
+            no_fx: true,
+            reduced_motion: true,
+            density: Some(UiDensity::Compact),
+            no_color: true,
+            perf_hud: true,
+        })
+    );
+    assert_eq!(
+        parse_args(
+            ["--no-transparent", "--spacious", "--no-color", "--tab=2"],
+            false
+        )
+        .unwrap(),
+        CliAction::RunTui(LaunchOverrides {
+            transparent: Some(false),
+            density: Some(UiDensity::Spacious),
+            no_color: true,
+            tab: Some(ActiveTab::Hardware),
+            ..Default::default()
+        })
+    );
+
+    assert_eq!(parse_args(["--help"], false).unwrap(), CliAction::Help);
+    assert_eq!(parse_args(["-V"], false).unwrap(), CliAction::Version);
+    assert_eq!(
+        parse_args(["status", "--waybar", "--demo"], false).unwrap(),
+        CliAction::Status {
+            format: StatusFormat::Waybar,
+            demo: true,
+            no_color: false,
+        }
+    );
+    assert_eq!(
+        parse_args(["status", "--json"], true).unwrap(),
+        CliAction::Status {
+            format: StatusFormat::Json,
+            demo: false,
+            no_color: true,
+        }
+    );
+    assert_eq!(
+        parse_args(
+            [
+                "watch",
+                "--interval",
+                "0.5",
+                "--count",
+                "3",
+                "--tmux",
+                "--demo"
+            ],
+            false
+        )
+        .unwrap(),
+        CliAction::Watch {
+            format: StatusFormat::Tmux,
+            interval_ms: 500,
+            count: Some(3),
+            demo: true,
+            no_color: false,
+        }
+    );
+    assert_eq!(
+        parse_args(["profile", "quiet"], false).unwrap(),
+        CliAction::Profile(ProfileCliArg::Set(PowerProfile::Quiet))
+    );
+    assert_eq!(
+        parse_args(["profile", "next"], false).unwrap(),
+        CliAction::Profile(ProfileCliArg::Next)
+    );
+    assert_eq!(
+        parse_args(["limit", "80"], false).unwrap(),
+        CliAction::Limit(80)
+    );
+    assert!(parse_args(["limit", "19"], false).is_err());
+    assert!(parse_args(["limit", "101"], false).is_err());
+
+    assert_eq!(
+        parse_args(["fan", "silent"], false).unwrap(),
+        CliAction::Fan(FanCliAction::Preset(crate::daemon::FanPreset::Silent))
+    );
+    assert_eq!(
+        parse_args(["fan", "auto"], false).unwrap(),
+        CliAction::Fan(FanCliAction::Enabled(false))
+    );
+    assert_eq!(
+        parse_args(["gpu"], false).unwrap(),
+        CliAction::Gpu("status".into())
+    );
+    assert_eq!(
+        parse_args(["gpu", "hybrid"], false).unwrap(),
+        CliAction::Gpu("Hybrid".into())
+    );
+    assert_eq!(parse_args(["themes"], false).unwrap(), CliAction::Themes);
+    assert_eq!(
+        parse_args(["completions", "fish"], false).unwrap(),
+        CliAction::Completions(ShellKind::Fish)
+    );
+    assert!(generate_completions(ShellKind::Bash).contains("_hachi_completions"));
+    assert!(generate_completions(ShellKind::Zsh).contains("#compdef hachi"));
+    assert!(generate_completions(ShellKind::Fish).contains("complete -c hachi"));
+
+    // Error paths
+    assert!(parse_args(["--unknown-flag"], false).is_err());
+    assert!(parse_args(["bogus-subcommand"], false).is_err());
+    assert!(parse_args(["--tab", "nonexistent"], false).is_err());
+}
+
+#[test]
+fn test_cli_status_formatters() {
+    assert_eq!(
+        json_escape("a\"b\\c\nd\te\x07"),
+        "a\\\"b\\\\c\\nd\\te\\u0007"
+    );
+
+    let (hw, mut snap) = crate::demo::DemoSim::snapshot_once();
+    snap.hostname = "ronin\"host".into();
+    snap.cpu_temp_c = None;
+    snap.nvme_temp_c = None;
+
+    let json = format_status_json(&hw, &snap);
+    assert!(json.contains("\"backend\":\"demo\""));
+    assert!(json.contains("\"demo\":true"));
+    assert!(json.contains("\"cpu_temp_c\":null"));
+    assert!(json.contains("\"nvme_temp_c\":null"));
+    assert!(json.contains("\"hostname\":\"ronin\\\"host\""));
+
+    snap.cpu_temp_c = Some(81.0);
+    let waybar_hot = format_status_waybar(&hw, &snap);
+    assert!(waybar_hot.contains("\"text\":"));
+    assert!(waybar_hot.contains("\"tooltip\":"));
+    assert!(waybar_hot.contains("\"class\":\"balanced hot demo\""));
+    assert!(waybar_hot.contains("\"percentage\":"));
+
+    snap.cpu_temp_c = Some(93.0);
+    let waybar_crit = format_status_waybar(&hw, &snap);
+    assert!(waybar_crit.contains("\"class\":\"balanced critical demo\""));
+
+    let tmux_colored = format_status_tmux(&hw, &snap, false);
+    assert!(tmux_colored.contains("#[fg="));
+    let tmux_plain = format_status_tmux(&hw, &snap, true);
+    assert!(!tmux_plain.contains("#[fg="));
+    assert!(tmux_plain.contains("93°C"));
+
+    let plain_nocolor = format_status_plain(&hw, &snap, false);
+    assert!(!plain_nocolor.contains('\x1b'));
+    assert!(plain_nocolor.contains("HACHI [DEMO]"));
+}
+
+#[test]
+fn test_themes_ansi_transparent_monochrome_and_toml() {
+    use ratatui::style::Color;
+
+    let native = ThemePalette::from_preset(ThemePreset::NativeAnsi);
+    assert!(native.transparent);
+    assert_eq!(native.bg, Color::Reset);
+    assert_eq!(native.surface_elevated, Color::Reset);
+    assert_ne!(native.row_highlight_bg(), native.surface_elevated);
+
+    let trn = ThemePalette::from_preset(ThemePreset::Kanagawa).with_transparent(true);
+    assert!(trn.transparent);
+    assert_eq!(trn.bg, Color::Reset);
+    assert_eq!(trn.surface, Color::Reset);
+    assert_eq!(trn.surface_elevated, Color::Reset);
+    assert_ne!(trn.primary, Color::Reset);
+
+    let mono = ThemePalette::from_preset(ThemePreset::Ronin).into_monochrome();
+    assert!(mono.no_color);
+    assert!(mono.transparent);
+    assert_eq!(mono.bg, Color::Reset);
+    assert_eq!(mono.primary, Color::Reset);
+    assert_eq!(mono.secondary, Color::Reset);
+    assert_eq!(mono.text, Color::Reset);
+
+    let parsed = parse_theme_toml(
+        "gruvbox",
+        r##"
+        # Gruvbox dark user theme
+        name = "Gruvbox Dark"
+        [colors]
+        bg = "#282828"
+        primary = "#fe8019"
+        secondary = "#fabd2f"
+        text = "#ebdbb2"
+        accent = "#8ec"
+        danger = "red"
+        transparent = false
+        "##,
+    )
+    .unwrap();
+    assert_eq!(parsed.key, "gruvbox");
+    assert_eq!(parsed.name, "Gruvbox Dark");
+    assert_eq!(parsed.palette.bg, Color::Rgb(0x28, 0x28, 0x28));
+    assert_eq!(parsed.palette.primary, Color::Rgb(0xfe, 0x80, 0x19));
+    assert_eq!(parsed.palette.accent, Color::Rgb(0x88, 0xee, 0xcc));
+    assert_eq!(parsed.palette.danger, Color::Red);
+
+    let override_only =
+        parse_theme_toml("glass", "base = \"tokyo_night\"\ntransparent = true\n").unwrap();
+    assert!(override_only.palette.transparent);
+    assert_eq!(override_only.palette.bg, Color::Reset);
+    assert_eq!(
+        override_only.palette.primary,
+        ThemePalette::from_preset(ThemePreset::TokyoNight).primary
+    );
+
+    assert!(parse_theme_toml("empty", "# just a comment\n").is_err());
+}
+
+#[test]
+fn test_daemon_generic_parsers() {
+    assert_eq!(
+        parse_powerprofilesctl_get("power-saver\n"),
+        Some(PowerProfile::Quiet)
+    );
+    assert_eq!(
+        parse_powerprofilesctl_get("balanced\n"),
+        Some(PowerProfile::Balanced)
+    );
+    assert_eq!(
+        parse_powerprofilesctl_get("performance\n"),
+        Some(PowerProfile::Performance)
+    );
+    assert_eq!(parse_powerprofilesctl_get("unknown"), None);
+
+    assert_eq!(HardwareBackend::AsusDbus.badge_label(), "asusd");
+    assert_eq!(HardwareBackend::GenericLinux.badge_label(), "linux");
+    assert_eq!(HardwareBackend::Demo.badge_label(), "DEMO");
+    assert_eq!(HardwareBackend::Offline.badge_label(), "offline");
+}
+
+#[test]
+fn test_demo_sandbox_and_adaptive_pacing() {
+    let mut app = App::new_demo(
+        HachiConfig::default(),
+        LaunchOverrides {
+            demo: true,
+            perf_hud: true,
+            ..Default::default()
+        },
+    );
+    assert!(app.demo.is_some());
+    assert_eq!(app.state.backend, HardwareBackend::Demo);
+
+    // Render all 6 tabs under NativeAnsi, transparent, and no_color
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    for theme_key in ["native", "kanagawa"] {
+        assert!(app.apply_theme_by_key(theme_key));
+        for tab in ActiveTab::all() {
+            app.active_tab = tab;
+            terminal
+                .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                .unwrap();
+        }
+    }
+    app.no_color = true;
+    app.rebuild_theme_palette();
+    for tab in ActiveTab::all() {
+        app.active_tab = tab;
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+    app.no_color = false;
+    app.rebuild_theme_palette();
+
+    // T toggles transparent mode
+    app.active_tab = ActiveTab::Overview;
+    let t0 = app.transparent;
+    app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE));
+    assert_ne!(app.transparent, t0);
+
+    // X triggers demo thermal stress ramp raising CPU & temp
+    let temp_before = app.telemetry.cpu_temp_c.unwrap_or(50.0);
+    app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+    for _ in 0..15 {
+        app.tick(Duration::from_millis(100));
+    }
+    let temp_after = app.telemetry.cpu_temp_c.unwrap_or(0.0);
+    assert!(temp_after > temp_before + 3.0);
+
+    // Adaptive pacing transitions cleanly across 60Hz -> 10Hz -> IDLE
+    assert_eq!(app.pacing_mode().0, "60Hz");
+
+    let mut calm_app = App::new_detached();
+    if let Some(ref mut amb) = calm_app.ambient {
+        amb.set_mode(AmbientMode::Off);
+    }
+    calm_app.effects.clear();
+    calm_app.springs.battery_charge.snap(79.0);
+    calm_app.springs.battery_limit.snap(80.0);
+    calm_app.springs.display_brightness.snap(75.0);
+    calm_app.springs.kbd_brightness.snap(0.0);
+    calm_app.springs.audio_sink_vol.snap(0.0);
+    calm_app.springs.audio_source_vol.snap(0.0);
+    calm_app.springs.cpu_pct.snap(24.0);
+    calm_app.springs.mem_pct.snap(50.0);
+    calm_app.springs.cpu_temp.snap(58.0);
+    calm_app.springs.cpu_freq.snap(1500.0);
+    calm_app.springs.fan_rpm.snap(2400.0);
+    calm_app.proc_tab.detail_cpu_spring.snap(0.0);
+    calm_app.proc_tab.detail_mem_spring.snap(0.0);
+    assert_eq!(calm_app.pacing_mode().0, "10Hz");
+    assert_eq!(calm_app.target_frame_interval(), Duration::from_millis(100));
+
+    calm_app.reduced_motion = true;
+    assert_eq!(calm_app.pacing_mode().0, "IDLE");
+    assert_eq!(calm_app.target_frame_interval(), Duration::from_millis(500));
+}
+
+#[test]
+fn test_audio_fft_and_spectrum_ballistics() {
+    // 1. PCM s16le conversion accuracy
+    let bytes: Vec<u8> = [0i16, 16384, -16384, i16::MAX]
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+    let samples = pcm_s16le_to_f32(&bytes);
+    assert_eq!(samples.len(), 4);
+    assert!(samples[0].abs() < 1e-6);
+    assert!((samples[1] - 0.5).abs() < 0.001);
+    assert!((samples[2] + 0.5).abs() < 0.001);
+    assert!(samples[3] > 0.99);
+
+    // 2. Silence produces zeroed bands; 440Hz + 3kHz signal produces distinct spectrum energy
+    let silence = vec![0.0f32; FFT_SIZE];
+    let silent_bands = compute_fft_bands(&silence, SPECTRUM_BANDS);
+    assert_eq!(silent_bands.len(), SPECTRUM_BANDS);
+    assert!(silent_bands.iter().all(|&b| b < 0.02));
+
+    let sample_rate = 16_000.0f32;
+    let tone: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| {
+            let t = i as f32 / sample_rate;
+            0.6 * (std::f32::consts::TAU * 440.0 * t).sin()
+                + 0.4 * (std::f32::consts::TAU * 3000.0 * t).sin()
+        })
+        .collect();
+    let tone_bands = compute_fft_bands(&tone, SPECTRUM_BANDS);
+    assert!(tone_bands.iter().any(|&b| b > 0.35));
+
+    // 3. SpectrumState attack + gravity peak-hold decay
+    let mut spec = SpectrumState::default();
+    let target = [0.9f32; SPECTRUM_BANDS];
+    spec.update_from_target(&target, 0.02, false, true);
+    assert!(spec.active_signal);
+    assert_eq!(spec.source_label, "LIVE FFT");
+    let after_attack = spec.bands[4];
+    assert!(after_attack > 0.4);
+    assert!((spec.peaks[4] - after_attack).abs() < 0.02);
+
+    // Next frame drops target to 0: bar decays fast while peak-hold lags higher
+    spec.update_from_target(&[0.0; SPECTRUM_BANDS], 0.04, false, true);
+    assert!(spec.peaks[4] >= spec.bands[4]);
+
+    // Demo step mute vs active
+    spec.step_demo(0.7, 0.8, false, 0.016, false);
+    assert_eq!(spec.source_label, "DEMO FFT");
+    spec.step_demo(0.7, 0.8, true, 0.05, true);
+    assert_eq!(spec.source_label, "MUTED");
+    assert!(spec.bands.iter().all(|&b| b == 0.0));
+
+    // 4. pactl sink-inputs per-app stream parser
+    let pactl_sample = "\
+Sink Input #42
+\tMute: no
+\tVolume: front-left: 55704 /  85% / -4.23 dB,   front-right: 55704 /  85% / -4.23 dB
+\tProperties:
+\t\tapplication.name = \"Spotify\"
+\t\tmedia.name = \"Neon Horizon\"
+
+Sink Input #57
+\tMute: yes
+\tVolume: front-left: 45875 /  70% / -9.29 dB
+\tProperties:
+\t\tapplication.name = \"Firefox\"
+";
+    let parsed = parse_pactl_sink_inputs(pactl_sample);
+    assert_eq!(
+        parsed,
+        vec![
+            AudioStream {
+                id: 42,
+                app_name: "Spotify".into(),
+                volume: 85,
+                muted: false,
+            },
+            AudioStream {
+                id: 57,
+                app_name: "Firefox".into(),
+                volume: 70,
+                muted: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn test_braille_fan_curve_and_monotonic_mouse_drag() {
+    // 1. Monotonic fan point update invariants
+    let mut curve = FanCurve::default_curve();
+    update_fan_point_monotonic(&mut curve.cpu_curve, 2, 10, 95);
+    assert!(curve.cpu_curve[2].temp >= curve.cpu_curve[1].temp + 2);
+    assert!(curve.cpu_curve[2].temp <= curve.cpu_curve[3].temp - 2);
+    for w in curve.cpu_curve.windows(2) {
+        assert!(w[0].temp < w[1].temp);
+        assert!(w[0].speed <= w[1].speed);
+    }
+
+    // 2. Render Overview at 110x34 and confirm Braille characters appear inside fan_graph_rect
+    let mut app = App::new_detached();
+    app.overview_show_chassis = false;
+    let backend = TestBackend::new(110, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+
+    let fan_rect = app.hitboxes.fan_graph_rect;
+    let bat_rect = app.hitboxes.battery_blade_rect;
+    assert!(fan_rect.width >= 10 && fan_rect.height >= 3);
+    assert!(bat_rect.width >= 6);
+    assert!(app.hitboxes.overview_mode_chip_rect.width >= 6);
+
+    let buf = terminal.backend().buffer();
+    let mut braille_count = 0usize;
+    for y in fan_rect.y..fan_rect.bottom() {
+        for x in fan_rect.x..fan_rect.right() {
+            let sym = buf[(x, y)].symbol();
+            if sym
+                .chars()
+                .next()
+                .is_some_and(|c| ('\u{2800}'..='\u{28FF}').contains(&c))
+            {
+                braille_count += 1;
+            }
+        }
+    }
+    assert!(
+        braille_count > 10,
+        "Expected sub-pixel Braille curve/fill inside fan graph"
+    );
+
+    // 3. Mouse Down -> Drag -> Up on FanCurveGraph updates active curve monotonically & commits
+    let drag_start_x = fan_rect.x + fan_rect.width / 2;
+    let drag_start_y = fan_rect.y + fan_rect.height / 2;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: drag_start_x,
+        row: drag_start_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(app.drag_target, DragTarget::FanNode { .. }));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: fan_rect.x + fan_rect.width.saturating_sub(3),
+        row: fan_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: fan_rect.x + fan_rect.width.saturating_sub(3),
+        row: fan_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::None);
+    assert_eq!(app.edit_mode, EditMode::None);
+    for w in app.state.fan_curve.cpu_curve.windows(2) {
+        assert!(w[0].temp < w[1].temp);
+        assert!(w[0].speed <= w[1].speed);
+    }
+
+    // 4. Mouse Down -> Drag -> Up on BatteryKatana blade adjusts charge limit cleanly
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: bat_rect.x + bat_rect.width / 2,
+        row: bat_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::BatteryGuard);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: bat_rect.right().saturating_sub(1),
+        row: bat_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: bat_rect.right().saturating_sub(1),
+        row: bat_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.state.charge_limit, 100);
+    assert_eq!(app.drag_target, DragTarget::None);
+}
+
+#[test]
+fn test_chassis_blueprint_and_toggles() {
+    let mut app = App::new_detached();
+    assert!(app.hardware_show_chassis);
+    assert!(!app.overview_show_chassis);
+
+    // Direct ChassisBlueprint render across full and compact areas
+    let icons = IconSet::nerd();
+    let palette = ThemePalette::from_preset(ThemePreset::GoldenHachi);
+    for (w, h) in [(70u16, 22u16), (34, 12)] {
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, w, h));
+        let mut chip = ratatui::layout::Rect::ZERO;
+        ChassisBlueprint {
+            hardware: &app.state,
+            telemetry: &app.telemetry,
+            tools: &app.tools,
+            selected: ChassisNode::Gpu,
+            focused: true,
+            zoomed: false,
+            panel_num: "⁴",
+            toggle_label: "Sensors",
+            phase_secs: 0.4,
+            rotor_angle: 1.2,
+            reduced_motion: false,
+            palette: &palette,
+            icons: &icons,
+        }
+        .render_with_hitbox(ratatui::layout::Rect::new(0, 0, w, h), &mut buf, &mut chip);
+        if w >= 40 {
+            assert!(chip.width >= 6);
+        }
+    }
+
+    // Overview Panel 2 'v' toggle & chassis node cycling
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.panel_focus[0], 2);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert!(app.overview_show_chassis);
+    let node0 = app.chassis_node;
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_ne!(app.chassis_node, node0);
+
+    // Render Overview with Chassis active and verify clicking chip toggles back
+    let backend = TestBackend::new(110, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+    let ov_chip = app.hitboxes.overview_mode_chip_rect;
+    assert!(ov_chip.width >= 6);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ov_chip.x + 1,
+        row: ov_chip.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.overview_show_chassis);
+
+    // Hardware Tab Panel 3 command & toggle
+    app.execute_command("open_chassis");
+    assert_eq!(app.active_tab, ActiveTab::Hardware);
+    assert_eq!(app.panel_focus[ActiveTab::Hardware.index()], 3);
+    assert!(app.hardware_show_chassis);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert!(!app.hardware_show_chassis);
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+    let hw_chip = app.hitboxes.hw_sensor_mode_chip_rect;
+    assert!(hw_chip.width >= 6);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hw_chip.x + 1,
+        row: hw_chip.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.hardware_show_chassis);
+}
+
+#[test]
+fn test_panel_zoom_and_zen_mode() {
+    let mut app = App::new_detached();
+    let backend = TestBackend::new(110, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // Zoom across Overview, Hardware, MediaNet, System, Toolbox
+    for tab in [
+        ActiveTab::Overview,
+        ActiveTab::Hardware,
+        ActiveTab::MediaNet,
+        ActiveTab::System,
+        ActiveTab::Toolbox,
+    ] {
+        app.execute_command(match tab {
+            ActiveTab::Overview => "profile_balanced",
+            ActiveTab::Hardware => "open_chassis",
+            ActiveTab::MediaNet => "refresh_all",
+            ActiveTab::System => "theme_golden_hachi",
+            ActiveTab::Toolbox => "tab_toolbox",
+            ActiveTab::Processes => "tab_processes",
+        });
+        if app.active_tab != tab {
+            app.handle_key(KeyEvent::new(
+                KeyCode::Char(char::from_digit((tab.index() + 1) as u32, 10).unwrap()),
+                KeyModifiers::NONE,
+            ));
+        }
+        assert_eq!(app.active_tab, tab);
+        assert_eq!(app.zoomed_panel, None);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(app.zoomed_panel.is_some());
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+
+        // System Tab Panel 0 zoomed renders Min/Avg/Max strip
+        if tab == ActiveTab::System && app.zoomed_panel == Some(0) {
+            let line_str: String = (0..110)
+                .map(|x| terminal.backend().buffer()[(x, 5)].symbol().to_string())
+                .collect::<Vec<_>>()
+                .join("");
+            assert!(
+                line_str.contains("Min/Avg/Max") || app.hitboxes.panel_rects[0].height > 20,
+                "Expected enlarged zoomed System CPU panel"
+            );
+        }
+
+        // Esc cleanly unzooms
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.zoomed_panel, None);
+    }
+
+    // Double-click panel 0 on Overview zooms, double-click again unzooms
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+    let p0 = app.hitboxes.panel_rects[0];
+    let click_ev = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: p0.x + 2,
+        row: p0.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(click_ev);
+    app.handle_mouse(click_ev);
+    assert_eq!(app.zoomed_panel, Some(0));
+
+    // Switching tab clears zoom
+    app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert_eq!(app.zoomed_panel, None);
+
+    // Zen mode collapses HeaderBar to 1 row and keeps clickable tabs + badges
+    assert!(!app.zen_mode);
+    app.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT));
+    assert!(app.zen_mode);
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+    assert_eq!(app.hitboxes.header_area.height, 1);
+    let tab2_rect = app.hitboxes.tab_rects[1];
+    assert!(tab2_rect.width > 0);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tab2_rect.x + 1,
+        row: tab2_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.active_tab, ActiveTab::Hardware);
+
+    // Check ZEN badge present on StatusBar bottom row
+    let status_row: String = (0..110)
+        .map(|x| terminal.backend().buffer()[(x, 33)].symbol().to_string())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(status_row.contains("ZEN"));
+}
+
+#[test]
+fn test_aura_armoury_parsers_and_theme_thermal_sync() {
+    assert_eq!(format_rgb_hex((255, 0, 128)), "ff0080");
+
+    let cold = thermal_rgb_for_temp(30.0);
+    let hot = thermal_rgb_for_temp(95.0);
+    assert_ne!(cold, hot);
+    assert!(hot.0 > cold.0);
+
+    let static_args = aura_cli_args(AuraMode::Static, (1, 2, 3), (0, 0, 0), AuraSpeed::Med);
+    assert_eq!(
+        static_args,
+        vec!["aura", "effect", "static", "-c", "010203"]
+    );
+
+    let breathe_args = aura_cli_args(
+        AuraMode::Breathe,
+        (10, 20, 30),
+        (40, 50, 60),
+        AuraSpeed::Med,
+    );
+    assert!(breathe_args.iter().any(|a| a == "--colour2"));
+    assert!(breathe_args.iter().any(|a| a == "med"));
+
+    let rainbow_args = aura_cli_args(AuraMode::RainbowCycle, (0, 0, 0), (0, 0, 0), AuraSpeed::Med);
+    assert_eq!(&rainbow_args[3..], &["--speed", "med"]);
+
+    let sample = "ppt_pl1_spl:\n  current: 45\n  min: 15\n  max: 80\nppt_pl2_sppt:\n  current: 65\npanel_overdrive:\n  current: 1\n";
+    let armoury = parse_asusctl_armoury_list(sample);
+    assert!(armoury.supported);
+    assert_eq!(armoury.ppt_pl1_spl, Some(45));
+    assert_eq!(armoury.ppt_pl1_range, (15, 80));
+    assert_eq!(armoury.ppt_pl2_sppt, Some(65));
+    assert_eq!(armoury.panel_overdrive, Some(true));
+
+    let mut app = App::new_detached();
+    app.state.aura.supported = true;
+    app.execute_command("aura_link_cycle");
+    assert_eq!(app.state.aura.link_mode, AuraLinkMode::ThemeSync);
+
+    app.execute_command("aura_link_cycle");
+    assert_eq!(app.state.aura.link_mode, AuraLinkMode::ThermalAura);
+    app.telemetry.cpu_temp_c = Some(92.0);
+    for _ in 0..40 {
+        app.tick(Duration::from_millis(50));
+    }
+    assert_eq!(app.state.aura.color1, thermal_rgb_for_temp(92.0));
+}
+
+#[test]
+fn test_dgpu_parsers_and_wake_culprit_killer() {
+    let q =
+        parse_nvidia_smi_query("NVIDIA GeForce RTX 4070 Laptop GPU, 55, 23, 18.40, 1500, 8188\n")
+            .expect("should parse nvidia-smi query");
+    assert!(q.present);
+    assert_eq!(q.temp_c, Some(55.0));
+    assert_eq!(q.util_pct, Some(23));
+    assert_eq!(q.vram_used_mb, 1500);
+    assert_eq!(q.vram_total_mb, 8188);
+    assert!(parse_nvidia_smi_query("").is_none());
+
+    let apps = parse_nvidia_smi_apps("1842, /usr/lib/firefox/firefox, 420\n2210, Discord, 185\n");
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[0].name, "firefox");
+    assert_eq!(apps[0].vram_mb, 420);
+
+    let lsof_out = "\
+COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+firefox 900 alice mem CHR 195,0 0t0 123 /dev/nvidia0
+firefox 900 alice 12u CHR 195,0 0t0 124 /dev/nvidiactl
+mpv     901 alice 8u CHR 226,129 0t0 456 /dev/dri/renderD129
+";
+    let lsof_users = parse_lsof_gpu_users(lsof_out);
+    assert_eq!(lsof_users.len(), 2);
+    assert_eq!(lsof_users[0].pid, 900);
+    assert_eq!(lsof_users[1].pid, 901);
+
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.panel_focus[ActiveTab::Hardware.index()] = 1;
+    app.gpu_idx = app.tools.gpu.supported_modes.len();
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+
+    let before = app.tools.gpu.dgpu.wake_culprits.len();
+    assert!(before >= 2);
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(app.tools.gpu.dgpu.wake_culprits.len(), before - 1);
+
+    if !app.tools.gpu.dgpu.wake_culprits.is_empty() {
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.active_tab, ActiveTab::Processes);
+    }
+}
+
+#[test]
+fn test_ronin_diagnostics_and_one_key_remediation() {
+    let app = App::new_detached();
+    let mut st = app.state.clone();
+    let mut tel = app.telemetry.clone();
+    let tools = app.tools.clone();
+    let mut tb = app.toolbox.clone();
+
+    tel.cpu_temp_c = Some(92.0);
+    st.power_profile = PowerProfile::Performance;
+    let therm = evaluate_diagnostics(&st, &tel, &tools, &tb);
+    assert!(therm.iter().any(|a| a.id == "thermal_high"));
+    assert_eq!(therm[0].severity, AlertSeverity::Critical);
+
+    tel.battery.present = true;
+    tel.battery.ac_online = false;
+    tel.battery.power_watts = 35.0;
+    let drain = evaluate_diagnostics(&st, &tel, &tools, &tb);
+    assert!(drain.iter().any(|a| a.id == "bat_perf_drain"));
+
+    tel.battery.ac_online = true;
+    st.charge_limit = 100;
+    tel.battery.health_pct = 70.0;
+    let ceil = evaluate_diagnostics(&st, &tel, &tools, &tb);
+    assert!(ceil.iter().any(|a| a.id == "bat_guard_100"));
+
+    assert!(ceil.iter().any(|a| a.id == "systemd_failed"));
+    assert!(ceil.iter().any(|a| a.id == "disk_full"));
+
+    tb.health.failed.clear();
+    tb.disks.clear();
+    tel.cpu_temp_c = Some(50.0);
+    st.charge_limit = 80;
+    let clean = evaluate_diagnostics(&st, &tel, &tools, &tb);
+    assert!(clean.is_empty());
+
+    let (d_hw, mut d_tel, d_tools, d_tb) = DemoSim::snapshot_full_demo();
+    d_tel.battery.ac_online = false;
+    let dgpu_alerts = evaluate_diagnostics(&d_hw, &d_tel, &d_tools, &d_tb);
+    assert!(dgpu_alerts.iter().any(|a| a.id == "dgpu_awake_battery"));
+
+    let mut live_app = App::new_detached();
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| live_app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+    assert!(live_app.hitboxes.diag_fix_rect.width > 0);
+
+    live_app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+    assert_eq!(live_app.active_tab, ActiveTab::Toolbox);
+    assert_eq!(live_app.panel_focus[ActiveTab::Toolbox.index()], 2);
+
+    live_app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    terminal
+        .draw(|f| live_app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+    let dismiss = live_app.hitboxes.diag_dismiss_rect;
+    live_app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dismiss.x,
+        row: dismiss.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(live_app.diag_dismissed);
+
+    live_app.execute_command("diag_reset");
+    assert!(!live_app.diag_dismissed);
+}
+
+#[test]
+fn test_time_machine_scrubber_and_power_flight_recorder() {
+    let mut hist = TelemetryHistory::new();
+    assert!(hist.avg_power_watts().is_none());
+
+    for i in 0..10 {
+        let snap = TelemetrySnapshot {
+            cpu_usage_pct: (i * 10) as f32,
+            cpu_temp_c: Some((40 + i) as f32),
+            battery: BatteryTelemetry {
+                power_watts: (10 + i) as f32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        hist.push_snapshot(&snap);
+    }
+
+    let f0 = hist.sample_from_end(0).unwrap();
+    assert!((f0.cpu - 90.0).abs() < 0.01);
+    assert!((f0.power_w - 19.0).abs() < 0.01);
+
+    let f3 = hist.sample_from_end(3).unwrap();
+    assert!((f3.cpu - 60.0).abs() < 0.01);
+    assert_eq!(f3.secs_ago, 3);
+
+    let fmax = hist.sample_from_end(500).unwrap();
+    assert_eq!(fmax.secs_ago, 9);
+    assert!((fmax.cpu - 0.0).abs() < 0.01);
+
+    let avg = hist.avg_power_watts().unwrap();
+    assert!((avg - 14.5).abs() < 0.01);
+
+    let mut app = App::new_detached();
+    app.history = hist;
+    app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    app.panel_focus[ActiveTab::System.index()] = 0;
+
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(app.scrub_offset, Some(2));
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.scrub_offset, Some(1));
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.scrub_offset, None);
+
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.scrub_offset, None);
+
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.scrub_offset, None);
+
+    app.scrub_offset = Some(3);
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+
+    let buf = terminal.backend().buffer();
+    let full_text: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(full_text.contains("T-3s"));
+    assert!(full_text.contains("PWR"));
+}
+
+#[test]
+fn test_portop_sockets_which_key_osc52_and_export() {
+    assert_eq!(base64_encode(b"hachi"), "aGFjaGk=");
+    assert_eq!(base64_encode(b""), "");
+    assert_eq!(base64_encode(b"ab"), "YWI=");
+    assert_eq!(format_osc52_copy("hi"), "\x1b]52;c;aGk=\x07");
+    assert!(format_osc8_link("file:///tmp/x", "x").starts_with("\x1b]8;;file:///tmp/x"));
+
+    let mut demo = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    demo.toolbox.net.sockets = vec![
+        ListenSocket {
+            proto: "tcp".into(),
+            addr: "127.0.0.1".into(),
+            port: 8080,
+            process: Some("python".into()),
+            pid: Some(4242),
+        },
+        ListenSocket {
+            proto: "tcp".into(),
+            addr: "127.0.0.1".into(),
+            port: 9090,
+            process: Some("node".into()),
+            pid: Some(4343),
+        },
+    ];
+    demo.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+    demo.panel_focus[ActiveTab::Toolbox.index()] = 3;
+    demo.tb_scroll[3] = 0;
+
+    demo.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    let oscs = demo.take_pending_osc();
+    assert_eq!(oscs.len(), 1);
+    assert!(oscs[0].starts_with("\x1b]52;c;"));
+    assert!(demo.take_pending_osc().is_empty());
+
+    demo.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(demo.toolbox.net.sockets.len(), 1);
+
+    demo.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(demo.active_tab, ActiveTab::Processes);
+
+    let mut app = App::new_detached();
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.which_key_open);
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+        .unwrap();
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT));
+    assert!(!app.which_key_open && app.zen_mode);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.which_key_open);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.which_key_open);
+
+    let (hw, snap, tools, tb) = DemoSim::snapshot_full_demo();
+    let alerts = evaluate_diagnostics(&hw, &snap, &tools, &tb);
+    let md = build_diagnostic_markdown(&hw, &snap, &tools, &tb, &alerts);
+    assert!(md.starts_with("# Hachi Diagnostic Snapshot"));
+    assert!(md.contains("## GPU & Wake Culprits"));
+
+    let js = build_diagnostic_json(&hw, &snap, &tools, &tb, &alerts);
+    assert!(js.starts_with('{') && js.ends_with('}'));
+    assert!(js.contains("\"dgpu_culprits\""));
+    assert!(js.contains("\"version\""));
+
+    assert_eq!(
+        parse_args(["export", "--demo", "--json"], false),
+        Ok(CliAction::Export {
+            json: true,
+            demo: true,
+            out_path: None
+        })
+    );
+    assert_eq!(
+        parse_args(["export", "--out", "r.md"], false),
+        Ok(CliAction::Export {
+            json: false,
+            demo: false,
+            out_path: Some("r.md".into())
+        })
+    );
 }

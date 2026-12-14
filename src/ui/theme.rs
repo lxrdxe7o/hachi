@@ -1,3 +1,7 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -59,6 +63,7 @@ pub enum ThemePreset {
     TokyoNight,
     CatppuccinMocha,
     Kanagawa,
+    NativeAnsi,
 }
 
 impl ThemePreset {
@@ -70,19 +75,21 @@ impl ThemePreset {
             Self::EmeraldMatrix => Self::TokyoNight,
             Self::TokyoNight => Self::CatppuccinMocha,
             Self::CatppuccinMocha => Self::Kanagawa,
-            Self::Kanagawa => Self::Ronin,
+            Self::Kanagawa => Self::NativeAnsi,
+            Self::NativeAnsi => Self::Ronin,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Ronin => Self::Kanagawa,
+            Self::Ronin => Self::NativeAnsi,
             Self::GoldenHachi => Self::Ronin,
             Self::SakuraDusk => Self::GoldenHachi,
             Self::EmeraldMatrix => Self::SakuraDusk,
             Self::TokyoNight => Self::EmeraldMatrix,
             Self::CatppuccinMocha => Self::TokyoNight,
             Self::Kanagawa => Self::CatppuccinMocha,
+            Self::NativeAnsi => Self::Kanagawa,
         }
     }
 
@@ -95,6 +102,7 @@ impl ThemePreset {
             Self::TokyoNight => "Tokyo Night",
             Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::Kanagawa => "Kanagawa",
+            Self::NativeAnsi => "Native ANSI-16",
         }
     }
 
@@ -107,6 +115,7 @@ impl ThemePreset {
             Self::TokyoNight => "tokyo_night",
             Self::CatppuccinMocha => "catppuccin_mocha",
             Self::Kanagawa => "kanagawa",
+            Self::NativeAnsi => "native",
         }
     }
 
@@ -119,11 +128,12 @@ impl ThemePreset {
             "tokyo_night" | "tokyonight" | "tokyo" => Some(Self::TokyoNight),
             "catppuccin_mocha" | "catppuccin" | "mocha" => Some(Self::CatppuccinMocha),
             "kanagawa" => Some(Self::Kanagawa),
+            "native" | "native_ansi" | "ansi" | "ansi16" | "terminal" => Some(Self::NativeAnsi),
             _ => None,
         }
     }
 
-    pub fn all() -> [Self; 7] {
+    pub fn all() -> [Self; 8] {
         [
             Self::Ronin,
             Self::GoldenHachi,
@@ -132,6 +142,7 @@ impl ThemePreset {
             Self::TokyoNight,
             Self::CatppuccinMocha,
             Self::Kanagawa,
+            Self::NativeAnsi,
         ]
     }
 
@@ -201,6 +212,8 @@ pub struct ThemePalette {
     pub quiet: Color,
     pub balanced: Color,
     pub performance: Color,
+    pub transparent: bool,
+    pub no_color: bool,
 }
 
 impl Default for ThemePalette {
@@ -231,6 +244,8 @@ impl ThemePalette {
                 quiet: colors::ZEN_PURPLE,
                 balanced: colors::BALANCE_BLUE,
                 performance: colors::EMBER_ORANGE,
+                transparent: false,
+                no_color: false,
             },
             ThemePreset::GoldenHachi => Self {
                 preset,
@@ -251,6 +266,8 @@ impl ThemePalette {
                 quiet: Color::Rgb(130, 175, 255),
                 balanced: Color::Rgb(255, 200, 60),
                 performance: Color::Rgb(255, 95, 45),
+                transparent: false,
+                no_color: false,
             },
             ThemePreset::SakuraDusk => Self {
                 preset,
@@ -271,6 +288,8 @@ impl ThemePalette {
                 quiet: Color::Rgb(165, 125, 255),
                 balanced: Color::Rgb(120, 205, 255),
                 performance: Color::Rgb(255, 95, 140),
+                transparent: false,
+                no_color: false,
             },
             ThemePreset::EmeraldMatrix => Self {
                 preset,
@@ -291,6 +310,8 @@ impl ThemePalette {
                 quiet: Color::Rgb(75, 180, 235),
                 balanced: Color::Rgb(55, 240, 165),
                 performance: Color::Rgb(255, 145, 55),
+                transparent: false,
+                no_color: false,
             },
             ThemePreset::TokyoNight => Self {
                 preset,
@@ -311,6 +332,8 @@ impl ThemePalette {
                 quiet: Color::Rgb(187, 154, 247),
                 balanced: Color::Rgb(122, 162, 247),
                 performance: Color::Rgb(255, 158, 100),
+                transparent: false,
+                no_color: false,
             },
             ThemePreset::CatppuccinMocha => Self {
                 preset,
@@ -331,6 +354,8 @@ impl ThemePalette {
                 quiet: Color::Rgb(203, 166, 247),
                 balanced: Color::Rgb(116, 199, 236),
                 performance: Color::Rgb(250, 179, 135),
+                transparent: false,
+                no_color: false,
             },
             ThemePreset::Kanagawa => Self {
                 preset,
@@ -351,8 +376,71 @@ impl ThemePalette {
                 quiet: Color::Rgb(149, 127, 184),
                 balanced: Color::Rgb(126, 156, 216),
                 performance: Color::Rgb(255, 160, 102),
+                transparent: false,
+                no_color: false,
+            },
+            ThemePreset::NativeAnsi => Self {
+                preset,
+                bg: Color::Reset,
+                surface: Color::Reset,
+                surface_elevated: Color::Reset,
+                border: Color::DarkGray,
+                border_focus: Color::Cyan,
+                border_edit: Color::Magenta,
+                primary: Color::Cyan,
+                secondary: Color::Magenta,
+                accent: Color::Yellow,
+                text: Color::Reset,
+                text_dim: Color::DarkGray,
+                success: Color::Green,
+                warning: Color::Yellow,
+                danger: Color::Red,
+                quiet: Color::Blue,
+                balanced: Color::Cyan,
+                performance: Color::Red,
+                transparent: true,
+                no_color: false,
             },
         }
+    }
+
+    pub fn with_transparent(mut self, transparent: bool) -> Self {
+        if self.no_color {
+            self.transparent = true;
+            return self;
+        }
+        if transparent || self.preset == ThemePreset::NativeAnsi {
+            self.transparent = true;
+            self.bg = Color::Reset;
+            self.surface = Color::Reset;
+            self.surface_elevated = Color::Reset;
+        } else {
+            self.transparent = false;
+        }
+        self
+    }
+
+    pub fn into_monochrome(mut self) -> Self {
+        self.no_color = true;
+        self.transparent = true;
+        self.bg = Color::Reset;
+        self.surface = Color::Reset;
+        self.surface_elevated = Color::Reset;
+        self.border = Color::Reset;
+        self.border_focus = Color::Reset;
+        self.border_edit = Color::Reset;
+        self.primary = Color::Reset;
+        self.secondary = Color::Reset;
+        self.accent = Color::Reset;
+        self.text = Color::Reset;
+        self.text_dim = Color::Reset;
+        self.success = Color::Reset;
+        self.warning = Color::Reset;
+        self.danger = Color::Reset;
+        self.quiet = Color::Reset;
+        self.balanced = Color::Reset;
+        self.performance = Color::Reset;
+        self
     }
 
     pub fn text_style(self) -> Style {
@@ -360,7 +448,11 @@ impl ThemePalette {
     }
 
     pub fn dim_style(self) -> Style {
-        Style::default().fg(self.text_dim)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(self.text_dim)
+        }
     }
 
     pub fn title_style(self) -> Style {
@@ -376,6 +468,9 @@ impl ThemePalette {
     }
 
     pub fn panel_bg(self, focused: bool, editing: bool) -> Color {
+        if self.transparent || self.no_color {
+            return Color::Reset;
+        }
         if focused || editing {
             self.surface_elevated
         } else {
@@ -384,18 +479,50 @@ impl ThemePalette {
     }
 
     pub fn border_subtle(self) -> Color {
+        if self.no_color {
+            return Color::Reset;
+        }
+        if !matches!(self.surface, Color::Rgb(..)) {
+            return self.border;
+        }
         lerp_rgb(self.surface, self.border, 0.58)
     }
 
     pub fn row_highlight_bg(self) -> Color {
+        if self.no_color {
+            return Color::Reset;
+        }
+        if !matches!(self.surface_elevated, Color::Rgb(..)) {
+            return Color::DarkGray;
+        }
         lerp_rgb(self.surface_elevated, self.primary, 0.17)
     }
 
+    pub fn row_highlight_style(self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().bg(self.row_highlight_bg())
+        }
+    }
+
     pub fn divider_style(self) -> Style {
-        Style::default().fg(self.border_subtle())
+        if self.no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(self.border_subtle())
+        }
     }
 
     pub fn keycap_style(self) -> Style {
+        if self.no_color {
+            return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
+        if self.transparent || !matches!(self.surface, Color::Rgb(..)) {
+            return Style::default()
+                .fg(self.primary)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
         Style::default()
             .fg(self.primary)
             .bg(lerp_rgb(self.surface, self.primary, 0.14))
@@ -403,14 +530,42 @@ impl ThemePalette {
     }
 
     pub fn badge_style(self, color: Color) -> Style {
+        if self.no_color {
+            return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
+        if self.transparent || !matches!(self.surface, Color::Rgb(..)) {
+            return Style::default()
+                .fg(color)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
         Style::default()
             .fg(color)
             .bg(lerp_rgb(self.surface, color, 0.16))
             .add_modifier(Modifier::BOLD)
     }
 
+    pub fn inverted_pill_style(self, accent: Color) -> Style {
+        if self.no_color {
+            return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
+        if matches!(self.bg, Color::Rgb(..)) {
+            Style::default()
+                .fg(self.bg)
+                .bg(accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(accent)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        }
+    }
+
     pub fn muted_badge_style(self) -> Style {
-        Style::default().fg(self.text_dim).bg(self.surface)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(self.text_dim).bg(self.surface)
+        }
     }
 
     pub fn border_style(
@@ -420,18 +575,25 @@ impl ThemePalette {
         phase_secs: f32,
         reduced_motion: bool,
     ) -> Style {
+        if self.no_color {
+            return if editing || focused {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().add_modifier(Modifier::DIM)
+            };
+        }
         if editing {
-            let color = if reduced_motion {
+            let color = if reduced_motion || !matches!(self.border_edit, Color::Rgb(..)) {
                 self.border_edit
             } else {
                 pulse_color(self.border_edit, Color::Rgb(255, 235, 245), phase_secs, 1.1)
             };
             Style::default().fg(color).add_modifier(Modifier::BOLD)
         } else if focused {
-            let hi = lerp_rgb(self.border_focus, Color::Rgb(255, 255, 255), 0.12);
-            let color = if reduced_motion {
+            let color = if reduced_motion || !matches!(self.border_focus, Color::Rgb(..)) {
                 self.border_focus
             } else {
+                let hi = lerp_rgb(self.border_focus, Color::Rgb(255, 255, 255), 0.12);
                 pulse_color(self.border_focus, hi, phase_secs, 0.35)
             };
             Style::default().fg(color).add_modifier(Modifier::BOLD)
@@ -482,6 +644,16 @@ pub fn dim_backdrop(buf: &mut Buffer, area: Rect, palette: &ThemePalette) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if palette.transparent || palette.no_color || !matches!(palette.bg, Color::Rgb(..)) {
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(Style::default().add_modifier(Modifier::DIM));
+                }
+            }
+        }
+        return;
+    }
     let dim_factor = 0.58;
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
@@ -497,6 +669,218 @@ pub fn dim_backdrop(buf: &mut Buffer, area: Rect, palette: &ThemePalette) {
                 cell.set_fg(fg).set_bg(bg);
             }
         }
+    }
+}
+
+/// User-defined theme loaded from `$XDG_CONFIG_HOME/hachi/themes/*.toml`.
+#[derive(Debug, Clone)]
+pub struct CustomTheme {
+    pub key: String,
+    pub name: String,
+    pub palette: ThemePalette,
+}
+
+pub fn themes_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("hachi").join("themes"));
+        }
+    }
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("hachi")
+                .join("themes")
+        })
+}
+
+pub fn load_custom_themes() -> Vec<CustomTheme> {
+    let Some(dir) = themes_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("toml"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    paths.sort();
+
+    let mut themes = Vec::new();
+    for path in paths {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = stem.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(theme) = parse_theme_toml(&key, &content) {
+                themes.push(theme);
+            }
+        }
+    }
+    themes
+}
+
+/// Parse a user TOML theme file without requiring external parser crates.
+pub fn parse_theme_toml(key: &str, content: &str) -> Result<CustomTheme, String> {
+    let clean_key = key.trim().to_ascii_lowercase();
+    if clean_key.is_empty() {
+        return Err("Theme key cannot be empty".into());
+    }
+
+    let mut name = clean_key.clone();
+    let mut palette = ThemePalette::from_preset(ThemePreset::Ronin);
+    let mut seen_field = false;
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = raw_k.trim().to_ascii_lowercase();
+        let v = raw_v.trim().trim_matches('"').trim_matches('\'').trim();
+
+        match k.as_str() {
+            "name" if !v.is_empty() => name = v.to_string(),
+            "base" | "preset" => {
+                if let Some(p) = ThemePreset::from_key(v) {
+                    palette = ThemePalette::from_preset(p);
+                    seen_field = true;
+                }
+            }
+            "transparent" => {
+                if let Some(b) = parse_toml_bool(v) {
+                    palette = palette.with_transparent(b);
+                    seen_field = true;
+                }
+            }
+            _ => {
+                if let Some(col) = parse_toml_color(v) {
+                    seen_field = true;
+                    match k.as_str() {
+                        "bg" | "background" => palette.bg = col,
+                        "surface" => palette.surface = col,
+                        "surface_elevated" | "elevated" => palette.surface_elevated = col,
+                        "border" => palette.border = col,
+                        "border_focus" => palette.border_focus = col,
+                        "border_edit" => palette.border_edit = col,
+                        "primary" => {
+                            palette.primary = col;
+                            if !content.contains("border_focus") {
+                                palette.border_focus = col;
+                            }
+                        }
+                        "secondary" => {
+                            palette.secondary = col;
+                            if !content.contains("border_edit") {
+                                palette.border_edit = col;
+                            }
+                        }
+                        "accent" => palette.accent = col,
+                        "text" | "fg" | "foreground" => palette.text = col,
+                        "text_dim" | "muted" | "dim" => palette.text_dim = col,
+                        "success" => palette.success = col,
+                        "warning" => palette.warning = col,
+                        "danger" | "error" => palette.danger = col,
+                        "quiet" => palette.quiet = col,
+                        "balanced" => palette.balanced = col,
+                        "performance" => palette.performance = col,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if !seen_field && name == clean_key {
+        return Err("No valid theme fields found".into());
+    }
+    if palette.bg == Color::Reset {
+        palette.transparent = true;
+    }
+
+    Ok(CustomTheme {
+        key: clean_key,
+        name,
+        palette,
+    })
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_toml_color(val: &str) -> Option<Color> {
+    let s = val.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(Color::Rgb(r, g, b));
+        } else if hex.len() == 3 {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            return Some(Color::Rgb(r * 17, g * 17, b * 17));
+        }
+        return None;
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "reset" | "default" | "none" => Some(Color::Reset),
+        "black" => Some(Color::Black),
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" => Some(Color::Magenta),
+        "cyan" => Some(Color::Cyan),
+        "gray" | "grey" => Some(Color::Gray),
+        "darkgray" | "darkgrey" | "dark_gray" => Some(Color::DarkGray),
+        "lightred" | "light_red" => Some(Color::LightRed),
+        "lightgreen" | "light_green" => Some(Color::LightGreen),
+        "lightyellow" | "light_yellow" => Some(Color::LightYellow),
+        "lightblue" | "light_blue" => Some(Color::LightBlue),
+        "lightmagenta" | "light_magenta" => Some(Color::LightMagenta),
+        "lightcyan" | "light_cyan" => Some(Color::LightCyan),
+        "white" => Some(Color::White),
+        _ => None,
     }
 }
 

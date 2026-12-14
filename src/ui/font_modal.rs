@@ -148,6 +148,7 @@ pub struct FontStudioPopup<'a> {
     pub density: UiDensity,
     pub phase_secs: f32,
     pub reduced_motion: bool,
+    pub theme_name: &'a str,
 }
 
 impl FontStudioPopup<'_> {
@@ -317,13 +318,7 @@ impl FontStudioPopup<'_> {
         let tab_pill = |tab: FontFilterTab, count: usize| -> Span<'_> {
             let txt = format!(" {} ({}) ", tab.label(), count);
             if self.modal.filter_tab == tab {
-                Span::styled(
-                    txt,
-                    Style::default()
-                        .fg(self.palette.bg)
-                        .bg(self.palette.primary)
-                        .add_modifier(Modifier::BOLD),
-                )
+                Span::styled(txt, self.palette.inverted_pill_style(self.palette.primary))
             } else {
                 Span::styled(txt, self.palette.muted_badge_style())
             }
@@ -425,10 +420,7 @@ impl FontStudioPopup<'_> {
             let row_rect = Rect::new(area.x, y, row_w, 1);
 
             if is_sel {
-                buf.set_style(
-                    row_rect,
-                    Style::default().bg(self.palette.row_highlight_bg()),
-                );
+                buf.set_style(row_rect, self.palette.row_highlight_style());
             }
 
             let (status_sym, status_col) = if is_active {
@@ -678,7 +670,7 @@ impl FontStudioPopup<'_> {
                 ),
                 Span::styled("c", self.palette.keycap_style()),
                 Span::styled(
-                    format!(" Theme:{} ", self.palette.preset.name()),
+                    format!(" Theme:{} ", self.theme_name),
                     self.palette.text_style(),
                 ),
                 Span::styled("●", Style::default().fg(sw[0])),

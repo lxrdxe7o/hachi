@@ -7,7 +7,8 @@ use ratatui::{
 };
 
 use crate::cli_tools::ToolsState;
-use crate::daemon::{FanCurve, FanPoint, FanPreset, HardwareState, PowerProfile};
+use crate::daemon::{FanCurve, FanPoint, FanPreset, HardwareBackend, HardwareState, PowerProfile};
+use crate::diagnostics::{AlertSeverity, DiagnosticAlert};
 use crate::fonts::format_pt_size;
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
@@ -171,6 +172,12 @@ pub struct LayoutHitboxes {
     pub content_area: Rect,
     pub font_chip_rect: Rect,
     pub cmd_chip_rect: Rect,
+    pub fan_graph_rect: Rect,
+    pub battery_blade_rect: Rect,
+    pub overview_mode_chip_rect: Rect,
+    pub hw_sensor_mode_chip_rect: Rect,
+    pub diag_fix_rect: Rect,
+    pub diag_dismiss_rect: Rect,
 }
 
 /// Toast notification state
@@ -375,6 +382,36 @@ pub const COMMANDS: &[CommandEntry] = &[
         hint: "Sumi ink, wave blue & lotus",
     },
     CommandEntry {
+        id: "theme_native",
+        category: "THEME",
+        label: "Set Theme: Native ANSI-16",
+        hint: "Inherits terminal / pywal / matugen",
+    },
+    CommandEntry {
+        id: "transparent_toggle",
+        category: "THEME",
+        label: "Toggle Transparent Background",
+        hint: "Color::Reset glass canvas (T)",
+    },
+    CommandEntry {
+        id: "themes_reload",
+        category: "THEME",
+        label: "Reload Custom TOML Themes",
+        hint: "Scan ~/.config/hachi/themes/*.toml",
+    },
+    CommandEntry {
+        id: "perf_hud_toggle",
+        category: "UI",
+        label: "Toggle Render Perf HUD",
+        hint: "Show FPS / frame time / idle mode",
+    },
+    CommandEntry {
+        id: "demo_stress",
+        category: "DEMO",
+        label: "Demo: Trigger Thermal Stress Spike",
+        hint: "Simulate 12s high-load ramp (X)",
+    },
+    CommandEntry {
         id: "motion_toggle",
         category: "VFX",
         label: "Toggle Reduced Motion",
@@ -439,6 +476,96 @@ pub const COMMANDS: &[CommandEntry] = &[
         category: "TOOLS",
         label: "Health: Toggle Journal Warnings",
         hint: "errors <-> warnings+errors",
+    },
+    CommandEntry {
+        id: "zoom_toggle",
+        category: "UI",
+        label: "Toggle Panel Focus Zoom",
+        hint: "Maximize focused panel (z)",
+    },
+    CommandEntry {
+        id: "zen_toggle",
+        category: "UI",
+        label: "Toggle Zen Mini-HUD Mode",
+        hint: "Collapse header to 1-line bar (Z)",
+    },
+    CommandEntry {
+        id: "open_chassis",
+        category: "HW",
+        label: "Open Cybernetic Chassis Blueprint",
+        hint: "Switch to Tab 2 Sensor/Chassis",
+    },
+    CommandEntry {
+        id: "toggle_chassis_view",
+        category: "HW",
+        label: "Toggle Live Chassis Blueprint",
+        hint: "Swap Fan Curve / Chassis HUD (v)",
+    },
+    CommandEntry {
+        id: "aura_link_cycle",
+        category: "LIGHT",
+        label: "Cycle Aura RGB Link Mode",
+        hint: "Manual <-> Theme-Sync <-> Thermal",
+    },
+    CommandEntry {
+        id: "diag_cool_down",
+        category: "DIAG",
+        label: "Ronin Fix: Cool Down System",
+        hint: "Set Balanced + enable Fan Curve",
+    },
+    CommandEntry {
+        id: "diag_open_dgpu",
+        category: "GPU",
+        label: "Ronin Fix: Inspect dGPU Wake Culprits",
+        hint: "Jump to Tab 2 GPU panel",
+    },
+    CommandEntry {
+        id: "diag_guard_80",
+        category: "BATTERY",
+        label: "Ronin Fix: Set 80% Charge Guard",
+        hint: "Extend lithium cell lifespan",
+    },
+    CommandEntry {
+        id: "diag_open_health",
+        category: "TOOLS",
+        label: "Ronin Fix: Inspect Failed Systemd Units",
+        hint: "Jump to Tab 6 Health panel",
+    },
+    CommandEntry {
+        id: "diag_open_storage",
+        category: "TOOLS",
+        label: "Ronin Fix: Inspect Full Filesystems",
+        hint: "Jump to Tab 6 Storage panel",
+    },
+    CommandEntry {
+        id: "diag_reset",
+        category: "DIAG",
+        label: "Re-evaluate & Show Diagnostics Banner",
+        hint: "Restore dismissed Ronin banner",
+    },
+    CommandEntry {
+        id: "export_md",
+        category: "SYS",
+        label: "Export Markdown Diagnostic Report",
+        hint: "Save ~/.local/state/hachi/hachi-diag-*.md",
+    },
+    CommandEntry {
+        id: "export_json",
+        category: "SYS",
+        label: "Export JSON Diagnostic Snapshot",
+        hint: "Save ~/.local/state/hachi/hachi-diag-*.json",
+    },
+    CommandEntry {
+        id: "copy_status",
+        category: "SYS",
+        label: "Copy System Summary to Clipboard (OSC 52)",
+        hint: "Terminal clipboard transfer",
+    },
+    CommandEntry {
+        id: "which_key_open",
+        category: "UI",
+        label: "Open Leader Which-Key Drawer",
+        hint: "Press Space anytime",
     },
 ];
 
@@ -580,15 +707,21 @@ pub struct HeaderBar<'a> {
     pub density: UiDensity,
     pub active_font: &'a str,
     pub active_font_size: f32,
+    pub zen_mode: bool,
 }
 
 impl HeaderBar<'_> {
     pub fn render_with_hitboxes(self, area: Rect, buf: &mut Buffer, hitboxes: &mut LayoutHitboxes) {
-        if area.width < 20 || area.height < 2 {
+        if area.width < 20 || area.height == 0 {
             return;
         }
 
         buf.set_style(area, Style::default().bg(self.palette.bg));
+
+        if self.zen_mode || area.height < 2 {
+            self.render_tabs(area, buf, hitboxes);
+            return;
+        }
 
         let top_height = area.height.saturating_sub(1);
         let top_area = Rect::new(area.x, area.y, area.width, top_height);
@@ -766,7 +899,10 @@ impl HeaderBar<'_> {
     fn render_hud_pills(&self, area: Rect, buf: &mut Buffer) {
         let (lw, rw) = bee_badge_for_mode(self.phase_secs, self.reduced_motion, self.icons.mode);
         let model = if self.telemetry.product_name.is_empty() {
-            "ASUS Control Center"
+            match self.hardware.backend {
+                HardwareBackend::GenericLinux | HardwareBackend::Offline => "Linux Control Center",
+                HardwareBackend::AsusDbus | HardwareBackend::Demo => "ASUS Control Center",
+            }
         } else {
             &self.telemetry.product_name
         };
@@ -774,8 +910,8 @@ impl HeaderBar<'_> {
 
         // Row 0: Machine identity & active profile pill
         if area.height >= 1 {
-            let max_model = (area.width as usize).saturating_sub(24);
-            let line0 = Line::from(vec![
+            let max_model = (area.width as usize).saturating_sub(28);
+            let mut row0_spans = vec![
                 Span::styled(
                     format!("{lw}{}{rw} ", self.icons.bee),
                     Style::default()
@@ -791,7 +927,15 @@ impl HeaderBar<'_> {
                     format!(" {} ", self.hardware.power_profile.as_str().to_uppercase()),
                     self.palette.badge_style(prof_color),
                 ),
-            ]);
+            ];
+            if self.hardware.backend == HardwareBackend::Demo {
+                row0_spans.push(Span::raw(" "));
+                row0_spans.push(Span::styled(
+                    " DEMO ",
+                    self.palette.badge_style(self.palette.accent),
+                ));
+            }
+            let line0 = Line::from(row0_spans);
             buf.set_line(area.x, area.y, &line0, area.width);
         }
 
@@ -958,10 +1102,7 @@ impl HeaderBar<'_> {
                     x,
                     area.y,
                     truncate_chars(&full_text, avail_w as usize),
-                    Style::default()
-                        .fg(self.palette.bg)
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
+                    self.palette.inverted_pill_style(bg),
                 );
             } else {
                 let line = Line::from(vec![
@@ -1021,6 +1162,46 @@ impl HeaderBar<'_> {
             ]);
             buf.set_line(fx, area.y, &f_line, font_chip_w);
             hitboxes.font_chip_rect = Rect::new(fx, area.y, font_chip_w, 1);
+            right_edge = fx.saturating_sub(1);
+        }
+
+        if self.zen_mode && right_edge > x + 22 {
+            let temp_txt = self
+                .telemetry
+                .cpu_temp_c
+                .map(|t| format!("{:.0}°", t))
+                .unwrap_or_else(|| "--°".into());
+            let bat_pct = if self.telemetry.battery.present {
+                self.telemetry.battery.capacity_pct
+            } else {
+                self.hardware.charge_limit
+            };
+            let zen_hud = Line::from(vec![
+                Span::styled(
+                    format!(" {} ", self.hardware.power_profile.as_str().to_uppercase()),
+                    self.palette
+                        .badge_style(self.palette.profile_color(self.hardware.power_profile)),
+                ),
+                Span::styled(
+                    format!(" CPU {:.0}% {} ", self.telemetry.cpu_usage_pct, temp_txt),
+                    Style::default()
+                        .fg(self
+                            .palette
+                            .temp_color(self.telemetry.cpu_temp_c.unwrap_or(50.0)))
+                        .bg(self.palette.surface),
+                ),
+                Span::styled(
+                    format!("· {}RPM · {}% ", self.telemetry.primary_fan_rpm, bat_pct),
+                    Style::default()
+                        .fg(self.palette.text_dim)
+                        .bg(self.palette.surface),
+                ),
+            ]);
+            let zw = zen_hud.width() as u16;
+            if right_edge > x + zw + 2 {
+                let zx = right_edge.saturating_sub(zw);
+                buf.set_line(zx, area.y, &zen_hud, zw);
+            }
         }
     }
 }
@@ -1188,7 +1369,7 @@ impl Widget for PowerProfileSelector<'_> {
                 if is_selected && self.focused && chunk.height >= 1 {
                     buf.set_style(
                         Rect::new(chunk.x, chunk.y, chunk.width, 1),
-                        Style::default().bg(self.palette.row_highlight_bg()),
+                        self.palette.row_highlight_style(),
                     );
                 }
 
@@ -1360,8 +1541,9 @@ impl<'a> BatteryKatana<'a> {
     }
 }
 
-impl Widget for BatteryKatana<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl<'a> BatteryKatana<'a> {
+    pub fn render_with_hitbox(self, area: Rect, buf: &mut Buffer, blade_hitbox: &mut Rect) {
+        *blade_hitbox = Rect::ZERO;
         let bottom_hint = if self.editing {
             Some(hint_spans(
                 &[("←/→", "Limit"), ("Enter", "Apply"), ("Esc", "Cancel")],
@@ -1481,6 +1663,7 @@ impl Widget for BatteryKatana<'_> {
 
             let blade_w = blade_row.width.saturating_sub(handle_w + 2);
             let blade_rect = Rect::new(blade_row.x + handle_w, blade_row.y, blade_w, 1);
+            *blade_hitbox = blade_rect;
 
             let shimmer = if !self.reduced_motion && (bat.ac_online || bat.status == "Charging") {
                 Some(self.phase_secs)
@@ -1653,6 +1836,13 @@ impl Widget for BatteryKatana<'_> {
     }
 }
 
+impl Widget for BatteryKatana<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let mut dummy = Rect::ZERO;
+        self.render_with_hitbox(area, buf, &mut dummy);
+    }
+}
+
 /// Fan curve visualization widget with live operating point, rotor, presets, and sparklines
 pub struct FanCurveGraph<'a> {
     curve: &'a FanCurve,
@@ -1739,8 +1929,17 @@ impl<'a> FanCurveGraph<'a> {
     }
 }
 
-impl Widget for FanCurveGraph<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl<'a> FanCurveGraph<'a> {
+    pub fn render_with_hitbox(
+        self,
+        area: Rect,
+        buf: &mut Buffer,
+        graph_hitbox: &mut Rect,
+        mode_chip_hitbox: &mut Rect,
+    ) {
+        *graph_hitbox = Rect::ZERO;
+        *mode_chip_hitbox = Rect::ZERO;
+
         let status_span = if !self.supported {
             Span::styled(
                 " ◈ Preview (Board FanCurves N/A) ",
@@ -1821,10 +2020,7 @@ impl Widget for FanCurveGraph<'_> {
         let mut strip_spans = vec![
             Span::styled(
                 format!(" {} ", self.target.label()),
-                Style::default()
-                    .fg(self.palette.bg)
-                    .bg(self.palette.primary)
-                    .add_modifier(Modifier::BOLD),
+                self.palette.inverted_pill_style(self.palette.primary),
             ),
             Span::styled(
                 format!(" Preset:{}", self.preset.label()),
@@ -1857,12 +2053,22 @@ impl Widget for FanCurveGraph<'_> {
                 ));
             }
         }
-        buf.set_line(
-            chunks[0].x,
-            chunks[0].y,
-            &Line::from(strip_spans),
-            chunks[0].width,
-        );
+        let chip_txt = " v Chassis ";
+        let chip_w = chip_txt.chars().count() as u16;
+        let left_max = if chunks[0].width > chip_w + 26 {
+            let chip_x = chunks[0].right().saturating_sub(chip_w);
+            buf.set_string(
+                chip_x,
+                chunks[0].y,
+                chip_txt,
+                self.palette.muted_badge_style(),
+            );
+            *mode_chip_hitbox = Rect::new(chip_x, chunks[0].y, chip_w, 1);
+            chunks[0].width.saturating_sub(chip_w + 1)
+        } else {
+            chunks[0].width
+        };
+        buf.set_line(chunks[0].x, chunks[0].y, &Line::from(strip_spans), left_max);
 
         // 2) Curve graph area with clean left/bottom axes
         let graph_outer = chunks[1];
@@ -1877,6 +2083,7 @@ impl Widget for FanCurveGraph<'_> {
                 width: graph_width as u16,
                 height: graph_height as u16,
             };
+            *graph_hitbox = graph_area;
 
             draw_grid(buf, &graph_area, self.palette);
 
@@ -1911,32 +2118,21 @@ impl Widget for FanCurveGraph<'_> {
                 }
             }
 
-            let coords: Vec<(f32, f32)> = active_points
-                .iter()
-                .map(|point| {
-                    let x_ratio = ((point.temp.saturating_sub(30)) as f32 / 70.0).clamp(0.0, 1.0);
-                    let x = graph_area.x as f32
-                        + ((graph_area.width.saturating_sub(1)) as f32 * x_ratio);
-                    let y_ratio = 1.0 - (point.speed as f32 / 100.0).clamp(0.0, 1.0);
-                    let y = graph_area.y as f32
-                        + ((graph_area.height.saturating_sub(1)) as f32 * y_ratio);
-                    (x, y)
-                })
-                .collect();
-
-            if coords.len() >= 2 {
-                draw_smooth_curve(
+            if active_points.len() >= 2 {
+                render_braille_fan_curve(
                     buf,
-                    &coords,
+                    active_points,
+                    self.history,
                     &graph_area,
                     self.focused || self.editing,
+                    self.editing,
                     self.phase_secs,
                     self.reduced_motion,
                     self.palette,
                 );
             }
 
-            // Live operating point crosshair at current CPU temp & interpolated speed
+            // Live operating point crosshair & thermal hairline at current CPU temp
             if self.telemetry.cpu_temp_c.is_some() && !active_points.is_empty() {
                 let op_temp = cpu_temp.clamp(30.0, 100.0);
                 let op_speed = interpolate_fan_speed(active_points, op_temp);
@@ -1946,8 +2142,22 @@ impl Widget for FanCurveGraph<'_> {
                     + ((graph_area.width.saturating_sub(1)) as f32 * ox_ratio).round() as u16;
                 let oy = graph_area.y
                     + ((graph_area.height.saturating_sub(1)) as f32 * oy_ratio).round() as u16;
+                let hairline_style =
+                    Style::default().fg(lerp_rgb(self.palette.surface, self.palette.accent, 0.35));
+                for y in graph_area.y..graph_area.bottom() {
+                    if y != oy {
+                        if let Some(cell) = buf.cell_mut((ox, y)) {
+                            if cell.symbol() == " " || cell.symbol() == "·" {
+                                cell.set_symbol("┊").set_style(hairline_style);
+                            }
+                        }
+                    }
+                }
                 if graph_area.contains((ox, oy).into()) {
-                    let op_col = if self.reduced_motion {
+                    let op_col = if self.reduced_motion
+                        || self.palette.no_color
+                        || !matches!(self.palette.accent, Color::Rgb(..))
+                    {
                         self.palette.accent
                     } else {
                         pulse_color(
@@ -1963,6 +2173,18 @@ impl Widget for FanCurveGraph<'_> {
                         "◎",
                         Style::default().fg(op_col).add_modifier(Modifier::BOLD),
                     );
+                }
+
+                // Overlay current actual fan RPM operating diamond if telemetry reports RPM
+                if self.telemetry.primary_fan_rpm > 0 {
+                    let rpm_pct = ((self.telemetry.primary_fan_rpm as f32 / 6200.0) * 100.0)
+                        .clamp(0.0, 100.0);
+                    let ry_ratio = 1.0 - (rpm_pct / 100.0);
+                    let ry = graph_area.y
+                        + ((graph_area.height.saturating_sub(1)) as f32 * ry_ratio).round() as u16;
+                    if graph_area.contains((ox, ry).into()) && ry != oy {
+                        buf.set_string(ox, ry, "◈", Style::default().fg(self.palette.secondary));
+                    }
                 }
             }
 
@@ -2066,7 +2288,7 @@ impl Widget for FanCurveGraph<'_> {
                 &[
                     ("↑↓", "Speed"),
                     ("←→", "Node"),
-                    ("p", "Preset"),
+                    ("Drag", "Move"),
                     ("Enter", "Save"),
                     ("Esc", "Back"),
                 ],
@@ -2078,17 +2300,26 @@ impl Widget for FanCurveGraph<'_> {
                     ("Enter", "Edit"),
                     ("c", "CPU/GPU"),
                     ("p", "Preset"),
+                    ("v", "Chassis"),
                     ("e", "Toggle"),
                 ],
                 self.palette,
             )
         } else {
             Line::from(Span::styled(
-                " ◎ Live operating point   [c] CPU/GPU   [p] Preset",
+                " ◎ Target  ◈ RPM  [Drag] Nodes  [v] Chassis",
                 self.palette.dim_style(),
             ))
         };
         buf.set_line(chunks[3].x, chunks[3].y, &help, chunks[3].width);
+    }
+}
+
+impl Widget for FanCurveGraph<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let mut dummy_g = Rect::ZERO;
+        let mut dummy_m = Rect::ZERO;
+        self.render_with_hitbox(area, buf, &mut dummy_g, &mut dummy_m);
     }
 }
 
@@ -2131,17 +2362,135 @@ fn draw_grid(buf: &mut Buffer, area: &Rect, palette: &ThemePalette) {
     }
 }
 
-fn draw_smooth_curve(
+const BRAILLE_BITS: [[u8; 4]; 2] = [
+    [0x01, 0x02, 0x04, 0x40], // dx = 0, dy = 0..4
+    [0x08, 0x10, 0x20, 0x80], // dx = 1, dy = 0..4
+];
+
+fn set_braille_dot(cells: &mut [u8], width: usize, height: usize, dx: usize, dy: usize) {
+    let cx = dx / 2;
+    let cy = dy / 4;
+    if cx < width && cy < height {
+        cells[cy * width + cx] |= BRAILLE_BITS[dx % 2][dy % 4];
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_braille_fan_curve(
     buf: &mut Buffer,
-    points: &[(f32, f32)],
+    points: &[FanPoint],
+    history: &TelemetryHistory,
     area: &Rect,
     is_active: bool,
+    editing: bool,
     phase_secs: f32,
     reduced_motion: bool,
     palette: &ThemePalette,
 ) {
-    if points.len() < 2 {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    if points.len() < 2 || w == 0 || h == 0 {
         return;
+    }
+
+    let dot_w = w * 2;
+    let dot_h = h * 4;
+    let panel_bg = palette.panel_bg(is_active, editing);
+
+    let dot_coords: Vec<(f32, f32)> = points
+        .iter()
+        .map(|point| {
+            let x_ratio = ((point.temp.saturating_sub(30)) as f32 / 70.0).clamp(0.0, 1.0);
+            let y_ratio = 1.0 - (point.speed as f32 / 100.0).clamp(0.0, 1.0);
+            let dx = x_ratio * (w.saturating_sub(1) as f32) * 2.0 + 0.5;
+            let dy = y_ratio * (h.saturating_sub(1) as f32) * 4.0 + 1.5;
+            (dx, dy)
+        })
+        .collect();
+
+    let mut curve_dots = vec![0u8; w * h];
+    let mut fill_dots = vec![0u8; w * h];
+    let mut ghost_dots = vec![0u8; w * h];
+    let mut top_dy_per_col: Vec<Option<usize>> = vec![None; dot_w];
+
+    let mut sampled: Vec<(f32, f32)> = Vec::new();
+    for i in 0..dot_coords.len() - 1 {
+        let p0 = if i == 0 {
+            dot_coords[0]
+        } else {
+            dot_coords[i - 1]
+        };
+        let p1 = dot_coords[i];
+        let p2 = dot_coords[i + 1];
+        let p3 = if i + 2 < dot_coords.len() {
+            dot_coords[i + 2]
+        } else {
+            dot_coords[i + 1]
+        };
+        let steps = ((p2.0 - p1.0).abs().max((p2.1 - p1.1).abs()) as usize).max(18);
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            sampled.push(catmull_rom(p0, p1, p2, p3, t));
+        }
+    }
+
+    for win in sampled.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        let span = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as usize;
+        for step in 0..=span {
+            let t = step as f32 / span as f32;
+            let px = (x0 + (x1 - x0) * t).round().clamp(0.0, (dot_w - 1) as f32) as usize;
+            let py = (y0 + (y1 - y0) * t).round().clamp(0.0, (dot_h - 1) as f32) as usize;
+            set_braille_dot(&mut curve_dots, w, h, px, py);
+            if py + 1 < dot_h && (y1 - y0).abs() > (x1 - x0).abs() {
+                set_braille_dot(&mut curve_dots, w, h, px, py + 1);
+            }
+            top_dy_per_col[px] = Some(match top_dy_per_col[px] {
+                Some(prev) => prev.min(py),
+                None => py,
+            });
+        }
+    }
+
+    // Stippled sub-pixel thermal gradient fill beneath the spline
+    for (dx, maybe_top) in top_dy_per_col.iter().enumerate() {
+        if let Some(top_dy) = *maybe_top {
+            let start_dy = (top_dy + 2).min(dot_h);
+            for dy in start_dy..dot_h {
+                let depth = dy - top_dy;
+                let keep = if depth <= dot_h / 2 {
+                    (dx + dy).is_multiple_of(2)
+                } else {
+                    (dx + dy).is_multiple_of(3)
+                };
+                if keep {
+                    set_braille_dot(&mut fill_dots, w, h, dx, dy);
+                }
+            }
+        }
+    }
+
+    // Ghost trace from measured temp + fan RPM history
+    for (temp, rpm) in history
+        .temp
+        .iter()
+        .rev()
+        .zip(history.fan_rpm.iter().rev())
+        .take(48)
+    {
+        if *rpm <= 0.0 {
+            continue;
+        }
+        let tx = (((*temp - 30.0) / 70.0).clamp(0.0, 1.0) * (w.saturating_sub(1) as f32) * 2.0
+            + 0.5)
+            .round()
+            .clamp(0.0, (dot_w - 1) as f32) as usize;
+        let rpm_pct = ((*rpm / 6200.0) * 100.0).clamp(0.0, 100.0);
+        let ty = ((1.0 - rpm_pct / 100.0) * (h.saturating_sub(1) as f32) * 4.0 + 1.5)
+            .round()
+            .clamp(0.0, (dot_h - 1) as f32) as usize;
+        set_braille_dot(&mut ghost_dots, w, h, tx, ty);
     }
 
     let start_col = if is_active {
@@ -2154,53 +2503,61 @@ fn draw_smooth_curve(
     } else {
         lerp_rgb(palette.secondary, palette.text_dim, 0.35)
     };
-
-    let mut curve_points: Vec<(f32, f32)> = Vec::new();
-    for i in 0..points.len() - 1 {
-        let p0 = if i == 0 { points[0] } else { points[i - 1] };
-        let p1 = points[i];
-        let p2 = points[i + 1];
-        let p3 = if i + 2 < points.len() {
-            points[i + 2]
-        } else {
-            points[i + 1]
-        };
-
-        let steps = ((p2.0 - p1.0).abs() as usize).max(10);
-        for step in 0..=steps {
-            let t = step as f32 / steps as f32;
-            curve_points.push(catmull_rom(p0, p1, p2, p3, t));
-        }
-    }
-
     let pulse_pos = if reduced_motion {
         -10.0
     } else {
         (phase_secs * 0.45) % 1.3 - 0.15
     };
 
-    let total_points = curve_points.len().max(1);
-    for (i, window) in curve_points.windows(2).enumerate() {
-        let (x0, y0) = window[0];
-        let (x1, y1) = window[1];
+    for cy in 0..h {
+        for cx in 0..w {
+            let idx = cy * w + cx;
+            let c_bits = curve_dots[idx];
+            let f_bits = fill_dots[idx];
+            let g_bits = ghost_dots[idx];
+            let combined = c_bits | f_bits | g_bits;
+            if combined == 0 {
+                continue;
+            }
+            let Some(ch) = char::from_u32(0x2800 + combined as u32) else {
+                continue;
+            };
+            let t_x = cx as f32 / (w.saturating_sub(1).max(1)) as f32;
+            let base_curve = lerp_rgb(start_col, end_col, t_x);
 
-        let t = i as f32 / total_points as f32;
-        let mut color = lerp_rgb(start_col, end_col, t);
-        let dist = (t - pulse_pos).abs();
-        if !reduced_motion && dist < 0.08 {
-            let boost = 1.0 - (dist / 0.08);
-            color = lerp_rgb(color, Color::Rgb(255, 255, 255), boost * 0.55);
+            let style = if c_bits != 0 {
+                let mut color = base_curve;
+                let dist = (t_x - pulse_pos).abs();
+                if !reduced_motion
+                    && !palette.no_color
+                    && matches!(palette.primary, Color::Rgb(..))
+                    && dist < 0.08
+                {
+                    let boost = 1.0 - (dist / 0.08);
+                    color = lerp_rgb(color, Color::Rgb(255, 255, 255), boost * 0.55);
+                }
+                Style::default().fg(color).add_modifier(Modifier::BOLD)
+            } else if g_bits != 0 {
+                let ghost_col = if palette.no_color || !matches!(palette.accent, Color::Rgb(..)) {
+                    palette.accent
+                } else {
+                    lerp_rgb(panel_bg, palette.accent, 0.65)
+                };
+                Style::default().fg(ghost_col)
+            } else {
+                let y_fade = 0.50 + 0.36 * (cy as f32 / h.max(1) as f32);
+                let fill_col = if palette.no_color || !matches!(base_curve, Color::Rgb(..)) {
+                    palette.text_dim
+                } else {
+                    lerp_rgb(base_curve, panel_bg, y_fade)
+                };
+                Style::default().fg(fill_col)
+            };
+
+            if let Some(cell) = buf.cell_mut((area.x + cx as u16, area.y + cy as u16)) {
+                cell.set_char(ch).set_style(style);
+            }
         }
-
-        draw_thick_line(
-            buf,
-            x0.round().max(0.0) as u16,
-            y0.round().max(0.0) as u16,
-            x1.round().max(0.0) as u16,
-            y1.round().max(0.0) as u16,
-            color,
-            area,
-        );
     }
 }
 
@@ -2229,76 +2586,11 @@ fn catmull_rom(
     (x, y)
 }
 
-fn draw_thick_line(
-    buf: &mut Buffer,
-    x0: u16,
-    y0: u16,
-    x1: u16,
-    y1: u16,
-    color: Color,
-    area: &Rect,
-) {
-    let dx = (x1 as i32 - x0 as i32).abs();
-    let dy = (y1 as i32 - y0 as i32).abs();
-    let sx = if x0 < x1 { 1i32 } else { -1i32 };
-    let sy = if y0 < y1 { 1i32 } else { -1i32 };
-    let mut err = dx - dy;
-    let mut x = x0 as i32;
-    let mut y = y0 as i32;
-
-    let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-
-    loop {
-        if x >= area.x as i32
-            && y >= area.y as i32
-            && x < area.right() as i32
-            && y < area.bottom() as i32
-        {
-            let ch = if dx == 0 {
-                '┃'
-            } else if dy == 0 {
-                '━'
-            } else {
-                let local_dx = (x1 as i32 - x).abs();
-                let local_dy = (y1 as i32 - y).abs();
-                if local_dx > local_dy * 2 {
-                    '━'
-                } else if local_dy > local_dx * 2 {
-                    '┃'
-                } else if (sx > 0 && sy > 0) || (sx < 0 && sy < 0) {
-                    '╲'
-                } else {
-                    '╱'
-                }
-            };
-
-            if let Some(cell) = buf.cell_mut((x as u16, y as u16)) {
-                cell.set_char(ch).set_style(style);
-            }
-        }
-
-        if x == x1 as i32 && y == y1 as i32 {
-            break;
-        }
-
-        let e2 = 2 * err;
-        if e2 > -dy {
-            err -= dy;
-            x += sx;
-        }
-        if e2 < dx {
-            err += dx;
-            y += sy;
-        }
-    }
-}
-
-// =============================================================================
 // StatusBar + Animated Toast Banner
 // =============================================================================
 
 pub struct StatusBar<'a> {
-    connected: bool,
+    backend: HardwareBackend,
     ambient_mode: AmbientMode,
     palette: &'a ThemePalette,
     icons: IconSet,
@@ -2306,6 +2598,10 @@ pub struct StatusBar<'a> {
     active_font: &'a str,
     active_font_size: f32,
     density: UiDensity,
+    theme_name: Option<&'a str>,
+    perf_label: Option<&'a str>,
+    zoomed: bool,
+    zen_mode: bool,
     phase_secs: f32,
     reduced_motion: bool,
 }
@@ -2313,7 +2609,11 @@ pub struct StatusBar<'a> {
 impl<'a> StatusBar<'a> {
     pub fn new(connected: bool, ambient_mode: AmbientMode, palette: &'a ThemePalette) -> Self {
         Self {
-            connected,
+            backend: if connected {
+                HardwareBackend::AsusDbus
+            } else {
+                HardwareBackend::Offline
+            },
             ambient_mode,
             palette,
             icons: IconSet::nerd(),
@@ -2321,9 +2621,38 @@ impl<'a> StatusBar<'a> {
             active_font: "Nerd Font",
             active_font_size: 12.0,
             density: UiDensity::Spacious,
+            theme_name: None,
+            perf_label: None,
+            zoomed: false,
+            zen_mode: false,
             phase_secs: 0.0,
             reduced_motion: false,
         }
+    }
+
+    pub fn backend(mut self, backend: HardwareBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub fn theme_name(mut self, theme_name: &'a str) -> Self {
+        self.theme_name = Some(theme_name);
+        self
+    }
+
+    pub fn perf_label(mut self, perf_label: Option<&'a str>) -> Self {
+        self.perf_label = perf_label;
+        self
+    }
+
+    pub fn zoomed(mut self, zoomed: bool) -> Self {
+        self.zoomed = zoomed;
+        self
+    }
+
+    pub fn zen_mode(mut self, zen_mode: bool) -> Self {
+        self.zen_mode = zen_mode;
+        self
     }
 
     pub fn icons(mut self, icons: IconSet) -> Self {
@@ -2360,16 +2689,27 @@ impl Widget for StatusBar<'_> {
 
         buf.set_style(area, Style::default().bg(self.palette.surface));
 
-        let conn_col = if self.connected {
-            self.palette.success
-        } else {
-            self.palette.danger
-        };
-
-        let conn_txt = if self.connected {
-            format!(" {} asusd ", self.icons.active_dot)
-        } else {
-            format!(" {} offline ", self.icons.inactive_dot)
+        let (conn_col, conn_txt) = match self.backend {
+            HardwareBackend::AsusDbus => (
+                self.palette.success,
+                format!(" {} {} ", self.icons.active_dot, self.backend.badge_label()),
+            ),
+            HardwareBackend::GenericLinux => (
+                self.palette.primary,
+                format!(" {} {} ", self.icons.active_dot, self.backend.badge_label()),
+            ),
+            HardwareBackend::Demo => (
+                self.palette.accent,
+                format!(" {} {} ", self.icons.fx, self.backend.badge_label()),
+            ),
+            HardwareBackend::Offline => (
+                self.palette.danger,
+                format!(
+                    " {} {} ",
+                    self.icons.inactive_dot,
+                    self.backend.badge_label()
+                ),
+            ),
         };
 
         let font_label = format!(
@@ -2378,6 +2718,9 @@ impl Widget for StatusBar<'_> {
             truncate_chars(self.active_font, 14),
             format_pt_size(self.active_font_size)
         );
+        let shown_theme = self
+            .theme_name
+            .unwrap_or_else(|| self.palette.preset.name());
 
         let mut left_spans = vec![
             Span::styled(conn_txt, self.palette.badge_style(conn_col)),
@@ -2387,7 +2730,7 @@ impl Widget for StatusBar<'_> {
         if area.width >= 76 {
             left_spans.push(Span::styled("│", self.palette.divider_style()));
             left_spans.push(Span::styled(
-                format!(" {} {} ", self.icons.active_dot, self.palette.preset.name()),
+                format!(" {} {} ", self.icons.active_dot, shown_theme),
                 Style::default().fg(self.palette.accent),
             ));
         }
@@ -2398,6 +2741,10 @@ impl Widget for StatusBar<'_> {
                 Style::default().fg(self.palette.secondary),
             ));
         }
+        if self.palette.transparent && !self.palette.no_color && area.width >= 60 {
+            left_spans.push(Span::styled("│", self.palette.divider_style()));
+            left_spans.push(Span::styled(" TRN ", self.palette.muted_badge_style()));
+        }
         if self.density == UiDensity::Compact && area.width >= 60 {
             left_spans.push(Span::styled("│", self.palette.divider_style()));
             left_spans.push(Span::styled(" CMP ", self.palette.muted_badge_style()));
@@ -2405,6 +2752,29 @@ impl Widget for StatusBar<'_> {
         if self.reduced_motion && area.width >= 60 {
             left_spans.push(Span::styled("│", self.palette.divider_style()));
             left_spans.push(Span::styled(" RM ", self.palette.muted_badge_style()));
+        }
+        if self.zoomed && area.width >= 50 {
+            left_spans.push(Span::styled("│", self.palette.divider_style()));
+            left_spans.push(Span::styled(
+                " ZOOM ",
+                self.palette.badge_style(self.palette.accent),
+            ));
+        }
+        if self.zen_mode && area.width >= 50 {
+            left_spans.push(Span::styled("│", self.palette.divider_style()));
+            left_spans.push(Span::styled(
+                " ZEN ",
+                self.palette.badge_style(self.palette.secondary),
+            ));
+        }
+        if let Some(perf) = self.perf_label {
+            if area.width >= 82 {
+                left_spans.push(Span::styled("│", self.palette.divider_style()));
+                left_spans.push(Span::styled(
+                    format!(" {} ", perf),
+                    Style::default().fg(self.palette.primary),
+                ));
+            }
         }
         let left_line = Line::from(left_spans);
         buf.set_line(area.x, area.y, &left_line, area.width);
@@ -2425,9 +2795,9 @@ impl Widget for StatusBar<'_> {
             hint_spans(
                 &[
                     ("1-6", "tabs"),
+                    ("z/Z", "zoom/zen"),
                     ("f", "font"),
                     ("t", "theme"),
-                    ("d", "density"),
                     (":", "cmd"),
                     ("?", "help"),
                     ("q", "quit"),
@@ -2594,6 +2964,7 @@ impl Widget for HelpPopup<'_> {
             self.key_row("← / → / h / l", "Adjust slider / cycle"),
             self.key_row("Enter / Space", "Confirm / Toggle / Edit"),
             self.key_row("Mouse Click", "Focus tab, chip, row, sort"),
+            self.key_row("Mouse Drag", "Drag fan nodes & battery guard"),
             self.key_row("Scroll Wheel", "Scroll or adjust gauge"),
             Line::from(""),
             Line::from(Span::styled(
@@ -2621,20 +2992,23 @@ impl Widget for HelpPopup<'_> {
             )),
             self.key_row("f (Tabs 1-4,6)", "Open Nerd Font Studio"),
             self.key_row(": or Ctrl+P", "Open Command Palette"),
-            self.key_row("t / d", "Cycle Theme / Toggle Density"),
-            self.key_row("s / m", "Cycle Ambient FX / Motion"),
+            self.key_row("Space / !", "Which-Key Drawer / Fix Alert"),
+            self.key_row("t / T / d", "Theme / Transparent / Density"),
+            self.key_row("z / DblClick", "Zoom focused panel (Esc unzoom)"),
+            self.key_row("Z / v", "Zen HUD / Toggle Chassis View"),
+            self.key_row("s / m / X", "Ambient FX / Motion / Stress"),
             self.key_row("r", "Refresh all backends"),
             self.key_row("? / Esc", "Help / Cancel"),
             self.key_row("q / Ctrl+C", "Quit"),
             Line::from(""),
             Line::from(Span::styled(
-                "Font Studio Modal",
+                "Media, Time-Machine & Tools",
                 self.palette.highlight_style(),
             )),
-            self.key_row("Enter / i", "Apply / Install Nerd Font"),
-            self.key_row("+ / -", "Adjust terminal font size"),
-            self.key_row("t / Tab / /", "Target / Filter / Search"),
-            self.key_row("g / L / d / c", "Glyphs / Logo / Dens / Theme"),
+            self.key_row("←/→ (Tab4 P1)", "Time-Machine history scrub"),
+            self.key_row("k / K / y", "Kill culprit/socket · Copy OSC52"),
+            self.key_row("p / < / >", "Media Play/Pause & Prev/Next"),
+            self.key_row("+ / - / i", "Font Studio size / install"),
             Line::from(""),
             Line::from(Span::styled(
                 "Processes & Hardware",
@@ -2766,7 +3140,6 @@ impl Widget for CommandPalettePopup<'_> {
 
         let sel = self.selected.min(matches.len().saturating_sub(1));
         let scroll = sel.saturating_sub(max_rows.saturating_sub(1));
-        let row_hi = self.palette.row_highlight_bg();
 
         for (row_idx, cmd) in matches.iter().skip(scroll).take(max_rows).enumerate() {
             let abs_idx = scroll + row_idx;
@@ -2775,13 +3148,13 @@ impl Widget for CommandPalettePopup<'_> {
             let row_rect = Rect::new(inner.x, y, inner.width, 1);
 
             if is_sel {
-                buf.set_style(row_rect, Style::default().bg(row_hi));
+                buf.set_style(row_rect, self.palette.row_highlight_style());
             }
 
             let badge_col = match cmd.category {
                 "POWER" => self.palette.performance,
                 "BATTERY" => self.palette.success,
-                "LIGHT" => self.palette.accent,
+                "LIGHT" | "DEMO" => self.palette.accent,
                 "FONT" | "UI" => self.palette.secondary,
                 "AUDIO" | "TOOLS" => self.palette.primary,
                 "NET" | "BT" => self.palette.balanced,
@@ -2842,5 +3215,155 @@ impl Widget for Header {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let palette = ThemePalette::default();
         render_animated_header_logo(buf, area, 0.0, &palette, true);
+    }
+}
+
+/// Render the top-of-workspace Ronin Diagnostics banner when an anomaly is active.
+pub fn render_diagnostics_banner(
+    area: Rect,
+    buf: &mut Buffer,
+    alerts: &[DiagnosticAlert],
+    palette: &ThemePalette,
+    fix_rect: &mut Rect,
+    dismiss_rect: &mut Rect,
+) {
+    *fix_rect = Rect::ZERO;
+    *dismiss_rect = Rect::ZERO;
+    let Some(alert) = alerts.first() else {
+        return;
+    };
+    if area.width < 28 || area.height == 0 {
+        return;
+    }
+
+    buf.set_style(area, Style::default().bg(palette.surface_elevated));
+    let sev_col = match alert.severity {
+        AlertSeverity::Critical => palette.danger,
+        AlertSeverity::Warning => palette.warning,
+        AlertSeverity::Info => palette.primary,
+    };
+
+    let fix_txt = format!(" ! {} ", alert.fix_label);
+    let dis_txt = " x ";
+    let fix_w = fix_txt.chars().count() as u16;
+    let dis_w = dis_txt.chars().count() as u16;
+    let mut right_edge = area.right();
+
+    if area.width > dis_w + 16 {
+        let dx = right_edge.saturating_sub(dis_w);
+        buf.set_string(dx, area.y, dis_txt, palette.muted_badge_style());
+        *dismiss_rect = Rect::new(dx, area.y, dis_w, 1);
+        right_edge = dx.saturating_sub(1);
+    }
+    if right_edge > area.x + fix_w + 16 {
+        let fx = right_edge.saturating_sub(fix_w);
+        buf.set_string(fx, area.y, &fix_txt, palette.badge_style(sev_col));
+        *fix_rect = Rect::new(fx, area.y, fix_w, 1);
+        right_edge = fx.saturating_sub(1);
+    }
+
+    let badge = format!(" RONIN {} ", alert.severity.label());
+    let extra = if alerts.len() > 1 {
+        format!(" (+{})", alerts.len() - 1)
+    } else {
+        String::new()
+    };
+    let msg_max = right_edge
+        .saturating_sub(area.x + badge.chars().count() as u16 + extra.chars().count() as u16 + 2)
+        as usize;
+    let msg = truncate_chars(&alert.title, msg_max);
+    let line = Line::from(vec![
+        Span::styled(badge, palette.badge_style(sev_col)),
+        Span::raw(" "),
+        Span::styled(msg, palette.text_style().add_modifier(Modifier::BOLD)),
+        Span::styled(extra, palette.dim_style()),
+    ]);
+    buf.set_line(area.x, area.y, &line, right_edge.saturating_sub(area.x));
+}
+
+/// Compact Vim/helix-style `Space` leader drawer overlay pinned near the bottom edge.
+pub struct WhichKeyPopup<'a> {
+    pub palette: &'a ThemePalette,
+    pub icons: &'a IconSet,
+    pub has_alert: bool,
+}
+
+impl Widget for WhichKeyPopup<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width < 36 || area.height < 6 {
+            return;
+        }
+        Clear.render(area, buf);
+        buf.set_style(area, Style::default().bg(self.palette.surface_elevated));
+
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" {} Leader Chords [Space] ", self.icons.palette),
+                self.palette.title_style(),
+            ))
+            .title_bottom(
+                hint_spans(&[("Key", "Run"), ("Esc/Space", "Close")], self.palette).right_aligned(),
+            )
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.palette.accent))
+            .style(Style::default().bg(self.palette.surface_elevated));
+
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.width < 20 || inner.height < 3 {
+            return;
+        }
+
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Percentage(33),
+                Constraint::Percentage(33),
+            ])
+            .split(inner);
+
+        let item = |k: &'static str, desc: &'static str| -> Line<'static> {
+            Line::from(vec![
+                Span::styled(format!(" {} ", k), self.palette.keycap_style()),
+                Span::styled(format!(" {}", desc), self.palette.text_style()),
+            ])
+        };
+
+        let c0 = [
+            item("q", "Quiet profile"),
+            item("b", "Balanced profile"),
+            item("p", "Performance"),
+            item(
+                "!",
+                if self.has_alert {
+                    "Fix active alert"
+                } else {
+                    "Check diagnostics"
+                },
+            ),
+        ];
+        let c1 = [
+            item("a", "Cycle Aura link"),
+            item("c", "Thermal Chassis"),
+            item("z", "Zoom panel"),
+            item("Z", "Zen Mini-HUD"),
+        ];
+        let c2 = [
+            item("e", "Export Markdown"),
+            item("j", "Export JSON"),
+            item("y", "Copy status OSC52"),
+            item("f", "Nerd Font Studio"),
+        ];
+
+        for (col_area, lines) in [(cols[0], &c0), (cols[1], &c1), (cols[2], &c2)] {
+            for (r, line) in lines.iter().enumerate() {
+                let y = col_area.y + r as u16;
+                if y < col_area.bottom() {
+                    buf.set_line(col_area.x, y, line, col_area.width);
+                }
+            }
+        }
     }
 }

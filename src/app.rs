@@ -7,9 +7,19 @@ use ratatui::{
     widgets::Widget,
 };
 
+use crate::audio_fft::{AudioFftHandle, MprisCommand, MprisState, SpectrumState, SPECTRUM_BANDS};
+use crate::cli::LaunchOverrides;
 use crate::cli_tools::{CliToolsHandle, ToolIntent, ToolUpdate, ToolsState};
 use crate::config::{load_config, save_config, HachiConfig};
-use crate::daemon::{DaemonHandle, FanPreset, HardwareState, HardwareUpdate, PowerProfile};
+use crate::daemon::{
+    format_rgb_hex, thermal_rgb_for_temp, AuraLinkMode, DaemonHandle, FanPoint, FanPreset,
+    HardwareBackend, HardwareState, HardwareUpdate, PowerProfile,
+};
+use crate::demo::DemoSim;
+use crate::diagnostics::{
+    build_diagnostic_json, build_diagnostic_markdown, evaluate_diagnostics, format_osc52_copy,
+    write_diagnostic_snapshot, DiagnosticAlert,
+};
 use crate::fonts::{
     build_font_entries, format_pt_size, FontIntent, FontUpdate, FontsHandle, FontsState,
     InstallJobState,
@@ -22,7 +32,7 @@ use crate::telemetry::{TelemetryHandle, TelemetryHistory, TelemetrySnapshot};
 use crate::toolbox::{ToolboxHandle, ToolboxIntent, ToolboxState, ToolboxUpdate};
 use crate::ui::animation::SpringValue;
 use crate::ui::font_modal::filter_font_entries;
-use crate::ui::theme::{ThemePalette, ThemePreset};
+use crate::ui::theme::{load_custom_themes, CustomTheme, ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
 use crate::ui::views_media_net::{render_media_net_view, MediaNetViewProps};
 use crate::ui::views_processes::{
@@ -31,13 +41,13 @@ use crate::ui::views_processes::{
 use crate::ui::views_system::{render_system_view, SystemViewProps, SYSTEM_ACTIONS};
 use crate::ui::views_toolbox::{render_toolbox_view, ToolboxViewProps};
 use crate::ui::widgets::{
-    filter_commands, render_toast_banner, ActiveTab, BatteryKatana, CommandPalettePopup,
-    FanCurveGraph, FanCurveTarget, HeaderBar, HelpPopup, LayoutHitboxes, PowerProfileSelector,
-    StatusBar, ToastView, TAB_COUNT,
+    filter_commands, render_diagnostics_banner, render_toast_banner, ActiveTab, BatteryKatana,
+    CommandPalettePopup, FanCurveGraph, FanCurveTarget, HeaderBar, HelpPopup, LayoutHitboxes,
+    PowerProfileSelector, StatusBar, ToastView, WhichKeyPopup, TAB_COUNT,
 };
 use crate::ui::{
-    AmbientEngine, AmbientMode, EffectManager, FontFilterTab, FontModalState, FontStudioPopup,
-    GlyphMode, HeaderLogoStyle, IconSet, UiDensity,
+    AmbientEngine, AmbientMode, ChassisBlueprint, ChassisNode, EffectManager, FontFilterTab,
+    FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet, UiDensity,
 };
 
 /// Legacy focus enum kept for compatibility
@@ -54,6 +64,17 @@ pub enum EditMode {
     None,
     Battery,
     FanCurve { point_index: usize },
+}
+
+/// Active mouse drag interaction target
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DragTarget {
+    #[default]
+    None,
+    FanNode {
+        index: usize,
+    },
+    BatteryGuard,
 }
 
 /// Command palette state
@@ -77,6 +98,8 @@ pub struct UiSprings {
     pub cpu_temp: SpringValue,
     pub cpu_freq: SpringValue,
     pub fan_rpm: SpringValue,
+    pub per_core_pct: Vec<SpringValue>,
+    pub per_core_peaks: Vec<f32>,
 }
 
 impl Default for UiSprings {
@@ -93,6 +116,8 @@ impl Default for UiSprings {
             cpu_temp: SpringValue::standard(45.0),
             cpu_freq: SpringValue::standard(1500.0),
             fan_rpm: SpringValue::standard(0.0),
+            per_core_pct: Vec::new(),
+            per_core_peaks: Vec::new(),
         }
     }
 }
@@ -110,6 +135,31 @@ impl UiSprings {
         self.cpu_temp.update_or_snap(dt, reduced_motion);
         self.cpu_freq.update_or_snap(dt, reduced_motion);
         self.fan_rpm.update_or_snap(dt, reduced_motion);
+        for (i, spring) in self.per_core_pct.iter_mut().enumerate() {
+            spring.update_or_snap(dt, reduced_motion);
+            if let Some(peak) = self.per_core_peaks.get_mut(i) {
+                if reduced_motion {
+                    *peak = spring.value();
+                } else {
+                    *peak = (*peak - dt * 14.0).max(spring.value());
+                }
+            }
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !(self.battery_charge.is_settled()
+            && self.battery_limit.is_settled()
+            && self.display_brightness.is_settled()
+            && self.kbd_brightness.is_settled()
+            && self.audio_sink_vol.is_settled()
+            && self.audio_source_vol.is_settled()
+            && self.cpu_pct.is_settled()
+            && self.mem_pct.is_settled()
+            && self.cpu_temp.is_settled()
+            && self.cpu_freq.is_settled()
+            && self.fan_rpm.is_settled()
+            && self.per_core_pct.iter().all(|s| s.is_settled()))
     }
 }
 
@@ -250,6 +300,7 @@ pub struct App {
     processes: ProcessHandle,
     toolbox_handle: ToolboxHandle,
     fonts_handle: FontsHandle,
+    audio_fft: AudioFftHandle,
 
     pub state: HardwareState,
     pub telemetry: TelemetrySnapshot,
@@ -258,6 +309,12 @@ pub struct App {
     pub proc_tab: ProcessTabState,
     pub toolbox: ToolboxState,
     pub fonts: FontsState,
+    pub spectrum: SpectrumState,
+    pub mpris: MprisState,
+    latest_fft_bands: [f32; SPECTRUM_BANDS],
+    latest_fft_live: bool,
+    demo_track_idx: usize,
+    demo_mpris_accum: f32,
 
     pub active_tab: ActiveTab,
     pub panel_focus: [usize; TAB_COUNT],
@@ -289,6 +346,13 @@ pub struct App {
     pub ambient: Option<AmbientEngine>,
     initial_ambient: AmbientMode,
     pub theme: ThemePalette,
+    pub custom_themes: Vec<CustomTheme>,
+    pub active_custom_theme: Option<usize>,
+    pub transparent: bool,
+    pub no_color: bool,
+    pub show_perf_hud: bool,
+    pub last_frame_ms: f32,
+    pub demo: Option<DemoSim>,
     pub glyph_mode: GlyphMode,
     pub header_style: HeaderLogoStyle,
     pub density: UiDensity,
@@ -299,8 +363,24 @@ pub struct App {
     pub springs: UiSprings,
     pub phase_secs: f32,
     pub rotor_angle: f32,
+    telemetry_pulse_age: f32,
+    last_telemetry_seq: u64,
     boot_animated: bool,
-    hitboxes: LayoutHitboxes,
+    pub hardware_show_chassis: bool,
+    pub overview_show_chassis: bool,
+    pub chassis_node: ChassisNode,
+    pub zoomed_panel: Option<usize>,
+    pub zen_mode: bool,
+    pub drag_target: DragTarget,
+    last_click: Option<(Instant, ActiveTab, usize)>,
+    pub diag_dismissed: bool,
+    pub which_key_open: bool,
+    pub scrub_offset: Option<usize>,
+    aura_color_idx: usize,
+    thermal_aura_accum: f32,
+    last_thermal_rgb: (u8, u8, u8),
+    pending_terminal_osc: Vec<String>,
+    pub(crate) hitboxes: LayoutHitboxes,
 }
 
 impl App {
@@ -311,18 +391,94 @@ impl App {
         processes: ProcessHandle,
         toolbox_handle: ToolboxHandle,
         fonts_handle: FontsHandle,
+        audio_fft: AudioFftHandle,
     ) -> Self {
-        let cfg = load_config();
-        Self::with_config(
+        Self::new_with_overrides(
             daemon,
             telemetry_handle,
             cli_tools,
             processes,
             toolbox_handle,
             fonts_handle,
-            cfg,
-            true,
+            audio_fft,
+            LaunchOverrides::default(),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_overrides(
+        daemon: DaemonHandle,
+        telemetry_handle: TelemetryHandle,
+        cli_tools: CliToolsHandle,
+        processes: ProcessHandle,
+        toolbox_handle: ToolboxHandle,
+        fonts_handle: FontsHandle,
+        audio_fft: AudioFftHandle,
+        overrides: LaunchOverrides,
+    ) -> Self {
+        let cfg = load_config();
+        let mut app = Self::with_config(
+            daemon,
+            telemetry_handle,
+            cli_tools,
+            processes,
+            toolbox_handle,
+            fonts_handle,
+            audio_fft,
+            cfg.clone(),
+            true,
+        );
+        app.apply_config_and_overrides(&cfg, &overrides);
+        app
+    }
+
+    /// Create an isolated interactive `--demo` sandbox with live simulated hardware & telemetry.
+    pub fn new_demo(cfg: HachiConfig, overrides: LaunchOverrides) -> Self {
+        let mut app = Self::with_config(
+            DaemonHandle::detached(),
+            TelemetryHandle::detached(),
+            CliToolsHandle::detached(),
+            ProcessHandle::detached(),
+            ToolboxHandle::detached(),
+            FontsHandle::detached(),
+            AudioFftHandle::detached(),
+            cfg.clone(),
+            false,
+        );
+        app.fonts.entries = build_font_entries(
+            &[
+                "JetBrainsMono Nerd Font".into(),
+                "MesloLGS NF".into(),
+                "CaskaydiaCove Nerd Font".into(),
+            ],
+            &[
+                "JetBrainsMono Nerd Font".into(),
+                "MesloLGS NF".into(),
+                "CaskaydiaCove Nerd Font".into(),
+            ],
+        );
+        app.fonts.active_family = "JetBrainsMono Nerd Font".into();
+        app.fonts.active_size = 12.0;
+        app.fonts.has_fc_list = true;
+        DemoSim::seed_app(
+            &mut app.state,
+            &mut app.telemetry,
+            &mut app.history,
+            &mut app.tools,
+            &mut app.proc_tab.snapshot,
+            &mut app.toolbox,
+        );
+        app.proc_tab.mark_snapshot_changed();
+        app.proc_tab.sync_selection();
+        app.selected_profile = profile_to_idx(app.state.power_profile);
+        app.mpris = DemoSim::seed_mpris();
+        app.spectrum.step_demo(0.5, 0.72, false, 0.016, false);
+        app.demo = Some(DemoSim::new());
+        app.sync_springs();
+        app.apply_config_and_overrides(&cfg, &overrides);
+        app.init_ambient(120, 40);
+        app.set_toast("DEMO sandbox active — press [X] for thermal spike", false);
+        app
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -333,6 +489,7 @@ impl App {
         processes: ProcessHandle,
         toolbox_handle: ToolboxHandle,
         fonts_handle: FontsHandle,
+        audio_fft: AudioFftHandle,
         cfg: HachiConfig,
         persist_config: bool,
     ) -> Self {
@@ -347,6 +504,7 @@ impl App {
             processes,
             toolbox_handle,
             fonts_handle,
+            audio_fft,
             state: HardwareState::default(),
             telemetry: TelemetrySnapshot::default(),
             history: TelemetryHistory::new(),
@@ -354,6 +512,12 @@ impl App {
             proc_tab: ProcessTabState::default(),
             toolbox: ToolboxState::default(),
             fonts,
+            spectrum: SpectrumState::default(),
+            mpris: MprisState::default(),
+            latest_fft_bands: [0.0; SPECTRUM_BANDS],
+            latest_fft_live: false,
+            demo_track_idx: 0,
+            demo_mpris_accum: 0.0,
             active_tab: ActiveTab::Overview,
             panel_focus: [0; TAB_COUNT],
             selected_profile: 1,
@@ -379,7 +543,14 @@ impl App {
             effects: EffectManager::new(),
             ambient: None,
             initial_ambient: cfg.ambient,
-            theme: ThemePalette::from_preset(cfg.theme),
+            theme: ThemePalette::from_preset(cfg.theme).with_transparent(cfg.transparent),
+            custom_themes: Vec::new(),
+            active_custom_theme: None,
+            transparent: cfg.transparent,
+            no_color: false,
+            show_perf_hud: false,
+            last_frame_ms: 0.0,
+            demo: None,
             glyph_mode: cfg.glyph_mode,
             header_style: cfg.header_style,
             density: cfg.density,
@@ -389,9 +560,121 @@ impl App {
             springs: UiSprings::default(),
             phase_secs: 0.0,
             rotor_angle: 0.0,
+            telemetry_pulse_age: 10.0,
+            last_telemetry_seq: 0,
             boot_animated: false,
+            hardware_show_chassis: true,
+            overview_show_chassis: false,
+            chassis_node: ChassisNode::Cpu,
+            zoomed_panel: None,
+            zen_mode: false,
+            drag_target: DragTarget::None,
+            last_click: None,
+            diag_dismissed: false,
+            which_key_open: false,
+            scrub_offset: None,
+            aura_color_idx: 0,
+            thermal_aura_accum: 0.0,
+            last_thermal_rgb: (0, 0, 0),
+            pending_terminal_osc: Vec::new(),
             hitboxes: LayoutHitboxes::default(),
         }
+    }
+
+    fn apply_config_and_overrides(&mut self, cfg: &HachiConfig, ov: &LaunchOverrides) {
+        self.custom_themes = load_custom_themes();
+        if let Some(ref key) = cfg.custom_theme {
+            if let Some(idx) = self.find_custom_theme_idx(key) {
+                self.active_custom_theme = Some(idx);
+            }
+        }
+        self.transparent = cfg.transparent;
+
+        if let Some(tab) = ov.tab {
+            self.active_tab = tab;
+        }
+        if let Some(ref theme_arg) = ov.theme {
+            let _ = self.apply_theme_by_key(theme_arg);
+        }
+        if let Some(trn) = ov.transparent {
+            self.transparent = trn;
+        }
+        if ov.no_fx {
+            self.initial_ambient = AmbientMode::Off;
+            if let Some(ref mut amb) = self.ambient {
+                amb.set_mode(AmbientMode::Off);
+            }
+        }
+        if ov.reduced_motion {
+            self.reduced_motion = true;
+        }
+        if let Some(dens) = ov.density {
+            self.density = dens;
+        }
+        if ov.no_color {
+            self.no_color = true;
+        }
+        if ov.perf_hud {
+            self.show_perf_hud = true;
+        }
+        self.rebuild_theme_palette();
+        self.processes
+            .set_active(self.active_tab == ActiveTab::Processes);
+        self.toolbox_handle
+            .set_active(self.active_tab == ActiveTab::Toolbox);
+        self.audio_fft
+            .set_active(self.active_tab == ActiveTab::MediaNet);
+    }
+
+    fn find_custom_theme_idx(&self, raw_key: &str) -> Option<usize> {
+        let key = raw_key
+            .trim()
+            .strip_prefix("custom:")
+            .or_else(|| raw_key.trim().strip_prefix("CUSTOM:"))
+            .unwrap_or(raw_key.trim())
+            .to_ascii_lowercase();
+        self.custom_themes.iter().position(|t| t.key == key)
+    }
+
+    pub fn active_theme_name(&self) -> &str {
+        if let Some(idx) = self.active_custom_theme {
+            if let Some(t) = self.custom_themes.get(idx) {
+                return &t.name;
+            }
+        }
+        self.theme.preset.name()
+    }
+
+    pub fn rebuild_theme_palette(&mut self) {
+        let base = if let Some(idx) = self.active_custom_theme {
+            self.custom_themes
+                .get(idx)
+                .map(|t| t.palette)
+                .unwrap_or_else(|| ThemePalette::from_preset(self.theme.preset))
+        } else {
+            ThemePalette::from_preset(self.theme.preset)
+        };
+        self.theme = if self.no_color {
+            base.into_monochrome()
+        } else {
+            base.with_transparent(self.transparent)
+        };
+        self.sync_aura_with_theme();
+    }
+
+    pub fn apply_theme_by_key(&mut self, key: &str) -> bool {
+        if let Some(idx) = self.find_custom_theme_idx(key) {
+            self.active_custom_theme = Some(idx);
+            self.rebuild_theme_palette();
+            return true;
+        }
+        if let Some(preset) = ThemePreset::from_key(key) {
+            self.active_custom_theme = None;
+            self.theme = ThemePalette::from_preset(preset);
+            self.rebuild_theme_palette();
+            return true;
+        }
+        false
     }
 
     /// Create an isolated `App` for deterministic rendering/unit tests without spawning actors.
@@ -404,6 +687,7 @@ impl App {
             ProcessHandle::detached(),
             ToolboxHandle::detached(),
             FontsHandle::detached(),
+            AudioFftHandle::detached(),
             HachiConfig::default(),
             false,
         );
@@ -427,6 +711,7 @@ impl App {
         app.fonts.has_curl = true;
         app.fonts.has_tar = true;
         app.state.connected = true;
+        app.state.backend = HardwareBackend::AsusDbus;
         app.state.charge_limit = 80;
         app.state.kbd_max_brightness = 3;
         app.state.display_brightness = Some(75);
@@ -461,8 +746,14 @@ impl App {
         if !self.persist_config {
             return;
         }
+        let custom_theme = self
+            .active_custom_theme
+            .and_then(|idx| self.custom_themes.get(idx))
+            .map(|t| t.key.clone());
         let cfg = HachiConfig {
             theme: self.theme.preset,
+            custom_theme,
+            transparent: self.transparent,
             ambient: self
                 .ambient
                 .as_ref()
@@ -490,8 +781,10 @@ impl App {
         });
     }
 
-    pub fn process_updates(&mut self) {
+    pub fn process_updates(&mut self) -> bool {
+        let mut changed = false;
         while let Some(update) = self.daemon.try_recv() {
+            changed = true;
             match update {
                 HardwareUpdate::StateRefresh(new_state) => {
                     self.state = new_state;
@@ -543,12 +836,16 @@ impl App {
         }
 
         if let Some(snap) = self.telemetry_handle.try_recv() {
+            changed = true;
             self.history.push_snapshot(&snap);
             self.telemetry = snap;
+            self.telemetry_pulse_age = 0.0;
+            self.last_telemetry_seq = self.history.sample_seq;
             self.sync_springs();
         }
 
         while let Some(update) = self.cli_tools.try_recv() {
+            changed = true;
             match update {
                 ToolUpdate::Availability(avail) => {
                     self.tools.available = avail;
@@ -589,6 +886,7 @@ impl App {
         }
 
         while let Some(update) = self.processes.try_recv() {
+            changed = true;
             match update {
                 ProcessUpdate::Snapshot(snap) => {
                     self.proc_tab.snapshot = *snap;
@@ -605,6 +903,7 @@ impl App {
         }
 
         while let Some(update) = self.toolbox_handle.try_recv() {
+            changed = true;
             match update {
                 ToolboxUpdate::SysInfo(info) => {
                     self.toolbox.sysinfo = info;
@@ -647,6 +946,7 @@ impl App {
         }
 
         while let Some(update) = self.fonts_handle.try_recv() {
+            changed = true;
             match update {
                 FontUpdate::StateRefreshed(mut new_state) => {
                     let prev_target = self.fonts.target;
@@ -707,11 +1007,22 @@ impl App {
             }
         }
 
+        while let Some(snap) = self.audio_fft.try_recv() {
+            changed = true;
+            self.latest_fft_bands = snap.bands;
+            self.latest_fft_live = snap.capture_live;
+            if self.demo.is_none() {
+                self.mpris = snap.mpris;
+            }
+        }
+
         if let Some(ref t) = self.toast {
             if t.created_at.elapsed().as_secs_f32() > TOAST_LIFETIME_SECS {
                 self.toast = None;
+                changed = true;
             }
         }
+        changed
     }
 
     fn sync_process_detail_springs(&mut self) {
@@ -781,6 +1092,20 @@ impl App {
             .fan_rpm
             .set_target(self.telemetry.primary_fan_rpm as f32);
 
+        let core_n = self.telemetry.per_core_pct.len().min(24);
+        if core_n < self.springs.per_core_pct.len() {
+            self.springs.per_core_pct.truncate(core_n);
+            self.springs.per_core_peaks.truncate(core_n);
+        }
+        for (i, &pct) in self.telemetry.per_core_pct.iter().take(core_n).enumerate() {
+            if i < self.springs.per_core_pct.len() {
+                self.springs.per_core_pct[i].set_target(pct);
+            } else {
+                self.springs.per_core_pct.push(SpringValue::standard(pct));
+                self.springs.per_core_peaks.push(pct);
+            }
+        }
+
         if let Some(ref mut amb) = self.ambient {
             let heat = ((self.telemetry.cpu_temp_c.unwrap_or(45.0) - 38.0) / 52.0).clamp(0.0, 1.0);
             amb.set_thermal_heat(heat);
@@ -790,7 +1115,62 @@ impl App {
     pub fn tick(&mut self, delta: Duration) {
         let dt = delta.as_secs_f32().clamp(0.0, 0.05);
         self.phase_secs += dt;
+        self.telemetry_pulse_age = (self.telemetry_pulse_age + dt).min(10.0);
+
+        if let Some(ref mut demo) = self.demo {
+            if demo.step(
+                dt,
+                &self.state,
+                &mut self.telemetry,
+                &mut self.history,
+                &mut self.proc_tab.snapshot,
+            ) {
+                if self.history.sample_seq != self.last_telemetry_seq {
+                    self.last_telemetry_seq = self.history.sample_seq;
+                    self.telemetry_pulse_age = 0.0;
+                }
+                if !self.proc_tab.paused {
+                    self.proc_tab.mark_snapshot_changed();
+                    self.proc_tab.sync_selection();
+                    self.sync_process_detail_springs();
+                }
+                self.sync_springs();
+            }
+        }
+
         self.springs.update_all(dt, self.reduced_motion);
+        if self.demo.is_some() {
+            self.spectrum.step_demo(
+                self.phase_secs,
+                self.tools.audio.sink_volume as f32 / 100.0,
+                self.tools.audio.sink_muted,
+                dt,
+                self.reduced_motion,
+            );
+            if self.mpris.active && self.mpris.status == "Playing" {
+                self.demo_mpris_accum += dt;
+                while self.demo_mpris_accum >= 1.0 {
+                    self.demo_mpris_accum -= 1.0;
+                    self.mpris.position_secs += 1;
+                    if self.mpris.position_secs >= self.mpris.length_secs.max(1) {
+                        let tracks = DemoSim::demo_tracks();
+                        self.demo_track_idx = (self.demo_track_idx + 1) % tracks.len();
+                        let (title, artist, len) = tracks[self.demo_track_idx];
+                        self.mpris.title = title.into();
+                        self.mpris.artist = artist.into();
+                        self.mpris.length_secs = len;
+                        self.mpris.position_secs = 0;
+                    }
+                }
+            }
+        } else if self.active_tab == ActiveTab::MediaNet {
+            self.spectrum.update_from_target(
+                &self.latest_fft_bands,
+                dt,
+                self.reduced_motion,
+                self.latest_fft_live,
+            );
+        }
         self.proc_tab
             .detail_cpu_spring
             .update_or_snap(dt, self.reduced_motion);
@@ -806,11 +1186,85 @@ impl App {
         };
         self.rotor_angle += dt * spin_rate;
 
-        if !self.reduced_motion {
+        if !self.reduced_motion && !self.no_color {
             if let Some(ref mut amb) = self.ambient {
                 amb.update(delta);
             }
         }
+
+        if self.state.aura.supported && self.state.aura.link_mode == AuraLinkMode::ThermalAura {
+            self.thermal_aura_accum += dt;
+            if self.thermal_aura_accum >= 1.5 {
+                self.thermal_aura_accum = 0.0;
+                let rgb = thermal_rgb_for_temp(self.telemetry.cpu_temp_c.unwrap_or(50.0));
+                if rgb != self.last_thermal_rgb {
+                    self.last_thermal_rgb = rgb;
+                    self.state.aura.color1 = rgb;
+                    self.apply_aura_hardware();
+                }
+            }
+        }
+    }
+
+    pub fn pacing_mode(&self) -> (&'static str, Duration) {
+        let ambient_active = !self.reduced_motion
+            && !self.no_color
+            && self
+                .ambient
+                .as_ref()
+                .is_some_and(|a| a.mode() != AmbientMode::Off);
+        let springs_active = self.springs.is_active()
+            || !self.proc_tab.detail_cpu_spring.is_settled()
+            || !self.proc_tab.detail_mem_spring.is_settled();
+        let media_fft_active = self.active_tab == ActiveTab::MediaNet
+            && (self.latest_fft_live || self.spectrum.active_signal);
+        let system_scope_active = self.active_tab == ActiveTab::System && !self.no_color;
+        let dragging = self.drag_target != DragTarget::None;
+        let high_rate = !self.reduced_motion
+            && (ambient_active
+                || (self.effects.has_active_effects() && !self.no_color)
+                || springs_active
+                || self.demo.is_some()
+                || self.toast.is_some()
+                || media_fft_active
+                || system_scope_active
+                || dragging);
+
+        if self.reduced_motion
+            && (!self.effects.has_active_effects() || self.no_color)
+            && !springs_active
+            && self.demo.is_none()
+            && self.toast.is_none()
+            && !media_fft_active
+            && !dragging
+        {
+            ("IDLE", Duration::from_millis(500))
+        } else if high_rate {
+            ("60Hz", Duration::from_micros(16_667))
+        } else {
+            ("10Hz", Duration::from_millis(100))
+        }
+    }
+
+    pub fn target_frame_interval(&self) -> Duration {
+        self.pacing_mode().1
+    }
+
+    pub fn record_frame_time(&mut self, elapsed: Duration) {
+        let ms = elapsed.as_secs_f32() * 1000.0;
+        self.last_frame_ms = if self.last_frame_ms <= 0.0 {
+            ms
+        } else {
+            self.last_frame_ms * 0.8 + ms * 0.2
+        };
+    }
+
+    pub fn perf_hud_text(&self) -> Option<String> {
+        if !self.show_perf_hud {
+            return None;
+        }
+        let (label, _) = self.pacing_mode();
+        Some(format!("{} {:.1}ms", label, self.last_frame_ms))
     }
 
     pub fn resize(&mut self, width: u16, height: u16) {
@@ -826,6 +1280,7 @@ impl App {
         self.processes.shutdown();
         self.toolbox_handle.shutdown();
         self.fonts_handle.shutdown();
+        self.audio_fft.shutdown();
     }
 
     // =========================================================================
@@ -874,18 +1329,32 @@ impl App {
             }
         }
 
+        if self.which_key_open {
+            self.handle_which_key(key);
+            return;
+        }
+
         // Global shortcuts when not in active edit mode
         match key.code {
             KeyCode::Esc => {
+                self.drag_target = DragTarget::None;
                 if self.show_help {
                     self.show_help = false;
                 } else if self.edit_mode != EditMode::None {
                     self.edit_mode = EditMode::None;
+                } else if self.scrub_offset.is_some() {
+                    self.scrub_offset = None;
+                } else if self.zoomed_panel.is_some() {
+                    self.zoomed_panel = None;
                 } else if self.active_tab == ActiveTab::Processes
                     && self.proc_tab.inspected_pid.is_some()
                 {
                     self.set_inspected_process(None);
                 }
+                return;
+            }
+            KeyCode::Char('!') if self.edit_mode == EditMode::None && !self.show_help => {
+                self.trigger_top_diagnostic_fix();
                 return;
             }
             KeyCode::Char('?') if self.edit_mode == EditMode::None => {
@@ -1251,6 +1720,10 @@ impl App {
                 self.execute_command("motion_toggle");
                 return;
             }
+            KeyCode::Char('Z') => {
+                self.execute_command("zen_toggle");
+                return;
+            }
             _ => {}
         }
 
@@ -1277,12 +1750,28 @@ impl App {
                 self.execute_command("theme_cycle");
                 return;
             }
+            KeyCode::Char('T') => {
+                self.execute_command("transparent_toggle");
+                return;
+            }
+            KeyCode::Char('X') => {
+                self.execute_command("demo_stress");
+                return;
+            }
             KeyCode::Char('f') => {
                 self.open_font_studio();
                 return;
             }
             KeyCode::Char('d') => {
                 self.execute_command("density_toggle");
+                return;
+            }
+            KeyCode::Char('z') => {
+                self.execute_command("zoom_toggle");
+                return;
+            }
+            KeyCode::Char(' ') => {
+                self.which_key_open = true;
                 return;
             }
             KeyCode::Char('r') => {
@@ -1309,8 +1798,13 @@ impl App {
         }
         let going_right = next.index() > self.active_tab.index();
         self.active_tab = next;
+        self.zoomed_panel = None;
+        self.which_key_open = false;
+        self.scrub_offset = None;
+        self.drag_target = DragTarget::None;
         self.processes.set_active(next == ActiveTab::Processes);
         self.toolbox_handle.set_active(next == ActiveTab::Toolbox);
+        self.audio_fft.set_active(next == ActiveTab::MediaNet);
         self.effects
             .trigger_tab_transition(self.hitboxes.content_area, going_right, self.theme.bg);
         if let Some(ref mut amb) = self.ambient {
@@ -1343,6 +1837,9 @@ impl App {
             (cur + count - 1) % count
         };
         self.panel_focus[idx] = next;
+        if self.zoomed_panel.is_some() {
+            self.zoomed_panel = Some(next);
+        }
         if let Some(&rect) = self.hitboxes.panel_rects.get(next) {
             self.effects.trigger_focus_glint(rect, self.theme.primary);
         }
@@ -1384,22 +1881,39 @@ impl App {
                 _ => {}
             },
             2 => match key.code {
-                KeyCode::Char('c') => {
+                KeyCode::Char('v') => {
+                    self.overview_show_chassis = !self.overview_show_chassis;
+                    self.set_toast(
+                        if self.overview_show_chassis {
+                            "Thermal Blueprint view enabled"
+                        } else {
+                            "Braille Fan Curve view enabled"
+                        },
+                        false,
+                    );
+                }
+                KeyCode::Left | KeyCode::Char('h') if self.overview_show_chassis => {
+                    self.chassis_node = self.chassis_node.prev();
+                }
+                KeyCode::Right | KeyCode::Char('l') if self.overview_show_chassis => {
+                    self.chassis_node = self.chassis_node.next();
+                }
+                KeyCode::Char('c') if !self.overview_show_chassis => {
                     self.fan_target = self.fan_target.toggle();
                     self.set_toast(
                         format!("Viewing {} fan curve", self.fan_target.label()),
                         false,
                     );
                 }
-                KeyCode::Char('p') => {
+                KeyCode::Char('p') if !self.overview_show_chassis => {
                     self.apply_next_fan_preset();
                 }
-                KeyCode::Char('e') => {
+                KeyCode::Char('e') if !self.overview_show_chassis => {
                     self.state.fan_curve.enabled = !self.state.fan_curve.enabled;
                     self.daemon
                         .set_fan_curve_enabled(self.state.fan_curve.enabled);
                 }
-                KeyCode::Enter | KeyCode::Char(' ') => {
+                KeyCode::Enter | KeyCode::Char(' ') if !self.overview_show_chassis => {
                     self.edit_mode = EditMode::FanCurve { point_index: 0 };
                 }
                 _ => {}
@@ -1423,7 +1937,14 @@ impl App {
                     .set_target(self.state.charge_limit as f32);
             }
             KeyCode::Enter => {
-                self.daemon.set_charge_limit(self.state.charge_limit);
+                if self.demo.is_some() {
+                    self.set_toast(
+                        format!("Demo battery limit -> {}%", self.state.charge_limit),
+                        false,
+                    );
+                } else {
+                    self.daemon.set_charge_limit(self.state.charge_limit);
+                }
                 self.edit_mode = EditMode::None;
                 if let Some(&r) = self.hitboxes.panel_rects.get(1) {
                     self.effects.trigger_action_pulse(r, self.theme.success);
@@ -1512,43 +2033,122 @@ impl App {
         let panel = self.current_panel();
         match panel {
             0 => match key.code {
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('k') | KeyCode::Char('j') => {
-                    self.light_row = 1 - self.light_row;
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.light_row = self.light_row.saturating_sub(1);
                 }
-                KeyCode::Left | KeyCode::Char('h') => {
-                    if self.light_row == 0 {
-                        self.adjust_display_brightness(-5);
-                    } else {
-                        self.adjust_kbd_brightness(-1);
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.light_row = (self.light_row + 1).min(5);
+                }
+                KeyCode::Left | KeyCode::Char('h') => match self.light_row {
+                    0 => self.adjust_display_brightness(-5),
+                    1 => self.adjust_kbd_brightness(-1),
+                    2 => {
+                        self.state.aura.mode = self.state.aura.mode.prev();
+                        self.apply_aura_hardware();
                     }
-                }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    if self.light_row == 0 {
-                        self.adjust_display_brightness(5);
-                    } else {
-                        self.adjust_kbd_brightness(1);
+                    3 => self.adjust_armoury_spl(-5),
+                    4 => self.toggle_panel_overdrive(),
+                    5 => self.adjust_slash_brightness(-15),
+                    _ => {}
+                },
+                KeyCode::Right | KeyCode::Char('l') => match self.light_row {
+                    0 => self.adjust_display_brightness(5),
+                    1 => self.adjust_kbd_brightness(1),
+                    2 => {
+                        self.state.aura.mode = self.state.aura.mode.next();
+                        self.apply_aura_hardware();
                     }
+                    3 => self.adjust_armoury_spl(5),
+                    4 => self.toggle_mini_led(),
+                    5 => self.adjust_slash_brightness(15),
+                    _ => {}
+                },
+                KeyCode::Char('c') if self.light_row == 2 => {
+                    const PRESETS: [(u8, u8, u8); 5] = [
+                        (212, 168, 83),
+                        (105, 195, 255),
+                        (235, 95, 165),
+                        (90, 225, 145),
+                        (235, 85, 85),
+                    ];
+                    self.aura_color_idx = (self.aura_color_idx + 1) % PRESETS.len();
+                    self.state.aura.link_mode = AuraLinkMode::Manual;
+                    self.state.aura.color1 = PRESETS[self.aura_color_idx];
+                    self.apply_aura_hardware();
+                    self.set_toast(
+                        format!("Aura Color -> #{}", format_rgb_hex(self.state.aura.color1)),
+                        false,
+                    );
                 }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if self.light_row == 1 {
-                        self.execute_command("kbd_cycle");
-                    }
-                }
+                KeyCode::Enter => match self.light_row {
+                    1 => self.execute_command("kbd_cycle"),
+                    2 => self.execute_command("aura_link_cycle"),
+                    3 => self.cycle_armoury_sppt(),
+                    4 => self.toggle_panel_overdrive(),
+                    5 => self.toggle_slash_enabled(),
+                    _ => {}
+                },
                 _ => {}
             },
             1 => {
-                let len = self.tools.gpu.supported_modes.len();
-                if len > 0 {
+                let modes_len = self.tools.gpu.supported_modes.len();
+                let culprits_len = self.tools.gpu.dgpu.wake_culprits.len();
+                let total_len = modes_len + culprits_len;
+                if total_len > 0 {
                     match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => {
+                        KeyCode::Up => {
+                            self.gpu_idx = self.gpu_idx.saturating_sub(1);
+                        }
+                        KeyCode::Char('k') if self.gpu_idx < modes_len => {
                             self.gpu_idx = self.gpu_idx.saturating_sub(1);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            self.gpu_idx = (self.gpu_idx + 1).min(len - 1);
+                            self.gpu_idx = (self.gpu_idx + 1).min(total_len - 1);
                         }
-                        KeyCode::Enter | KeyCode::Char(' ') => {
-                            if let Some(mode) = self.tools.gpu.supported_modes.get(self.gpu_idx) {
-                                self.cli_tools.send(ToolIntent::GpuSetMode(mode.clone()));
+                        KeyCode::Char('k') | KeyCode::Char('K') if self.gpu_idx >= modes_len => {
+                            let c_idx = self.gpu_idx - modes_len;
+                            if let Some(c) = self.tools.gpu.dgpu.wake_culprits.get(c_idx).cloned() {
+                                let sig = if key.code == KeyCode::Char('K') {
+                                    9
+                                } else {
+                                    15
+                                };
+                                self.kill_or_inspect_pid(c.pid, &c.name, sig);
+                                if self.demo.is_some()
+                                    && c_idx < self.tools.gpu.dgpu.wake_culprits.len()
+                                {
+                                    self.tools.gpu.dgpu.wake_culprits.remove(c_idx);
+                                    let new_total = self.tools.gpu.supported_modes.len()
+                                        + self.tools.gpu.dgpu.wake_culprits.len();
+                                    if new_total > 0 {
+                                        self.gpu_idx = self.gpu_idx.min(new_total - 1);
+                                    } else {
+                                        self.gpu_idx = 0;
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if self.gpu_idx < modes_len {
+                                if let Some(mode) =
+                                    self.tools.gpu.supported_modes.get(self.gpu_idx).cloned()
+                                {
+                                    if self.demo.is_some() {
+                                        self.tools.gpu.current_mode = mode.clone();
+                                        self.set_toast(format!("Demo GPU mode -> {}", mode), false);
+                                    } else {
+                                        self.cli_tools.send(ToolIntent::GpuSetMode(mode));
+                                    }
+                                }
+                            } else if let Some(c) = self
+                                .tools
+                                .gpu
+                                .dgpu
+                                .wake_culprits
+                                .get(self.gpu_idx - modes_len)
+                                .cloned()
+                            {
+                                self.jump_to_process_inspector(c.pid, &c.name);
                             }
                         }
                         _ => {}
@@ -1566,11 +2166,19 @@ impl App {
                             self.tuned_idx = (self.tuned_idx + 1).min(len - 1);
                         }
                         KeyCode::Enter | KeyCode::Char(' ') => {
-                            if let Some(prof) =
-                                self.tools.tuned.available_profiles.get(self.tuned_idx)
+                            if let Some(prof) = self
+                                .tools
+                                .tuned
+                                .available_profiles
+                                .get(self.tuned_idx)
+                                .cloned()
                             {
-                                self.cli_tools
-                                    .send(ToolIntent::TunedSetProfile(prof.clone()));
+                                if self.demo.is_some() {
+                                    self.tools.tuned.active_profile = prof.clone();
+                                    self.set_toast(format!("Demo Tuned -> {}", prof), false);
+                                } else {
+                                    self.cli_tools.send(ToolIntent::TunedSetProfile(prof));
+                                }
                             }
                         }
                         _ => {}
@@ -1578,6 +2186,27 @@ impl App {
                 }
             }
             3 => match key.code {
+                KeyCode::Char('v') => {
+                    self.hardware_show_chassis = !self.hardware_show_chassis;
+                    self.set_toast(
+                        if self.hardware_show_chassis {
+                            "Panel 4 -> Live Thermal Chassis Blueprint"
+                        } else {
+                            "Panel 4 -> Thermal Sensor Matrix"
+                        },
+                        false,
+                    );
+                }
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::Up | KeyCode::Char('k')
+                    if self.hardware_show_chassis =>
+                {
+                    self.chassis_node = self.chassis_node.prev();
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Down | KeyCode::Char('j')
+                    if self.hardware_show_chassis =>
+                {
+                    self.chassis_node = self.chassis_node.next();
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.sensor_scroll = self.sensor_scroll.saturating_sub(1);
                 }
@@ -1595,7 +2224,8 @@ impl App {
         let panel = self.current_panel();
         match panel {
             0 => {
-                let max_idx = 1 + self.tools.audio.sinks.len();
+                let streams_len = self.tools.audio.streams.len();
+                let max_idx = 1 + streams_len + self.tools.audio.sinks.len();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.audio_idx = self.audio_idx.saturating_sub(1);
@@ -1603,26 +2233,103 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         self.audio_idx = (self.audio_idx + 1).min(max_idx);
                     }
+                    KeyCode::Char('p') => {
+                        self.trigger_mpris(MprisCommand::PlayPause);
+                    }
+                    KeyCode::Char('<') | KeyCode::Char(',') => {
+                        self.trigger_mpris(MprisCommand::Previous);
+                    }
+                    KeyCode::Char('>') | KeyCode::Char('.') => {
+                        self.trigger_mpris(MprisCommand::Next);
+                    }
                     KeyCode::Left | KeyCode::Char('h') => {
-                        if self.audio_idx == 0 {
+                        if self.demo.is_some() {
+                            if self.audio_idx == 0 {
+                                self.tools.audio.sink_volume =
+                                    self.tools.audio.sink_volume.saturating_sub(5);
+                                self.sync_springs();
+                            } else if self.audio_idx == 1 {
+                                self.tools.audio.source_volume =
+                                    self.tools.audio.source_volume.saturating_sub(5);
+                                self.sync_springs();
+                            } else if let Some(s) =
+                                self.tools.audio.streams.get_mut(self.audio_idx - 2)
+                            {
+                                s.volume = s.volume.saturating_sub(5);
+                            }
+                        } else if self.audio_idx == 0 {
                             self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
                         } else if self.audio_idx == 1 {
                             self.cli_tools.send(ToolIntent::AudioSourceVolumeDelta(-5));
+                        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
+                            self.cli_tools.send(ToolIntent::AudioStreamVolumeDelta {
+                                id: s.id,
+                                delta: -5,
+                            });
                         }
                     }
                     KeyCode::Right | KeyCode::Char('l') => {
-                        if self.audio_idx == 0 {
+                        if self.demo.is_some() {
+                            if self.audio_idx == 0 {
+                                self.tools.audio.sink_volume =
+                                    (self.tools.audio.sink_volume + 5).min(150);
+                                self.sync_springs();
+                            } else if self.audio_idx == 1 {
+                                self.tools.audio.source_volume =
+                                    (self.tools.audio.source_volume + 5).min(150);
+                                self.sync_springs();
+                            } else if let Some(s) =
+                                self.tools.audio.streams.get_mut(self.audio_idx - 2)
+                            {
+                                s.volume = (s.volume + 5).min(150);
+                            }
+                        } else if self.audio_idx == 0 {
                             self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
                         } else if self.audio_idx == 1 {
                             self.cli_tools.send(ToolIntent::AudioSourceVolumeDelta(5));
+                        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
+                            self.cli_tools
+                                .send(ToolIntent::AudioStreamVolumeDelta { id: s.id, delta: 5 });
                         }
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        if self.audio_idx == 0 {
+                        if self.demo.is_some() {
+                            if self.audio_idx == 0 {
+                                self.tools.audio.sink_muted = !self.tools.audio.sink_muted;
+                            } else if self.audio_idx == 1 {
+                                self.tools.audio.source_muted = !self.tools.audio.source_muted;
+                            } else if self.audio_idx < 2 + streams_len {
+                                if let Some(s) =
+                                    self.tools.audio.streams.get_mut(self.audio_idx - 2)
+                                {
+                                    s.muted = !s.muted;
+                                }
+                            } else {
+                                let target_idx = self.audio_idx - 2 - streams_len;
+                                if target_idx < self.tools.audio.sinks.len() {
+                                    for (i, s) in self.tools.audio.sinks.iter_mut().enumerate() {
+                                        s.is_default = i == target_idx;
+                                        if s.is_default {
+                                            self.tools.audio.sink_name = s.name.clone();
+                                        }
+                                    }
+                                    self.set_toast(
+                                        format!("Demo Sink -> {}", self.tools.audio.sink_name),
+                                        false,
+                                    );
+                                }
+                            }
+                        } else if self.audio_idx == 0 {
                             self.cli_tools.send(ToolIntent::AudioSinkToggleMute);
                         } else if self.audio_idx == 1 {
                             self.cli_tools.send(ToolIntent::AudioSourceToggleMute);
-                        } else if let Some(sink) = self.tools.audio.sinks.get(self.audio_idx - 2) {
+                        } else if self.audio_idx < 2 + streams_len {
+                            if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
+                                self.cli_tools.send(ToolIntent::AudioStreamToggleMute(s.id));
+                            }
+                        } else if let Some(sink) =
+                            self.tools.audio.sinks.get(self.audio_idx - 2 - streams_len)
+                        {
                             self.cli_tools
                                 .send(ToolIntent::AudioSetDefaultSink(sink.id));
                         }
@@ -1643,7 +2350,26 @@ impl App {
                         self.cli_tools.send(ToolIntent::WifiRescan);
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        if self.wifi_idx == 0 {
+                        if self.demo.is_some() {
+                            if self.wifi_idx == 0 {
+                                self.tools.wifi.radio_enabled = !self.tools.wifi.radio_enabled;
+                            } else {
+                                let net_idx = self.wifi_idx - 1;
+                                if let Some(ssid) = self
+                                    .tools
+                                    .wifi
+                                    .networks
+                                    .get(net_idx)
+                                    .map(|n| n.ssid.clone())
+                                {
+                                    for (i, n) in self.tools.wifi.networks.iter_mut().enumerate() {
+                                        n.in_use = i == net_idx;
+                                    }
+                                    self.tools.wifi.active_ssid = Some(ssid.clone());
+                                    self.set_toast(format!("Demo Wi-Fi -> {}", ssid), false);
+                                }
+                            }
+                        } else if self.wifi_idx == 0 {
                             let target = !self.tools.wifi.radio_enabled;
                             self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
                         } else if let Some(net) = self.tools.wifi.networks.get(self.wifi_idx - 1) {
@@ -1664,7 +2390,25 @@ impl App {
                         self.bt_idx = (self.bt_idx + 1).min(max_idx);
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        if self.bt_idx == 0 {
+                        if self.demo.is_some() {
+                            if self.bt_idx == 0 {
+                                self.tools.bluetooth.powered = !self.tools.bluetooth.powered;
+                            } else if let Some(dev) =
+                                self.tools.bluetooth.devices.get_mut(self.bt_idx - 1)
+                            {
+                                dev.connected = !dev.connected;
+                                let msg = format!(
+                                    "Demo BT {} -> {}",
+                                    dev.name,
+                                    if dev.connected {
+                                        "connected"
+                                    } else {
+                                        "disconnected"
+                                    }
+                                );
+                                self.set_toast(msg, false);
+                            }
+                        } else if self.bt_idx == 0 {
                             let target = !self.tools.bluetooth.powered;
                             self.cli_tools.send(ToolIntent::BtTogglePower(target));
                         } else if let Some(dev) = self.tools.bluetooth.devices.get(self.bt_idx - 1)
@@ -1683,28 +2427,49 @@ impl App {
     }
 
     fn handle_system_key(&mut self, key: KeyEvent) {
-        if self.current_panel() == 3 {
-            let max_idx = SYSTEM_ACTIONS.len().saturating_sub(1);
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.action_idx = self.action_idx.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.action_idx = (self.action_idx + 1).min(max_idx);
-                }
+        match self.current_panel() {
+            0 => match key.code {
                 KeyCode::Left | KeyCode::Char('h') => {
-                    self.cycle_system_appearance(false);
-                }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    self.cycle_system_appearance(true);
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some((cmd_id, _)) = SYSTEM_ACTIONS.get(self.action_idx) {
-                        self.execute_command(cmd_id);
+                    let max_back = self.history.cpu.len().saturating_sub(1);
+                    if max_back > 0 {
+                        let cur = self.scrub_offset.unwrap_or(0);
+                        self.scrub_offset = Some((cur + 1).min(max_back));
                     }
                 }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(cur) = self.scrub_offset {
+                        self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('0') => {
+                    self.scrub_offset = None;
+                }
                 _ => {}
+            },
+            3 => {
+                let max_idx = SYSTEM_ACTIONS.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.action_idx = self.action_idx.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.action_idx = (self.action_idx + 1).min(max_idx);
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        self.cycle_system_appearance(false);
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        self.cycle_system_appearance(true);
+                    }
+                    KeyCode::Enter => {
+                        if let Some((cmd_id, _)) = SYSTEM_ACTIONS.get(self.action_idx) {
+                            self.execute_command(cmd_id);
+                        }
+                    }
+                    _ => {}
+                }
             }
+            _ => {}
         }
     }
 
@@ -1714,14 +2479,7 @@ impl App {
         };
         match *cmd_id {
             "font_studio" => self.adjust_font_size(if forward { 0.5 } else { -0.5 }),
-            "theme_cycle" => {
-                let next = if forward {
-                    self.theme.preset.next()
-                } else {
-                    self.theme.preset.prev()
-                };
-                self.set_theme_preset(next);
-            }
+            "theme_cycle" => self.cycle_theme(forward),
             "glyph_cycle" => {
                 self.glyph_mode = if forward {
                     self.glyph_mode.next()
@@ -1749,8 +2507,66 @@ impl App {
         }
     }
 
+    fn cycle_theme(&mut self, forward: bool) {
+        if self.custom_themes.is_empty() {
+            let next = if forward {
+                self.theme.preset.next()
+            } else {
+                self.theme.preset.prev()
+            };
+            self.set_theme_preset(next);
+            return;
+        }
+        if let Some(idx) = self.active_custom_theme {
+            if forward {
+                if idx + 1 < self.custom_themes.len() {
+                    self.active_custom_theme = Some(idx + 1);
+                    self.rebuild_theme_palette();
+                    self.effects
+                        .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
+                    self.save_preferences();
+                    self.set_toast(format!("Theme -> {}", self.active_theme_name()), false);
+                } else {
+                    self.set_theme_preset(ThemePreset::Ronin);
+                }
+            } else if idx > 0 {
+                self.active_custom_theme = Some(idx - 1);
+                self.rebuild_theme_palette();
+                self.effects
+                    .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
+                self.save_preferences();
+                self.set_toast(format!("Theme -> {}", self.active_theme_name()), false);
+            } else {
+                self.set_theme_preset(ThemePreset::NativeAnsi);
+            }
+        } else if forward && self.theme.preset == ThemePreset::NativeAnsi {
+            self.active_custom_theme = Some(0);
+            self.rebuild_theme_palette();
+            self.effects
+                .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
+            self.save_preferences();
+            self.set_toast(format!("Theme -> {}", self.active_theme_name()), false);
+        } else if !forward && self.theme.preset == ThemePreset::Ronin {
+            self.active_custom_theme = Some(self.custom_themes.len() - 1);
+            self.rebuild_theme_palette();
+            self.effects
+                .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
+            self.save_preferences();
+            self.set_toast(format!("Theme -> {}", self.active_theme_name()), false);
+        } else {
+            let next = if forward {
+                self.theme.preset.next()
+            } else {
+                self.theme.preset.prev()
+            };
+            self.set_theme_preset(next);
+        }
+    }
+
     fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.active_custom_theme = None;
         self.theme = ThemePalette::from_preset(preset);
+        self.rebuild_theme_palette();
         self.effects
             .trigger_action_pulse(self.hitboxes.content_area, self.theme.primary);
         self.save_preferences();
@@ -1776,7 +2592,10 @@ impl App {
                     self.tb_scroll[p] = (self.tb_scroll[p] + 1).min(len - 1);
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
+                self.tb_scroll[p] = self.tb_scroll[p].saturating_sub(1);
+            }
+            KeyCode::Char('k') if p != 3 => {
                 self.tb_scroll[p] = self.tb_scroll[p].saturating_sub(1);
             }
             KeyCode::PageDown => {
@@ -1806,6 +2625,44 @@ impl App {
             }
             KeyCode::Char('e') if p == 2 => {
                 self.execute_command("journal_toggle");
+            }
+            KeyCode::Char('y') if p == 3 => {
+                if let Some(sock) = self.toolbox.net.sockets.get(self.tb_scroll[3]).cloned() {
+                    let pname = sock.process.as_deref().unwrap_or("-");
+                    let txt = format!("{} {}:{} {}", sock.proto, sock.addr, sock.port, pname);
+                    self.copy_to_clipboard(&txt, "socket");
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Char('K') if p == 3 => {
+                let idx = self.tb_scroll[3];
+                if let Some(sock) = self.toolbox.net.sockets.get(idx).cloned() {
+                    if let Some(pid) = sock.pid {
+                        let sig = if key.code == KeyCode::Char('K') {
+                            9
+                        } else {
+                            15
+                        };
+                        let label = sock.process.as_deref().unwrap_or("socket");
+                        self.kill_or_inspect_pid(pid, label, sig);
+                        if self.demo.is_some() && idx < self.toolbox.net.sockets.len() {
+                            self.toolbox.net.sockets.remove(idx);
+                            let nlen = self.toolbox.net.sockets.len();
+                            self.tb_scroll[3] = self.tb_scroll[3].min(nlen.saturating_sub(1));
+                        }
+                    } else {
+                        self.set_toast("Socket PID unknown (needs privileges)", true);
+                    }
+                }
+            }
+            KeyCode::Enter if p == 3 => {
+                if let Some(sock) = self.toolbox.net.sockets.get(self.tb_scroll[3]).cloned() {
+                    if let Some(pid) = sock.pid {
+                        let label = sock.process.as_deref().unwrap_or("socket");
+                        self.jump_to_process_inspector(pid, label);
+                    } else {
+                        self.set_toast("Socket PID unknown", true);
+                    }
+                }
             }
             _ => {}
         }
@@ -2237,14 +3094,26 @@ impl App {
             }
             return;
         }
-        if self.show_help
-            || self.palette_modal.open
-            || self.edit_mode != EditMode::None
-            || self.proc_tab.modal != ProcessModal::None
-        {
+        if self.show_help || self.palette_modal.open || self.proc_tab.modal != ProcessModal::None {
             return;
         }
         let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
+        if self.drag_target != DragTarget::None {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.apply_active_drag(pos);
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.finish_active_drag(pos);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.edit_mode != EditMode::None {
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.hitboxes.font_chip_rect.contains(pos) {
@@ -2255,11 +3124,44 @@ impl App {
                     self.toggle_command_palette();
                     return;
                 }
+                if self.hitboxes.diag_fix_rect.contains(pos) {
+                    self.trigger_top_diagnostic_fix();
+                    return;
+                }
+                if self.hitboxes.diag_dismiss_rect.contains(pos) {
+                    self.diag_dismissed = true;
+                    return;
+                }
                 for (i, rect) in self.hitboxes.tab_rects.iter().enumerate() {
                     if rect.contains(pos) {
                         self.switch_tab(ActiveTab::from_index(i));
                         return;
                     }
+                }
+                if self.active_tab == ActiveTab::Overview
+                    && self.hitboxes.overview_mode_chip_rect.contains(pos)
+                {
+                    self.overview_show_chassis = !self.overview_show_chassis;
+                    return;
+                }
+                if self.active_tab == ActiveTab::Hardware
+                    && self.hitboxes.hw_sensor_mode_chip_rect.contains(pos)
+                {
+                    self.hardware_show_chassis = !self.hardware_show_chassis;
+                    return;
+                }
+                if self.active_tab == ActiveTab::Overview
+                    && !self.overview_show_chassis
+                    && self.hitboxes.fan_graph_rect.contains(pos)
+                {
+                    self.start_fan_curve_drag(pos);
+                    return;
+                }
+                if self.active_tab == ActiveTab::Overview
+                    && self.hitboxes.battery_blade_rect.contains(pos)
+                {
+                    self.start_battery_guard_drag(pos);
+                    return;
                 }
                 if self.active_tab == ActiveTab::Processes {
                     for (sort_col, rect) in &self.proc_tab.hitboxes.col_rects {
@@ -2307,9 +3209,24 @@ impl App {
                 for (i, rect) in self.hitboxes.panel_rects.iter().enumerate() {
                     if rect.contains(pos) {
                         let tab_idx = self.active_tab.index();
+                        let is_double = self.last_click.is_some_and(|(at, tab, p_idx)| {
+                            tab == self.active_tab
+                                && p_idx == i
+                                && at.elapsed() <= Duration::from_millis(400)
+                        });
                         if self.panel_focus[tab_idx] != i {
                             self.panel_focus[tab_idx] = i;
                             self.effects.trigger_focus_glint(*rect, self.theme.primary);
+                        }
+                        if is_double && self.active_tab != ActiveTab::Processes {
+                            self.last_click = None;
+                            self.zoomed_panel = if self.zoomed_panel == Some(i) {
+                                None
+                            } else {
+                                Some(i)
+                            };
+                        } else {
+                            self.last_click = Some((Instant::now(), self.active_tab, i));
                         }
                         return;
                     }
@@ -2324,7 +3241,11 @@ impl App {
                     }
                 }
                 ActiveTab::Hardware if self.current_panel() == 3 => {
-                    self.sensor_scroll = self.sensor_scroll.saturating_sub(1);
+                    if self.hardware_show_chassis {
+                        self.chassis_node = self.chassis_node.prev();
+                    } else {
+                        self.sensor_scroll = self.sensor_scroll.saturating_sub(1);
+                    }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
@@ -2348,8 +3269,12 @@ impl App {
                     }
                 }
                 ActiveTab::Hardware if self.current_panel() == 3 => {
-                    let max_s = self.telemetry.temps.len().saturating_sub(1);
-                    self.sensor_scroll = (self.sensor_scroll + 1).min(max_s);
+                    if self.hardware_show_chassis {
+                        self.chassis_node = self.chassis_node.next();
+                    } else {
+                        let max_s = self.telemetry.temps.len().saturating_sub(1);
+                        self.sensor_scroll = (self.sensor_scroll + 1).min(max_s);
+                    }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
@@ -2419,13 +3344,44 @@ impl App {
             "profile_balanced" => self.apply_power_profile(PowerProfile::Balanced),
             "profile_performance" => self.apply_power_profile(PowerProfile::Performance),
             "bat_oneshot" => {
-                self.daemon.trigger_one_shot_charge();
+                if self.demo.is_some() {
+                    self.state.charge_limit = 100;
+                    self.springs.battery_limit.set_target(100.0);
+                    self.telemetry.battery.status = "Charging (One-Shot)".into();
+                    self.set_toast("Demo: One-shot 100% charge enabled", false);
+                } else {
+                    self.daemon.trigger_one_shot_charge();
+                }
                 self.effects
                     .trigger_action_pulse(self.hitboxes.content_area, self.theme.accent);
             }
-            "bat_limit_80" => self.daemon.set_charge_limit(80),
-            "bat_limit_60" => self.daemon.set_charge_limit(60),
-            "bat_limit_100" => self.daemon.set_charge_limit(100),
+            "bat_limit_80" => {
+                if self.demo.is_some() {
+                    self.state.charge_limit = 80;
+                    self.springs.battery_limit.set_target(80.0);
+                    self.set_toast("Demo battery limit -> 80%", false);
+                } else {
+                    self.daemon.set_charge_limit(80);
+                }
+            }
+            "bat_limit_60" => {
+                if self.demo.is_some() {
+                    self.state.charge_limit = 60;
+                    self.springs.battery_limit.set_target(60.0);
+                    self.set_toast("Demo battery limit -> 60%", false);
+                } else {
+                    self.daemon.set_charge_limit(60);
+                }
+            }
+            "bat_limit_100" => {
+                if self.demo.is_some() {
+                    self.state.charge_limit = 100;
+                    self.springs.battery_limit.set_target(100.0);
+                    self.set_toast("Demo battery limit -> 100%", false);
+                } else {
+                    self.daemon.set_charge_limit(100);
+                }
+            }
             "bright_up" => self.adjust_display_brightness(10),
             "bright_down" => self.adjust_display_brightness(-10),
             "kbd_cycle" => {
@@ -2440,16 +3396,42 @@ impl App {
                 self.springs.kbd_brightness.set_target(next as f32);
                 self.daemon.set_kbd_brightness(next);
             }
-            "audio_mute" => self.cli_tools.send(ToolIntent::AudioSinkToggleMute),
-            "mic_mute" => self.cli_tools.send(ToolIntent::AudioSourceToggleMute),
-            "wifi_rescan" => self.cli_tools.send(ToolIntent::WifiRescan),
+            "audio_mute" => {
+                if self.demo.is_some() {
+                    self.tools.audio.sink_muted = !self.tools.audio.sink_muted;
+                } else {
+                    self.cli_tools.send(ToolIntent::AudioSinkToggleMute);
+                }
+            }
+            "mic_mute" => {
+                if self.demo.is_some() {
+                    self.tools.audio.source_muted = !self.tools.audio.source_muted;
+                } else {
+                    self.cli_tools.send(ToolIntent::AudioSourceToggleMute);
+                }
+            }
+            "wifi_rescan" => {
+                if self.demo.is_some() {
+                    self.set_toast("Demo Wi-Fi scan complete", false);
+                } else {
+                    self.cli_tools.send(ToolIntent::WifiRescan);
+                }
+            }
             "wifi_toggle" => {
-                let target = !self.tools.wifi.radio_enabled;
-                self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
+                if self.demo.is_some() {
+                    self.tools.wifi.radio_enabled = !self.tools.wifi.radio_enabled;
+                } else {
+                    let target = !self.tools.wifi.radio_enabled;
+                    self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
+                }
             }
             "bt_toggle" => {
-                let target = !self.tools.bluetooth.powered;
-                self.cli_tools.send(ToolIntent::BtTogglePower(target));
+                if self.demo.is_some() {
+                    self.tools.bluetooth.powered = !self.tools.bluetooth.powered;
+                } else {
+                    let target = !self.tools.bluetooth.powered;
+                    self.cli_tools.send(ToolIntent::BtTogglePower(target));
+                }
             }
             "fx_cycle" => {
                 if let Some(ref mut amb) = self.ambient {
@@ -2481,8 +3463,7 @@ impl App {
                 self.set_toast(format!("Layout Density -> {}", self.density.name()), false);
             }
             "theme_cycle" => {
-                let next = self.theme.preset.next();
-                self.set_theme_preset(next);
+                self.cycle_theme(true);
             }
             "theme_ronin" => self.set_theme_preset(ThemePreset::Ronin),
             "theme_golden_hachi" => self.set_theme_preset(ThemePreset::GoldenHachi),
@@ -2491,6 +3472,57 @@ impl App {
             "theme_tokyo_night" => self.set_theme_preset(ThemePreset::TokyoNight),
             "theme_catppuccin" => self.set_theme_preset(ThemePreset::CatppuccinMocha),
             "theme_kanagawa" => self.set_theme_preset(ThemePreset::Kanagawa),
+            "theme_native" => self.set_theme_preset(ThemePreset::NativeAnsi),
+            "transparent_toggle" => {
+                self.transparent = !self.transparent;
+                self.rebuild_theme_palette();
+                self.save_preferences();
+                self.set_toast(
+                    if self.transparent {
+                        "Transparent canvas enabled"
+                    } else {
+                        "Opaque theme canvas enabled"
+                    },
+                    false,
+                );
+            }
+            "themes_reload" => {
+                let prev_key = self
+                    .active_custom_theme
+                    .and_then(|idx| self.custom_themes.get(idx))
+                    .map(|t| t.key.clone());
+                self.custom_themes = load_custom_themes();
+                self.active_custom_theme = prev_key.and_then(|k| self.find_custom_theme_idx(&k));
+                self.rebuild_theme_palette();
+                self.set_toast(
+                    format!("Loaded {} custom TOML theme(s)", self.custom_themes.len()),
+                    false,
+                );
+            }
+            "perf_hud_toggle" => {
+                self.show_perf_hud = !self.show_perf_hud;
+                self.set_toast(
+                    if self.show_perf_hud {
+                        "Render Perf HUD enabled"
+                    } else {
+                        "Render Perf HUD hidden"
+                    },
+                    false,
+                );
+            }
+            "demo_stress" => {
+                if let Some(ref mut d) = self.demo {
+                    d.trigger_stress();
+                    if let Some(ref mut amb) = self.ambient {
+                        amb.trigger_gust(2.5);
+                    }
+                    self.effects
+                        .trigger_profile_surge(self.hitboxes.content_area, self.theme.danger);
+                    self.set_toast("Demo: 12s thermal & CPU stress spike triggered!", false);
+                } else {
+                    self.set_toast("Stress simulation requires --demo mode", true);
+                }
+            }
             "motion_toggle" => {
                 self.reduced_motion = !self.reduced_motion;
                 self.save_preferences();
@@ -2567,6 +3599,120 @@ impl App {
                     false,
                 );
             }
+            "zoom_toggle" => {
+                if self.active_tab == ActiveTab::Processes {
+                    self.set_toast("Processes tab uses full-screen inspector", false);
+                } else {
+                    self.zoomed_panel = if self.zoomed_panel.is_some() {
+                        None
+                    } else {
+                        Some(self.current_panel())
+                    };
+                }
+            }
+            "zen_toggle" => {
+                self.zen_mode = !self.zen_mode;
+                self.set_toast(
+                    if self.zen_mode {
+                        "Zen Mini-HUD enabled (press Z to restore)"
+                    } else {
+                        "Full header HUD restored"
+                    },
+                    false,
+                );
+            }
+            "open_chassis" => {
+                self.switch_tab(ActiveTab::Hardware);
+                self.panel_focus[ActiveTab::Hardware.index()] = 3;
+                self.hardware_show_chassis = true;
+                self.set_toast("Viewing Cybernetic Chassis Blueprint", false);
+            }
+            "toggle_chassis_view" => {
+                if self.active_tab == ActiveTab::Overview {
+                    self.overview_show_chassis = !self.overview_show_chassis;
+                } else {
+                    self.switch_tab(ActiveTab::Hardware);
+                    self.panel_focus[ActiveTab::Hardware.index()] = 3;
+                    self.hardware_show_chassis = !self.hardware_show_chassis;
+                }
+            }
+            "aura_link_cycle" => {
+                self.state.aura.link_mode = self.state.aura.link_mode.next();
+                match self.state.aura.link_mode {
+                    AuraLinkMode::ThemeSync => self.sync_aura_with_theme(),
+                    AuraLinkMode::ThermalAura => {
+                        let rgb = thermal_rgb_for_temp(self.telemetry.cpu_temp_c.unwrap_or(50.0));
+                        self.last_thermal_rgb = rgb;
+                        self.state.aura.color1 = rgb;
+                        self.apply_aura_hardware();
+                    }
+                    AuraLinkMode::Manual => self.apply_aura_hardware(),
+                }
+                self.set_toast(
+                    format!("Aura Link -> {}", self.state.aura.link_mode.label()),
+                    false,
+                );
+            }
+            "diag_cool_down" => {
+                self.apply_power_profile(PowerProfile::Balanced);
+                self.state.fan_curve.enabled = true;
+                self.daemon.set_fan_curve_enabled(true);
+                self.diag_dismissed = true;
+                self.set_toast("Ronin Fix: Balanced profile + fan curve active", false);
+            }
+            "diag_open_dgpu" => {
+                self.switch_tab(ActiveTab::Hardware);
+                self.panel_focus[ActiveTab::Hardware.index()] = 1;
+                if !self.tools.gpu.dgpu.wake_culprits.is_empty() {
+                    self.gpu_idx = self.tools.gpu.supported_modes.len();
+                }
+            }
+            "diag_guard_80" => {
+                self.state.charge_limit = 80;
+                self.springs.battery_limit.set_target(80.0);
+                if self.demo.is_none() {
+                    self.daemon.set_charge_limit(80);
+                }
+                self.set_toast("Ronin Fix: Battery charge ceiling set to 80%", false);
+            }
+            "diag_open_health" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 2;
+            }
+            "diag_open_storage" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+            }
+            "diag_reset" => {
+                self.diag_dismissed = false;
+                self.set_toast("Ronin Diagnostics re-evaluated", false);
+            }
+            "export_md" => {
+                self.export_snapshot(false);
+            }
+            "export_json" => {
+                self.export_snapshot(true);
+            }
+            "copy_status" => {
+                let cpu_t = self
+                    .telemetry
+                    .cpu_temp_c
+                    .map(|t| format!("{:.0}°C", t))
+                    .unwrap_or_else(|| "--".into());
+                let summary = format!(
+                    "Hachi {} | {} | CPU {:.0}% {} | {} RPM | BAT {}%",
+                    env!("CARGO_PKG_VERSION"),
+                    self.state.power_profile,
+                    self.telemetry.cpu_usage_pct,
+                    cpu_t,
+                    self.telemetry.primary_fan_rpm,
+                    self.telemetry.battery.capacity_pct
+                );
+                self.copy_to_clipboard(&summary, "summary");
+            }
+            "which_key_open" => {
+                self.which_key_open = true;
+            }
             _ => {}
         }
     }
@@ -2581,19 +3727,28 @@ impl App {
             return;
         }
 
+        self.hitboxes.fan_graph_rect = Rect::ZERO;
+        self.hitboxes.battery_blade_rect = Rect::ZERO;
+        self.hitboxes.overview_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.hw_sensor_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.diag_fix_rect = Rect::ZERO;
+        self.hitboxes.diag_dismiss_rect = Rect::ZERO;
+
         let buf = frame.buffer_mut();
         buf.set_style(area, Style::default().bg(self.theme.bg).fg(self.theme.text));
         let icons = IconSet::for_mode(self.glyph_mode);
 
         // 1. Background Ambient FX Layer
-        if !self.reduced_motion {
+        if !self.reduced_motion && !self.no_color {
             if let Some(ref amb) = self.ambient {
                 amb.render_with_palette(buf, area, &self.theme);
             }
         }
 
         // 2. Top-level Layout: Header + Main Tab Body + Status Bar
-        let header_h = if area.height < 14 {
+        let header_h = if self.zen_mode {
+            1
+        } else if area.height < 14 {
             2
         } else if self.density == UiDensity::Compact
             || self.header_style == HeaderLogoStyle::Minimal
@@ -2627,8 +3782,10 @@ impl App {
 
         if !self.boot_animated {
             self.boot_animated = true;
-            self.effects
-                .trigger_boot_cascade(chunks[0], chunks[1], self.theme.bg);
+            if !self.reduced_motion && !self.no_color {
+                self.effects
+                    .trigger_boot_cascade(chunks[0], chunks[1], self.theme.bg);
+            }
         }
 
         // 3. Render Header + Tab Bar
@@ -2646,19 +3803,47 @@ impl App {
             density: self.density,
             active_font: &self.fonts.active_family,
             active_font_size: self.fonts.active_size,
+            zen_mode: self.zen_mode,
         }
         .render_with_hitboxes(chunks[0], buf, &mut self.hitboxes);
 
-        // 4. Render Active Tab View
-        let content_inner = if chunks[1].width >= 20 && chunks[1].height >= 8 {
-            let v_pad = if self.density == UiDensity::Spacious && chunks[1].height >= 28 {
+        // 4. Optional Ronin Diagnostics Banner + Active Tab View
+        let alerts = self.active_diagnostics();
+        let show_diag_banner =
+            !alerts.is_empty() && !self.zen_mode && !self.diag_dismissed && chunks[1].height >= 12;
+        let tab_area = if show_diag_banner {
+            let banner_rect = Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, 1);
+            render_diagnostics_banner(
+                banner_rect,
+                buf,
+                &alerts,
+                &self.theme,
+                &mut self.hitboxes.diag_fix_rect,
+                &mut self.hitboxes.diag_dismiss_rect,
+            );
+            Rect::new(
+                chunks[1].x,
+                chunks[1].y + 1,
+                chunks[1].width,
+                chunks[1].height.saturating_sub(1),
+            )
+        } else {
+            chunks[1]
+        };
+
+        let content_inner = if tab_area.width >= 20 && tab_area.height >= 8 {
+            let v_pad = if self.density == UiDensity::Spacious
+                && !self.zen_mode
+                && self.zoomed_panel.is_none()
+                && tab_area.height >= 28
+            {
                 1
             } else {
                 0
             };
-            chunks[1].inner(Margin::new(1, v_pad))
+            tab_area.inner(Margin::new(1, v_pad))
         } else {
-            chunks[1]
+            tab_area
         };
 
         let ambient_mode = self
@@ -2681,6 +3866,9 @@ impl App {
                     gpu_idx: self.gpu_idx,
                     tuned_idx: self.tuned_idx,
                     sensor_scroll: self.sensor_scroll,
+                    show_chassis: self.hardware_show_chassis,
+                    chassis_node: self.chassis_node,
+                    zoomed_panel: self.zoomed_panel,
                     display_bright_anim: self.springs.display_brightness.value(),
                     kbd_bright_anim: self.springs.kbd_brightness.value(),
                     cpu_freq_anim: self.springs.cpu_freq.value(),
@@ -2690,6 +3878,7 @@ impl App {
                     palette: &self.theme,
                     icons: &icons,
                 },
+                &mut self.hitboxes.hw_sensor_mode_chip_rect,
             ),
             ActiveTab::MediaNet => render_media_net_view(
                 content_inner,
@@ -2698,10 +3887,13 @@ impl App {
                     tools: &self.tools,
                     telemetry: &self.telemetry,
                     history: &self.history,
+                    spectrum: &self.spectrum,
+                    mpris: &self.mpris,
                     focused_panel: self.current_panel(),
                     audio_idx: self.audio_idx,
                     wifi_idx: self.wifi_idx,
                     bt_idx: self.bt_idx,
+                    zoomed_panel: self.zoomed_panel,
                     sink_vol_anim: self.springs.audio_sink_vol.value(),
                     source_vol_anim: self.springs.audio_source_vol.value(),
                     phase_secs: self.phase_secs,
@@ -2722,6 +3914,10 @@ impl App {
                     action_idx: self.action_idx,
                     cpu_anim: self.springs.cpu_pct.value(),
                     mem_anim: self.springs.mem_pct.value(),
+                    temp_anim: self.springs.cpu_temp.value(),
+                    telemetry_pulse_age: self.telemetry_pulse_age,
+                    per_core_anim: &self.springs.per_core_pct,
+                    per_core_peaks: &self.springs.per_core_peaks,
                     phase_secs: self.phase_secs,
                     reduced_motion: self.reduced_motion,
                     palette: &self.theme,
@@ -2732,6 +3928,9 @@ impl App {
                     header_style: self.header_style,
                     density: self.density,
                     ambient_mode,
+                    theme_name: self.active_theme_name(),
+                    zoomed_panel: self.zoomed_panel,
+                    scrub_offset: self.scrub_offset,
                 },
             ),
             ActiveTab::Processes => {
@@ -2773,6 +3972,7 @@ impl App {
                     state: &self.toolbox,
                     focused_panel: self.current_panel(),
                     scroll: self.tb_scroll,
+                    zoomed_panel: self.zoomed_panel,
                     updates_checking: self.tb_updates_checking,
                     ping_running: self.tb_ping_running,
                     phase_secs: self.phase_secs,
@@ -2784,7 +3984,13 @@ impl App {
         };
 
         // 5. Render Status Bar
+        let perf_str = self.perf_hud_text();
         StatusBar::new(self.state.connected, ambient_mode, &self.theme)
+            .backend(self.state.backend)
+            .theme_name(self.active_theme_name())
+            .perf_label(perf_str.as_deref())
+            .zoomed(self.zoomed_panel.is_some())
+            .zen_mode(self.zen_mode)
             .icons(icons)
             .context(
                 self.active_tab,
@@ -2852,27 +4058,455 @@ impl App {
                 density: self.density,
                 phase_secs: self.phase_secs,
                 reduced_motion: self.reduced_motion,
+                theme_name: self.active_theme_name(),
             }
             .render_modal(area, buf);
             self.font_modal.visible_rows = vis;
+        } else if self.which_key_open {
+            let wk_w = area.width.saturating_sub(4).clamp(36, 78);
+            let wk_h = 8u16.min(area.height.saturating_sub(2));
+            if wk_h >= 6 && area.width >= 38 {
+                let wk_area = Rect::new(
+                    area.x + area.width.saturating_sub(wk_w) / 2,
+                    area.bottom().saturating_sub(wk_h + 1),
+                    wk_w,
+                    wk_h,
+                );
+                WhichKeyPopup {
+                    palette: &self.theme,
+                    icons: &icons,
+                    has_alert: !alerts.is_empty(),
+                }
+                .render(wk_area, buf);
+            }
         }
 
         // 8. Process active TachyonFX shader effects
-        self.effects.process(delta, buf, area, self.reduced_motion);
+        self.effects
+            .process(delta, buf, area, self.reduced_motion || self.no_color);
     }
 
     pub fn render(&mut self, frame: &mut ratatui::Frame) {
         self.render_with_delta(frame, Duration::from_millis(16));
     }
 
+    pub fn take_pending_osc(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_terminal_osc)
+    }
+
+    pub fn copy_to_clipboard(&mut self, text: &str, label: &str) {
+        self.pending_terminal_osc.push(format_osc52_copy(text));
+        self.set_toast(format!("Copied {} to clipboard (OSC 52)", label), false);
+    }
+
+    pub fn active_diagnostics(&self) -> Vec<DiagnosticAlert> {
+        evaluate_diagnostics(&self.state, &self.telemetry, &self.tools, &self.toolbox)
+    }
+
+    fn trigger_top_diagnostic_fix(&mut self) {
+        self.diag_dismissed = false;
+        let alerts = self.active_diagnostics();
+        if let Some(alert) = alerts.first() {
+            self.execute_command(alert.fix_command);
+        } else {
+            self.set_toast("Ronin Diagnostics: all systems nominal", false);
+        }
+    }
+
+    fn handle_which_key(&mut self, key: KeyEvent) {
+        self.which_key_open = false;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char(' ') => {}
+            KeyCode::Char('q') => self.execute_command("profile_quiet"),
+            KeyCode::Char('b') => self.execute_command("profile_balanced"),
+            KeyCode::Char('p') => self.execute_command("profile_performance"),
+            KeyCode::Char('!') => self.trigger_top_diagnostic_fix(),
+            KeyCode::Char('a') => self.execute_command("aura_link_cycle"),
+            KeyCode::Char('c') => self.execute_command("open_chassis"),
+            KeyCode::Char('z') => self.execute_command("zoom_toggle"),
+            KeyCode::Char('Z') => self.execute_command("zen_toggle"),
+            KeyCode::Char('e') => self.execute_command("export_md"),
+            KeyCode::Char('j') => self.execute_command("export_json"),
+            KeyCode::Char('y') => self.execute_command("copy_status"),
+            KeyCode::Char('f') => self.open_font_studio(),
+            KeyCode::Char('t') => self.execute_command("theme_cycle"),
+            KeyCode::Char(':') => self.toggle_command_palette(),
+            KeyCode::Char('r') => self.execute_command("refresh_all"),
+            _ => {}
+        }
+    }
+
+    fn theme_accent_rgb(&self) -> (u8, u8, u8) {
+        if let ratatui::style::Color::Rgb(r, g, b) = self.theme.primary {
+            (r, g, b)
+        } else {
+            (212, 168, 83)
+        }
+    }
+
+    fn apply_aura_hardware(&self) {
+        if self.demo.is_none() && self.state.aura.supported {
+            self.daemon.set_aura_effect(
+                self.state.aura.mode,
+                self.state.aura.color1,
+                self.state.aura.color2,
+                self.state.aura.speed,
+            );
+        }
+    }
+
+    fn sync_aura_with_theme(&mut self) {
+        if self.state.aura.link_mode != AuraLinkMode::ThemeSync {
+            return;
+        }
+        self.state.aura.color1 = self.theme_accent_rgb();
+        if let ratatui::style::Color::Rgb(r, g, b) = self.theme.secondary {
+            self.state.aura.color2 = (r, g, b);
+        }
+        self.apply_aura_hardware();
+    }
+
+    fn adjust_armoury_spl(&mut self, delta: i32) {
+        let (lo, hi) = if self.state.armoury.ppt_pl1_range.1 > 0 {
+            self.state.armoury.ppt_pl1_range
+        } else {
+            (15, 80)
+        };
+        let cur = self.state.armoury.ppt_pl1_spl.unwrap_or(45) as i32;
+        let next = (cur + delta).clamp(lo as i32, hi as i32) as u32;
+        self.state.armoury.ppt_pl1_spl = Some(next);
+        if self.demo.is_none() {
+            self.daemon
+                .set_armoury_attr("ppt_pl1_spl", next.to_string());
+        }
+        self.set_toast(format!("Armoury SPL -> {}W", next), false);
+    }
+
+    fn cycle_armoury_sppt(&mut self) {
+        let (lo, hi) = if self.state.armoury.ppt_pl2_range.1 > 0 {
+            self.state.armoury.ppt_pl2_range
+        } else {
+            (25, 115)
+        };
+        let cur = self.state.armoury.ppt_pl2_sppt.unwrap_or(65);
+        let next = if cur + 10 > hi { lo } else { cur + 10 };
+        self.state.armoury.ppt_pl2_sppt = Some(next);
+        if self.demo.is_none() {
+            self.daemon
+                .set_armoury_attr("ppt_pl2_sppt", next.to_string());
+        }
+        self.set_toast(format!("Armoury SPPT -> {}W", next), false);
+    }
+
+    fn toggle_panel_overdrive(&mut self) {
+        let next = !self.state.armoury.panel_overdrive.unwrap_or(false);
+        self.state.armoury.panel_overdrive = Some(next);
+        if self.demo.is_none() {
+            self.daemon
+                .set_armoury_attr("panel_overdrive", if next { "1" } else { "0" });
+        }
+        self.set_toast(
+            format!("Panel Overdrive -> {}", if next { "ON" } else { "OFF" }),
+            false,
+        );
+    }
+
+    fn toggle_mini_led(&mut self) {
+        let next = !self.state.armoury.mini_led_mode.unwrap_or(false);
+        self.state.armoury.mini_led_mode = Some(next);
+        if self.demo.is_none() {
+            self.daemon
+                .set_armoury_attr("mini_led_mode", if next { "1" } else { "0" });
+        }
+        self.set_toast(
+            format!("MiniLED Zone -> {}", if next { "ON" } else { "OFF" }),
+            false,
+        );
+    }
+
+    fn adjust_slash_brightness(&mut self, delta: i16) {
+        let cur = self.state.armoury.slash_brightness as i16;
+        let next = (cur + delta).clamp(0, 255) as u8;
+        self.state.armoury.slash_brightness = next;
+        if self.demo.is_none() {
+            self.daemon.set_slash(
+                self.state.armoury.slash_enabled,
+                self.state.armoury.slash_mode.clone(),
+                next,
+            );
+        }
+        self.set_toast(format!("Slash LED Brightness -> {}", next), false);
+    }
+
+    fn toggle_slash_enabled(&mut self) {
+        let next = !self.state.armoury.slash_enabled;
+        self.state.armoury.slash_enabled = next;
+        if self.demo.is_none() {
+            self.daemon.set_slash(
+                next,
+                self.state.armoury.slash_mode.clone(),
+                self.state.armoury.slash_brightness,
+            );
+        }
+        self.set_toast(
+            format!("Slash LED -> {}", if next { "ON" } else { "OFF" }),
+            false,
+        );
+    }
+
+    fn kill_or_inspect_pid(&mut self, pid: u32, name: &str, sig: u8) {
+        let sig_label = if sig == 9 { "SIGKILL" } else { "SIGTERM" };
+        if self.demo.is_some() {
+            self.set_toast(
+                format!("Demo {} sent to {} (PID {})", sig_label, name, pid),
+                false,
+            );
+        } else {
+            self.processes.send_signal(pid, sig);
+            self.set_toast(
+                format!("Sent {} to {} (PID {})", sig_label, name, pid),
+                false,
+            );
+        }
+    }
+
+    fn jump_to_process_inspector(&mut self, pid: u32, name: &str) {
+        self.switch_tab(ActiveTab::Processes);
+        if self
+            .proc_tab
+            .snapshot
+            .processes
+            .iter()
+            .any(|p| p.pid == pid)
+        {
+            self.set_inspected_process(Some(pid));
+            self.set_toast(format!("Inspecting {} (PID {})", name, pid), false);
+        } else {
+            self.proc_tab.options.filter = name.to_string();
+            self.proc_tab.sync_selection();
+            self.set_toast(format!("Filtered processes by '{}'", name), false);
+        }
+    }
+
+    fn export_snapshot(&mut self, json: bool) {
+        let alerts = self.active_diagnostics();
+        let (ext, content) = if json {
+            (
+                "json",
+                build_diagnostic_json(
+                    &self.state,
+                    &self.telemetry,
+                    &self.tools,
+                    &self.toolbox,
+                    &alerts,
+                ),
+            )
+        } else {
+            (
+                "md",
+                build_diagnostic_markdown(
+                    &self.state,
+                    &self.telemetry,
+                    &self.tools,
+                    &self.toolbox,
+                    &alerts,
+                ),
+            )
+        };
+        match write_diagnostic_snapshot(ext, &content) {
+            Ok(path) => {
+                self.set_toast(format!("Exported -> {}", path.display()), false);
+            }
+            Err(e) => {
+                self.set_toast(format!("Export failed: {}", e), true);
+            }
+        }
+    }
+
+    fn trigger_mpris(&mut self, cmd: MprisCommand) {
+        if self.demo.is_some() {
+            match cmd {
+                MprisCommand::PlayPause => {
+                    self.mpris.status = if self.mpris.status == "Playing" {
+                        "Paused".into()
+                    } else {
+                        "Playing".into()
+                    };
+                }
+                MprisCommand::Next => {
+                    let tracks = DemoSim::demo_tracks();
+                    self.demo_track_idx = (self.demo_track_idx + 1) % tracks.len();
+                    let (title, artist, len) = tracks[self.demo_track_idx];
+                    self.mpris.title = title.into();
+                    self.mpris.artist = artist.into();
+                    self.mpris.length_secs = len;
+                    self.mpris.position_secs = 0;
+                    self.mpris.status = "Playing".into();
+                }
+                MprisCommand::Previous => {
+                    let tracks = DemoSim::demo_tracks();
+                    self.demo_track_idx = (self.demo_track_idx + tracks.len() - 1) % tracks.len();
+                    let (title, artist, len) = tracks[self.demo_track_idx];
+                    self.mpris.title = title.into();
+                    self.mpris.artist = artist.into();
+                    self.mpris.length_secs = len;
+                    self.mpris.position_secs = 0;
+                    self.mpris.status = "Playing".into();
+                }
+            }
+            return;
+        }
+        self.audio_fft.send_mpris(cmd);
+    }
+
+    fn start_fan_curve_drag(&mut self, pos: ratatui::layout::Position) {
+        let rect = self.hitboxes.fan_graph_rect;
+        if rect.width < 2 || rect.height < 2 {
+            return;
+        }
+        self.panel_focus[ActiveTab::Overview.index()] = 2;
+        let pts = match self.fan_target {
+            FanCurveTarget::Cpu => &self.state.fan_curve.cpu_curve,
+            FanCurveTarget::Gpu => &self.state.fan_curve.gpu_curve,
+        };
+        if pts.is_empty() {
+            return;
+        }
+        let mut best_idx = 0usize;
+        let mut best_dist = f32::INFINITY;
+        for (i, pt) in pts.iter().enumerate() {
+            let xr = ((pt.temp.saturating_sub(30)) as f32 / 70.0).clamp(0.0, 1.0);
+            let yr = 1.0 - (pt.speed as f32 / 100.0).clamp(0.0, 1.0);
+            let nx = rect.x as f32 + rect.width.saturating_sub(1) as f32 * xr;
+            let ny = rect.y as f32 + rect.height.saturating_sub(1) as f32 * yr;
+            let d2 = (nx - pos.x as f32).powi(2) + (ny - pos.y as f32).powi(2);
+            if d2 < best_dist {
+                best_dist = d2;
+                best_idx = i;
+            }
+        }
+        self.drag_target = DragTarget::FanNode { index: best_idx };
+        self.edit_mode = EditMode::FanCurve {
+            point_index: best_idx,
+        };
+        self.apply_active_drag(pos);
+    }
+
+    fn start_battery_guard_drag(&mut self, pos: ratatui::layout::Position) {
+        if self.hitboxes.battery_blade_rect.width < 2 {
+            return;
+        }
+        self.panel_focus[ActiveTab::Overview.index()] = 1;
+        self.drag_target = DragTarget::BatteryGuard;
+        self.edit_mode = EditMode::Battery;
+        self.apply_active_drag(pos);
+    }
+
+    fn apply_active_drag(&mut self, pos: ratatui::layout::Position) {
+        match self.drag_target {
+            DragTarget::None => {}
+            DragTarget::FanNode { index } => {
+                let rect = self.hitboxes.fan_graph_rect;
+                let (temp, speed) = map_pos_to_fan_temp_speed(rect, pos.x, pos.y);
+                let pts = match self.fan_target {
+                    FanCurveTarget::Cpu => &mut self.state.fan_curve.cpu_curve,
+                    FanCurveTarget::Gpu => &mut self.state.fan_curve.gpu_curve,
+                };
+                update_fan_point_monotonic(pts, index, temp, speed);
+            }
+            DragTarget::BatteryGuard => {
+                let limit = map_pos_to_battery_limit(self.hitboxes.battery_blade_rect, pos.x);
+                self.state.charge_limit = limit;
+                self.springs.battery_limit.set_target(limit as f32);
+            }
+        }
+    }
+
+    fn finish_active_drag(&mut self, pos: ratatui::layout::Position) {
+        self.apply_active_drag(pos);
+        match self.drag_target {
+            DragTarget::None => {}
+            DragTarget::FanNode { .. } => {
+                if self.demo.is_some() {
+                    self.set_toast(
+                        format!("Demo {} fan curve updated", self.fan_target.label()),
+                        false,
+                    );
+                } else {
+                    self.daemon.set_fan_curve(self.state.fan_curve.clone());
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.get(2) {
+                    self.effects.trigger_action_pulse(r, self.theme.success);
+                }
+            }
+            DragTarget::BatteryGuard => {
+                if self.demo.is_some() {
+                    self.set_toast(
+                        format!("Demo battery limit -> {}%", self.state.charge_limit),
+                        false,
+                    );
+                } else {
+                    self.daemon.set_charge_limit(self.state.charge_limit);
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                    self.effects.trigger_action_pulse(r, self.theme.success);
+                }
+            }
+        }
+        self.drag_target = DragTarget::None;
+        self.edit_mode = EditMode::None;
+    }
+
     fn render_overview(
-        &self,
+        &mut self,
         area: Rect,
         buf: &mut ratatui::buffer::Buffer,
         icons: IconSet,
     ) -> Vec<Rect> {
         if area.width < 12 || area.height < 6 {
             return Vec::new();
+        }
+
+        let focused_panel = self.current_panel();
+        let time_rem = self
+            .tools
+            .upower_extra
+            .as_ref()
+            .and_then(|u| u.time_to_empty.as_deref().or(u.time_to_full.as_deref()));
+
+        if let Some(zoomed) = self.zoomed_panel {
+            let mut rects = vec![Rect::ZERO; 3];
+            if zoomed < 3 {
+                rects[zoomed] = area;
+            }
+            match zoomed {
+                0 => {
+                    PowerProfileSelector::new(self.state.power_profile, &self.theme)
+                        .icons(icons)
+                        .selected(self.selected_profile)
+                        .focused(true)
+                        .auto_profiles(self.state.ac_profile, self.state.battery_profile)
+                        .tuned_name(&self.tools.tuned.active_profile)
+                        .phase(self.phase_secs, self.reduced_motion)
+                        .render(area, buf);
+                }
+                1 => {
+                    BatteryKatana::new(self.state.charge_limit, &self.telemetry, &self.theme)
+                        .icons(icons)
+                        .animated_values(
+                            self.springs.battery_charge.value(),
+                            self.springs.battery_limit.value(),
+                        )
+                        .time_remaining(time_rem)
+                        .focused(true)
+                        .editing(self.edit_mode == EditMode::Battery)
+                        .phase(self.phase_secs, self.reduced_motion)
+                        .render_with_hitbox(area, buf, &mut self.hitboxes.battery_blade_rect);
+                }
+                2 => self.render_overview_right_panel(area, buf, icons, true, true),
+                _ => {}
+            }
+            return rects;
         }
 
         let content_chunks = Layout::default()
@@ -2887,8 +4521,6 @@ impl App {
             .spacing(if area.height >= 18 { 1 } else { 0 })
             .split(content_chunks[0]);
 
-        let focused_panel = self.current_panel();
-
         PowerProfileSelector::new(self.state.power_profile, &self.theme)
             .icons(icons)
             .selected(self.selected_profile)
@@ -2897,12 +4529,6 @@ impl App {
             .tuned_name(&self.tools.tuned.active_profile)
             .phase(self.phase_secs, self.reduced_motion)
             .render(left_chunks[0], buf);
-
-        let time_rem = self
-            .tools
-            .upower_extra
-            .as_ref()
-            .and_then(|u| u.time_to_empty.as_deref().or(u.time_to_full.as_deref()));
 
         BatteryKatana::new(self.state.charge_limit, &self.telemetry, &self.theme)
             .icons(icons)
@@ -2914,7 +4540,40 @@ impl App {
             .focused(focused_panel == 1)
             .editing(self.edit_mode == EditMode::Battery)
             .phase(self.phase_secs, self.reduced_motion)
-            .render(left_chunks[1], buf);
+            .render_with_hitbox(left_chunks[1], buf, &mut self.hitboxes.battery_blade_rect);
+
+        self.render_overview_right_panel(content_chunks[1], buf, icons, focused_panel == 2, false);
+
+        vec![left_chunks[0], left_chunks[1], content_chunks[1]]
+    }
+
+    fn render_overview_right_panel(
+        &mut self,
+        area: Rect,
+        buf: &mut ratatui::buffer::Buffer,
+        icons: IconSet,
+        focused: bool,
+        zoomed: bool,
+    ) {
+        if self.overview_show_chassis {
+            ChassisBlueprint {
+                hardware: &self.state,
+                telemetry: &self.telemetry,
+                tools: &self.tools,
+                selected: self.chassis_node,
+                focused,
+                zoomed,
+                panel_num: "³",
+                toggle_label: "Fan Curve",
+                phase_secs: self.phase_secs,
+                rotor_angle: self.rotor_angle,
+                reduced_motion: self.reduced_motion,
+                palette: &self.theme,
+                icons: &icons,
+            }
+            .render_with_hitbox(area, buf, &mut self.hitboxes.overview_mode_chip_rect);
+            return;
+        }
 
         let fan_selected_point = match self.edit_mode {
             EditMode::FanCurve { point_index } => Some(point_index),
@@ -2932,13 +4591,68 @@ impl App {
         .preset(self.fan_preset)
         .supported(self.state.fan_curves_supported)
         .selected_point(fan_selected_point)
-        .focused(focused_panel == 2)
+        .focused(focused)
         .editing(matches!(self.edit_mode, EditMode::FanCurve { .. }))
         .phase(self.phase_secs, self.rotor_angle, self.reduced_motion)
-        .render(content_chunks[1], buf);
-
-        vec![left_chunks[0], left_chunks[1], content_chunks[1]]
+        .render_with_hitbox(
+            area,
+            buf,
+            &mut self.hitboxes.fan_graph_rect,
+            &mut self.hitboxes.overview_mode_chip_rect,
+        );
     }
+}
+
+/// Update one fan curve control node while keeping temperatures strictly ascending
+/// (minimum 2°C spacing inside 30..=100°C) and speeds monotonically non-decreasing (0..=100%).
+pub fn update_fan_point_monotonic(
+    points: &mut [FanPoint],
+    index: usize,
+    target_temp: u8,
+    target_speed: u8,
+) {
+    if points.is_empty() || index >= points.len() {
+        return;
+    }
+    let min_temp = if index == 0 {
+        30
+    } else {
+        points[index - 1].temp.saturating_add(2)
+    };
+    let max_temp = if index + 1 >= points.len() {
+        100
+    } else {
+        points[index + 1].temp.saturating_sub(2)
+    };
+    points[index].temp = target_temp.clamp(min_temp, max_temp.max(min_temp));
+    points[index].speed = target_speed.min(100);
+
+    for i in (0..index).rev() {
+        if points[i].speed > points[i + 1].speed {
+            points[i].speed = points[i + 1].speed;
+        }
+    }
+    for i in (index + 1)..points.len() {
+        if points[i].speed < points[i - 1].speed {
+            points[i].speed = points[i - 1].speed;
+        }
+    }
+}
+
+fn map_pos_to_fan_temp_speed(rect: Rect, col: u16, row: u16) -> (u8, u8) {
+    let w = rect.width.saturating_sub(1).max(1) as f32;
+    let h = rect.height.saturating_sub(1).max(1) as f32;
+    let x_ratio = ((col.saturating_sub(rect.x)) as f32 / w).clamp(0.0, 1.0);
+    let y_ratio = 1.0 - ((row.saturating_sub(rect.y)) as f32 / h).clamp(0.0, 1.0);
+    let temp = (30.0 + x_ratio * 70.0).round().clamp(30.0, 100.0) as u8;
+    let speed = (y_ratio * 100.0).round().clamp(0.0, 100.0) as u8;
+    (temp, speed)
+}
+
+fn map_pos_to_battery_limit(rect: Rect, col: u16) -> u8 {
+    let w = rect.width.saturating_sub(1).max(1) as f32;
+    let ratio = ((col.saturating_sub(rect.x)) as f32 / w).clamp(0.0, 1.0);
+    (ratio * 100.0).round().clamp(20.0, 100.0) as u8
 }
 
 fn profile_to_idx(profile: PowerProfile) -> usize {

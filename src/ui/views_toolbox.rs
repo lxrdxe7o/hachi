@@ -17,6 +17,7 @@ pub struct ToolboxViewProps<'a> {
     pub state: &'a ToolboxState,
     pub focused_panel: usize,
     pub scroll: [usize; 4],
+    pub zoomed_panel: Option<usize>,
     pub updates_checking: bool,
     pub ping_running: bool,
     pub phase_secs: f32,
@@ -25,7 +26,7 @@ pub struct ToolboxViewProps<'a> {
     pub icons: &'a IconSet,
 }
 
-/// Render Tab 6 (Toolbox) as a 2x2 diagnostics grid and return panel Rects.
+/// Render Tab 6 (Toolbox) as a 2x2 diagnostics grid (or zoomed panel) and return panel Rects.
 pub fn render_toolbox_view(
     area: Rect,
     buf: &mut Buffer,
@@ -33,6 +34,21 @@ pub fn render_toolbox_view(
 ) -> Vec<Rect> {
     if area.width < 16 || area.height < 6 {
         return Vec::new();
+    }
+
+    if let Some(zoomed) = props.zoomed_panel {
+        let mut rects = vec![Rect::ZERO; 4];
+        if zoomed < 4 {
+            rects[zoomed] = area;
+        }
+        match zoomed {
+            0 => render_sysinfo_panel(area, buf, props, true),
+            1 => render_storage_panel(area, buf, props, true),
+            2 => render_health_panel(area, buf, props, true),
+            3 => render_net_panel(area, buf, props, true),
+            _ => {}
+        }
+        return rects;
     }
 
     let rows = Layout::default()
@@ -525,10 +541,20 @@ fn render_health_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_
 }
 
 fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, focused: bool) {
-    let hint = focused.then(|| hint_spans(&[("p", "Ping"), ("j/k", "Scroll")], props.palette));
+    let hint = focused.then(|| {
+        hint_spans(
+            &[
+                ("p", "Ping"),
+                ("k/K", "Kill"),
+                ("Enter", "Inspect"),
+                ("y", "Copy"),
+            ],
+            props.palette,
+        )
+    });
 
     let title = format!(
-        "⁴ {} Network Diagnostics · ip / ss / ping",
+        "⁴ {} Network & Socket Manager (portop)",
         props.icons.network
     );
     let inner = render_panel_block(
@@ -658,13 +684,22 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
     let sb_rect = Rect::new(inner.x, y, inner.width, avail_rows as u16);
     let row_w = inner.width.saturating_sub(if has_sb { 1 } else { 0 });
 
-    let addr_col_w = if row_w >= 44 { 24 } else { 15 };
-    let start = props.scroll[3].min(net.sockets.len().saturating_sub(1));
-    for sock in net.sockets.iter().skip(start).take(avail_rows) {
+    let addr_col_w = if row_w >= 44 { 22 } else { 14 };
+    let sel = props.scroll[3].min(net.sockets.len().saturating_sub(1));
+    let start = sel.saturating_sub(avail_rows.saturating_sub(1));
+    for (rel_idx, sock) in net.sockets.iter().skip(start).take(avail_rows).enumerate() {
         if y >= inner.bottom() {
             break;
         }
-        let proto_col = format!(" {:<4} ", truncate_chars(&sock.proto, 4));
+        let abs_idx = start + rel_idx;
+        let is_sel = abs_idx == sel;
+        if is_sel && focused {
+            buf.set_style(
+                Rect::new(inner.x, y, row_w, 1),
+                props.palette.row_highlight_style(),
+            );
+        }
+        let proto_col = format!("{:<4} ", truncate_chars(&sock.proto, 4));
         let addr_port = format!("{}:{}", sock.addr, sock.port);
         let addr_col = format!(
             "{:<w$} ",
@@ -676,8 +711,16 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
             (Some(p), None) => p.clone(),
             _ => "-".to_string(),
         };
-        let proc_w = (row_w as usize).saturating_sub(6 + addr_col_w + 1);
+        let proc_w = (row_w as usize).saturating_sub(8 + addr_col_w + 1);
         let line = Line::from(vec![
+            Span::styled(
+                if is_sel && focused {
+                    format!("{} ", props.icons.cursor)
+                } else {
+                    "  ".into()
+                },
+                props.palette.highlight_style(),
+            ),
             Span::styled(
                 proto_col,
                 Style::default().fg(if sock.proto == "tcp" {
@@ -699,7 +742,7 @@ fn render_net_panel(area: Rect, buf: &mut Buffer, props: &ToolboxViewProps<'_>, 
             sb_rect,
             net.sockets.len(),
             avail_rows,
-            start,
+            sel,
             props.palette,
         );
     }

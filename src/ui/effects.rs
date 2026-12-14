@@ -4,7 +4,7 @@ use std::time::Duration;
 use ratatui::{
     buffer::Buffer,
     layout::{Margin, Rect},
-    style::Color,
+    style::{Color, Modifier, Style},
 };
 use tachyonfx::{
     fx, CellFilter, Duration as FxDuration, Effect, EffectTimer, Interpolation, Shader,
@@ -114,13 +114,17 @@ impl EffectManager {
 
     /// Staggered startup sweep + coalesce cascade
     pub fn trigger_boot_cascade(&mut self, header_area: Rect, content_area: Rect, bg: Color) {
-        let header_fx = fx::sweep_in(
-            fx::Direction::LeftToRight,
-            10,
-            3,
-            bg,
-            EffectTimer::from_ms(220, Interpolation::ExpoOut),
-        );
+        let header_fx = if matches!(bg, Color::Rgb(..)) {
+            fx::sweep_in(
+                fx::Direction::LeftToRight,
+                10,
+                3,
+                bg,
+                EffectTimer::from_ms(220, Interpolation::ExpoOut),
+            )
+        } else {
+            fx::coalesce(EffectTimer::from_ms(180, Interpolation::ExpoOut))
+        };
         self.add("boot_header", header_fx, header_area);
 
         let content_fx = fx::delay(
@@ -133,8 +137,12 @@ impl EffectManager {
     /// Snappy, non-obscuring foreground settle when switching tabs
     pub fn trigger_tab_transition(&mut self, area: Rect, going_right: bool, bg: Color) {
         let _ = going_right;
-        let tint = lerp_rgb(bg, Color::Rgb(210, 224, 240), 0.55);
-        let transition = fx::fade_from_fg(tint, EffectTimer::from_ms(75, Interpolation::ExpoOut));
+        let transition = if matches!(bg, Color::Rgb(..)) {
+            let tint = lerp_rgb(bg, Color::Rgb(210, 224, 240), 0.55);
+            fx::fade_from_fg(tint, EffectTimer::from_ms(75, Interpolation::ExpoOut))
+        } else {
+            fx::coalesce(EffectTimer::from_ms(80, Interpolation::ExpoOut))
+        };
         self.add("tab_transition", transition, area);
     }
 
@@ -373,9 +381,18 @@ impl AmbientEngine {
     }
 
     pub fn render_with_palette(&self, buf: &mut Buffer, area: Rect, palette: &ThemePalette) {
-        if self.mode == AmbientMode::Off || area.width == 0 || area.height == 0 {
+        if self.mode == AmbientMode::Off || palette.no_color || area.width == 0 || area.height == 0
+        {
             return;
         }
+
+        let is_rgb = matches!(palette.primary, Color::Rgb(..))
+            && matches!(palette.secondary, Color::Rgb(..));
+        let bg_anchor = if matches!(palette.bg, Color::Rgb(..)) {
+            palette.bg
+        } else {
+            Color::Rgb(22, 24, 34)
+        };
 
         match self.mode {
             AmbientMode::Sakura => {
@@ -392,15 +409,20 @@ impl AmbientEngine {
                         SAKURA_NEAR
                             [(p.char_idx + (self.time_secs * 0.8) as usize) % SAKURA_NEAR.len()]
                     };
-                    let dim_color = lerp_rgb(palette.bg, palette.secondary, 0.35);
-                    let bright_color = lerp_rgb(palette.secondary, Color::Rgb(255, 220, 235), 0.3);
-                    let depth_t = match p.layer {
-                        0 => 0.18 * p.alpha,
-                        1 => 0.45 * p.alpha,
-                        _ => 0.72 * p.alpha,
+                    let (color, dim) = if is_rgb {
+                        let dim_color = lerp_rgb(bg_anchor, palette.secondary, 0.35);
+                        let bright_color =
+                            lerp_rgb(palette.secondary, Color::Rgb(255, 220, 235), 0.3);
+                        let depth_t = match p.layer {
+                            0 => 0.18 * p.alpha,
+                            1 => 0.45 * p.alpha,
+                            _ => 0.72 * p.alpha,
+                        };
+                        (lerp_rgb(dim_color, bright_color, depth_t), false)
+                    } else {
+                        (palette.secondary, p.layer == 0)
                     };
-                    let color = lerp_rgb(dim_color, bright_color, depth_t);
-                    set_empty_bg_cell(buf, x, y, ch, color, palette.bg);
+                    set_empty_bg_cell(buf, x, y, ch, color, dim, palette.bg);
                 }
             }
             AmbientMode::Embers => {
@@ -414,13 +436,24 @@ impl AmbientEngine {
                     }
                     let idx = (p.layer as usize + p.char_idx) % EMBER_GLYPHS.len();
                     let ch = EMBER_GLYPHS[idx];
-                    let base = lerp_rgb(
-                        cool_spark,
-                        hot_spark,
-                        (p.layer as f32 / 2.0) * 0.7 + self.thermal_heat * 0.3,
-                    );
-                    let color = lerp_rgb(palette.bg, base, 0.25 + 0.45 * p.alpha);
-                    set_empty_bg_cell(buf, x, y, ch, color, palette.bg);
+                    let (color, dim) = if is_rgb {
+                        let base = lerp_rgb(
+                            cool_spark,
+                            hot_spark,
+                            (p.layer as f32 / 2.0) * 0.7 + self.thermal_heat * 0.3,
+                        );
+                        (lerp_rgb(bg_anchor, base, 0.25 + 0.45 * p.alpha), false)
+                    } else {
+                        (
+                            if p.layer == 2 {
+                                palette.warning
+                            } else {
+                                palette.accent
+                            },
+                            p.layer == 0,
+                        )
+                    };
+                    set_empty_bg_cell(buf, x, y, ch, color, dim, palette.bg);
                 }
             }
             AmbientMode::CyberRain => {
@@ -435,13 +468,18 @@ impl AmbientEngine {
                         }
                         let ch_idx = (s.seed + tick + offset as usize * 3) % RAIN_GLYPHS.len();
                         let ch = RAIN_GLYPHS[ch_idx];
-                        let color = if offset == 0 {
-                            lerp_rgb(palette.primary, Color::Rgb(235, 250, 255), 0.45)
+                        let (color, dim) = if is_rgb {
+                            let c = if offset == 0 {
+                                lerp_rgb(palette.primary, Color::Rgb(235, 250, 255), 0.45)
+                            } else {
+                                let fade = 1.0 - (offset as f32 / (s.trail_len as f32 + 1.0));
+                                lerp_rgb(bg_anchor, palette.primary, fade * 0.48)
+                            };
+                            (c, false)
                         } else {
-                            let fade = 1.0 - (offset as f32 / (s.trail_len as f32 + 1.0));
-                            lerp_rgb(palette.bg, palette.primary, fade * 0.48)
+                            (palette.primary, offset > 1)
                         };
-                        set_empty_bg_cell(buf, x, py as u16, ch, color, palette.bg);
+                        set_empty_bg_cell(buf, x, py as u16, ch, color, dim, palette.bg);
                     }
                 }
             }
@@ -463,12 +501,24 @@ impl AmbientEngine {
     }
 }
 
-fn set_empty_bg_cell(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color, expected_bg: Color) {
+fn set_empty_bg_cell(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    ch: char,
+    fg: Color,
+    dim: bool,
+    expected_bg: Color,
+) {
     if let Some(cell) = buf.cell_mut((x, y)) {
         if cell.symbol() == " "
             && (cell.bg == Color::Reset || cell.bg == expected_bg || cell.bg == colors::VOID_BLACK)
         {
-            cell.set_char(ch).set_fg(fg);
+            let mut style = Style::default().fg(fg);
+            if dim {
+                style = style.add_modifier(Modifier::DIM);
+            }
+            cell.set_char(ch).set_style(style);
         }
     }
 }

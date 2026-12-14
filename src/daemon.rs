@@ -281,6 +281,191 @@ impl FanCurve {
     }
 }
 
+/// Active hardware control backend
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HardwareBackend {
+    AsusDbus,
+    GenericLinux,
+    Demo,
+    #[default]
+    Offline,
+}
+
+impl HardwareBackend {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::AsusDbus => "asusd",
+            Self::GenericLinux => "linux",
+            Self::Demo => "DEMO",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::AsusDbus => "asusd",
+            Self::GenericLinux => "linux",
+            Self::Demo => "demo",
+            Self::Offline => "offline",
+        }
+    }
+}
+
+/// Keyboard / chassis Aura RGB effect mode (`asusd` 6.x `asusctl aura effect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuraMode {
+    #[default]
+    Static,
+    Breathe,
+    RainbowCycle,
+    RainbowWave,
+    Pulse,
+    Stars,
+    Rain,
+}
+
+impl AuraMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::Breathe => "Breathe",
+            Self::RainbowCycle => "Rainbow",
+            Self::RainbowWave => "Wave",
+            Self::Pulse => "Pulse",
+            Self::Stars => "Stars",
+            Self::Rain => "Rain",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Breathe => "breathe",
+            Self::RainbowCycle => "rainbow-cycle",
+            Self::RainbowWave => "rainbow-wave",
+            Self::Pulse => "pulse",
+            Self::Stars => "stars",
+            Self::Rain => "rain",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Static => Self::Breathe,
+            Self::Breathe => Self::RainbowCycle,
+            Self::RainbowCycle => Self::RainbowWave,
+            Self::RainbowWave => Self::Pulse,
+            Self::Pulse => Self::Stars,
+            Self::Stars => Self::Rain,
+            Self::Rain => Self::Static,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Static => Self::Rain,
+            Self::Breathe => Self::Static,
+            Self::RainbowCycle => Self::Breathe,
+            Self::RainbowWave => Self::RainbowCycle,
+            Self::Pulse => Self::RainbowWave,
+            Self::Stars => Self::Pulse,
+            Self::Rain => Self::Stars,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuraSpeed {
+    Low,
+    #[default]
+    Med,
+    High,
+}
+
+impl AuraSpeed {
+    pub fn as_cli(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Med => "med",
+            Self::High => "high",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Med,
+            Self::Med => Self::High,
+            Self::High => Self::Low,
+        }
+    }
+}
+
+/// Automatic RGB color linkage mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuraLinkMode {
+    #[default]
+    Manual,
+    ThemeSync,
+    ThermalAura,
+}
+
+impl AuraLinkMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::ThemeSync => "Theme-Sync",
+            Self::ThermalAura => "Thermal",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Manual => Self::ThemeSync,
+            Self::ThemeSync => Self::ThermalAura,
+            Self::ThermalAura => Self::Manual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuraState {
+    pub mode: AuraMode,
+    pub color1: (u8, u8, u8),
+    pub color2: (u8, u8, u8),
+    pub speed: AuraSpeed,
+    pub link_mode: AuraLinkMode,
+    pub supported: bool,
+}
+
+impl Default for AuraState {
+    fn default() -> Self {
+        Self {
+            mode: AuraMode::Static,
+            color1: (212, 168, 83),
+            color2: (196, 85, 85),
+            speed: AuraSpeed::Med,
+            link_mode: AuraLinkMode::Manual,
+            supported: false,
+        }
+    }
+}
+
+/// ASUS Armoury firmware attributes + Slash LED bar state (`asusctl armoury` / `asusctl slash`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArmouryState {
+    pub supported: bool,
+    pub ppt_pl1_spl: Option<u32>,
+    pub ppt_pl1_range: (u32, u32),
+    pub ppt_pl2_sppt: Option<u32>,
+    pub ppt_pl2_range: (u32, u32),
+    pub panel_overdrive: Option<bool>,
+    pub mini_led_mode: Option<bool>,
+    pub slash_supported: bool,
+    pub slash_enabled: bool,
+    pub slash_mode: String,
+    pub slash_brightness: u8,
+}
+
 /// Current hardware state snapshot
 #[derive(Debug, Clone, Default)]
 pub struct HardwareState {
@@ -299,7 +484,10 @@ pub struct HardwareState {
     pub display_brightness: Option<u8>,
     pub kbd_brightness: u8,
     pub kbd_max_brightness: u8,
+    pub aura: AuraState,
+    pub armoury: ArmouryState,
     pub connected: bool,
+    pub backend: HardwareBackend,
 }
 
 /// Intents sent from UI to Hardware Actor
@@ -327,6 +515,21 @@ pub enum HardwareIntent {
     SetDisplayBrightness(u8),
     /// Set keyboard backlight brightness (0..=kbd_max_brightness)
     SetKbdBrightness(u8),
+    /// Apply an Aura RGB effect via `asusctl aura effect`
+    SetAuraEffect {
+        mode: AuraMode,
+        color1: (u8, u8, u8),
+        color2: (u8, u8, u8),
+        speed: AuraSpeed,
+    },
+    /// Set an Armoury firmware attribute via `asusctl armoury set`
+    SetArmouryAttr { attr: String, value: String },
+    /// Configure Slash LED bar via `asusctl slash`
+    SetSlash {
+        enabled: bool,
+        mode: String,
+        brightness: u8,
+    },
     /// Shutdown the actor
     Shutdown,
 }
@@ -527,6 +730,204 @@ fn extract_fan_points_from_text(line: &str) -> Vec<FanPoint> {
     points
 }
 
+/// Format an `(R, G, B)` tuple as lowercase 6-char hex for `asusctl aura effect`.
+pub fn format_rgb_hex(rgb: (u8, u8, u8)) -> String {
+    format!("{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
+}
+
+/// Map CPU temperature (°C) smoothly from cool cyan -> emerald -> amber -> crimson.
+pub fn thermal_rgb_for_temp(temp_c: f32) -> (u8, u8, u8) {
+    let lerp = |a: (u8, u8, u8), b: (u8, u8, u8), t: f32| -> (u8, u8, u8) {
+        let t = t.clamp(0.0, 1.0);
+        (
+            (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round() as u8,
+            (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round() as u8,
+            (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round() as u8,
+        )
+    };
+    let cyan = (70, 195, 235);
+    let green = (95, 215, 130);
+    let amber = (235, 175, 65);
+    let crimson = (235, 65, 70);
+    if temp_c <= 45.0 {
+        cyan
+    } else if temp_c <= 62.0 {
+        lerp(cyan, green, (temp_c - 45.0) / 17.0)
+    } else if temp_c <= 76.0 {
+        lerp(green, amber, (temp_c - 62.0) / 14.0)
+    } else if temp_c < 88.0 {
+        lerp(amber, crimson, (temp_c - 76.0) / 12.0)
+    } else {
+        crimson
+    }
+}
+
+/// Build the CLI arguments passed to `asusctl` for applying an Aura effect.
+pub(crate) fn aura_cli_args(
+    mode: AuraMode,
+    color1: (u8, u8, u8),
+    color2: (u8, u8, u8),
+    speed: AuraSpeed,
+) -> Vec<String> {
+    let hex1 = format_rgb_hex(color1);
+    let hex2 = format_rgb_hex(color2);
+    let mut args = vec!["aura".into(), "effect".into(), mode.cli_name().into()];
+    match mode {
+        AuraMode::Static | AuraMode::Pulse => {
+            args.extend(["-c".into(), hex1]);
+        }
+        AuraMode::Breathe | AuraMode::Stars => {
+            args.extend([
+                "--colour".into(),
+                hex1,
+                "--colour2".into(),
+                hex2,
+                "--speed".into(),
+                speed.as_cli().into(),
+            ]);
+        }
+        AuraMode::RainbowCycle | AuraMode::RainbowWave | AuraMode::Rain => {
+            args.extend(["--speed".into(), speed.as_cli().into()]);
+        }
+    }
+    args
+}
+
+/// Parse `asusctl armoury list` output into an `ArmouryState`.
+pub(crate) fn parse_asusctl_armoury_list(output: &str) -> ArmouryState {
+    let mut st = ArmouryState {
+        ppt_pl1_range: (15, 80),
+        ppt_pl2_range: (25, 115),
+        slash_mode: "Flux".into(),
+        slash_brightness: 128,
+        ..Default::default()
+    };
+    let mut cur_attr: Option<String> = None;
+
+    for raw_line in output.lines() {
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        if indent == 0 {
+            let header = lower.trim_end_matches(':');
+            for key in [
+                "ppt_pl1_spl",
+                "ppt_pl2_sppt",
+                "panel_overdrive",
+                "mini_led_mode",
+            ] {
+                if header.starts_with(key) {
+                    cur_attr = Some(key.to_string());
+                    st.supported = true;
+                    break;
+                }
+            }
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                apply_armoury_kv(&mut st, cur_attr.as_deref(), "current", rhs);
+            }
+            continue;
+        }
+
+        if let Some((k, v)) = trimmed.split_once(':') {
+            apply_armoury_kv(
+                &mut st,
+                cur_attr.as_deref(),
+                &k.trim().to_ascii_lowercase(),
+                v,
+            );
+        }
+    }
+
+    st
+}
+
+fn parse_first_u32(s: &str) -> Option<u32> {
+    let digits: String = s
+        .trim()
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+fn parse_boolish(s: &str) -> Option<bool> {
+    let low = s.trim().to_ascii_lowercase();
+    if low == "1" || low == "true" || low == "on" || low == "enabled" {
+        Some(true)
+    } else if low == "0" || low == "false" || low == "off" || low == "disabled" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn apply_armoury_kv(st: &mut ArmouryState, attr: Option<&str>, key: &str, val: &str) {
+    let Some(attr) = attr else {
+        return;
+    };
+    let v = val.trim();
+    match attr {
+        "ppt_pl1_spl" => {
+            if key.contains("current") || key == attr {
+                if let Some(n) = parse_first_u32(v) {
+                    st.ppt_pl1_spl = Some(n);
+                }
+            } else if key.contains("min") {
+                if let Some(n) = parse_first_u32(v) {
+                    st.ppt_pl1_range.0 = n;
+                }
+            } else if key.contains("max") {
+                if let Some(n) = parse_first_u32(v) {
+                    st.ppt_pl1_range.1 = n.max(st.ppt_pl1_range.0 + 5);
+                }
+            } else if key.contains("possible") {
+                if let Some((a, b)) = v.split_once("..=").or_else(|| v.split_once("..")) {
+                    if let (Some(lo), Some(hi)) = (parse_first_u32(a), parse_first_u32(b)) {
+                        st.ppt_pl1_range = (lo, hi.max(lo + 5));
+                    }
+                }
+            }
+        }
+        "ppt_pl2_sppt" => {
+            if key.contains("current") || key == attr {
+                if let Some(n) = parse_first_u32(v) {
+                    st.ppt_pl2_sppt = Some(n);
+                }
+            } else if key.contains("min") {
+                if let Some(n) = parse_first_u32(v) {
+                    st.ppt_pl2_range.0 = n;
+                }
+            } else if key.contains("max") {
+                if let Some(n) = parse_first_u32(v) {
+                    st.ppt_pl2_range.1 = n.max(st.ppt_pl2_range.0 + 5);
+                }
+            } else if key.contains("possible") {
+                if let Some((a, b)) = v.split_once("..=").or_else(|| v.split_once("..")) {
+                    if let (Some(lo), Some(hi)) = (parse_first_u32(a), parse_first_u32(b)) {
+                        st.ppt_pl2_range = (lo, hi.max(lo + 5));
+                    }
+                }
+            }
+        }
+        "panel_overdrive" => {
+            if (key.contains("current") || key == attr) && parse_boolish(v).is_some() {
+                st.panel_overdrive = parse_boolish(v);
+            }
+        }
+        "mini_led_mode" => {
+            if (key.contains("current") || key == attr) && parse_boolish(v).is_some() {
+                st.mini_led_mode = parse_boolish(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn run_cli(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
     let fut = tokio::process::Command::new(cmd).args(args).output();
     match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
@@ -547,6 +948,401 @@ async fn run_cli(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<String, 
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!("{} timed out", cmd)),
     }
+}
+
+/// Parse `powerprofilesctl get` output into a `PowerProfile`.
+pub(crate) fn parse_powerprofilesctl_get(output: &str) -> Option<PowerProfile> {
+    match output.trim().to_ascii_lowercase().as_str() {
+        "power-saver" | "quiet" => Some(PowerProfile::Quiet),
+        "balanced" => Some(PowerProfile::Balanced),
+        "performance" => Some(PowerProfile::Performance),
+        _ => None,
+    }
+}
+
+fn power_profile_ppd_arg(profile: PowerProfile) -> &'static str {
+    match profile {
+        PowerProfile::Quiet => "power-saver",
+        PowerProfile::Balanced => "balanced",
+        PowerProfile::Performance => "performance",
+    }
+}
+
+async fn probe_generic_power_profile() -> Option<PowerProfile> {
+    let out = run_cli("powerprofilesctl", &["get"], 1).await.ok()?;
+    parse_powerprofilesctl_get(&out)
+}
+
+async fn set_generic_power_profile(profile: PowerProfile) -> Result<(), String> {
+    let arg = power_profile_ppd_arg(profile);
+    run_cli("powerprofilesctl", &["set", arg], 2)
+        .await
+        .map(|_| ())
+}
+
+fn read_sysfs_charge_limit() -> Option<u8> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(path.join("charge_control_end_threshold")) {
+            if let Ok(val) = raw.trim().parse::<u8>() {
+                return Some(val.clamp(20, 100));
+            }
+        }
+    }
+    None
+}
+
+fn write_sysfs_charge_limit(limit: u8) -> Result<(), String> {
+    let clamped = limit.clamp(20, 100);
+    let entries = std::fs::read_dir("/sys/class/power_supply")
+        .map_err(|e| format!("Failed to inspect /sys/class/power_supply: {}", e))?;
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        let threshold_path = path.join("charge_control_end_threshold");
+        if threshold_path.exists() {
+            return std::fs::write(&threshold_path, format!("{}\n", clamped)).map_err(|e| {
+                format!(
+                    "Failed writing {} (try sudo or udev rule): {}",
+                    threshold_path.display(),
+                    e
+                )
+            });
+        }
+    }
+    Err("No battery charge_control_end_threshold found in sysfs".into())
+}
+
+fn read_sysfs_backlight_pct() -> Option<u8> {
+    let entries = std::fs::read_dir("/sys/class/backlight").ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let cur = std::fs::read_to_string(dir.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())?;
+        let max = std::fs::read_to_string(dir.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())?;
+        if max > 0.0 {
+            return Some(((cur / max) * 100.0).round().clamp(0.0, 100.0) as u8);
+        }
+    }
+    None
+}
+
+fn read_sysfs_kbd_backlight() -> Option<(u8, u8)> {
+    let entries = std::fs::read_dir("/sys/class/leds").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains("kbd_backlight") {
+            let dir = entry.path();
+            let cur = std::fs::read_to_string(dir.join("brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok())?;
+            let max = std::fs::read_to_string(dir.join("max_brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(3)
+                .max(1);
+            return Some((cur.min(max), max));
+        }
+    }
+    None
+}
+
+async fn collect_hardware_state(conn: Option<&Connection>) -> (HardwareState, Vec<u32>, bool) {
+    let mut state = HardwareState {
+        connected: false,
+        backend: HardwareBackend::Offline,
+        charge_limit: 80,
+        kbd_max_brightness: 3,
+        fan_curve: FanCurve::default_curve(),
+        ..Default::default()
+    };
+    let mut profile_choices = Vec::new();
+    let mut asusd_ok = false;
+
+    if let Some(conn) = conn {
+        if let Ok(proxy) = AsusPlatformProxy::new(conn).await {
+            if let Ok(profile) = proxy.platform_profile().await {
+                asusd_ok = true;
+                state.power_profile = PowerProfile::from_u32(profile);
+            }
+            if asusd_ok {
+                if let Ok(choices) = proxy.platform_profile_choices().await {
+                    state.profile_choices = choices.clone();
+                    profile_choices = choices;
+                }
+                if let Ok(ac_p) = proxy.platform_profile_on_ac().await {
+                    state.ac_profile = PowerProfile::from_u32(ac_p);
+                }
+                if let Ok(bat_p) = proxy.platform_profile_on_battery().await {
+                    state.battery_profile = PowerProfile::from_u32(bat_p);
+                }
+                if let Ok(v) = proxy.change_platform_profile_on_ac().await {
+                    state.change_profile_on_ac = v;
+                }
+                if let Ok(v) = proxy.change_platform_profile_on_battery().await {
+                    state.change_profile_on_battery = v;
+                }
+                if let Ok(v) = proxy.platform_profile_linked_epp().await {
+                    state.linked_epp = v;
+                }
+                if let Ok(limit) = proxy.charge_control_end_threshold().await {
+                    state.charge_limit = limit;
+                }
+                if let Ok(ver) = proxy.version().await {
+                    state.asusd_version = ver;
+                }
+                if let Ok(props) = proxy.supported_properties().await {
+                    state.supported_properties = props;
+                }
+            }
+        }
+
+        if asusd_ok {
+            if let Ok(bl_proxy) = AsusBacklightProxy::new(conn).await {
+                if let Ok(val) = bl_proxy.primary_brightness().await {
+                    state.display_brightness = Some(val.clamp(0, 100) as u8);
+                }
+            }
+        }
+
+        if let Ok(kbd_proxy) = UPowerKbdBacklightProxy::new(conn).await {
+            if let Ok(max) = kbd_proxy.get_max_brightness().await {
+                state.kbd_max_brightness = max.clamp(1, 10) as u8;
+            }
+            if let Ok(cur) = kbd_proxy.get_brightness().await {
+                state.kbd_brightness = cur.clamp(0, state.kbd_max_brightness as i32) as u8;
+            }
+        }
+    }
+
+    if asusd_ok {
+        state.backend = HardwareBackend::AsusDbus;
+        state.connected = true;
+        state.aura.supported = true;
+
+        // Probe fan curves via asusctl (non-fatal if unsupported on board)
+        if let Ok(output) = run_cli(
+            "asusctl",
+            &["fan-curve", "--mod-profile", state.power_profile.as_str()],
+            2,
+        )
+        .await
+        {
+            if let Some((enabled, cpu, gpu)) = parse_asusctl_fan_curve(&output) {
+                state.fan_curves_supported = true;
+                state.fan_curve = FanCurve {
+                    cpu_curve: cpu,
+                    gpu_curve: gpu,
+                    enabled,
+                };
+            }
+        }
+
+        // Probe asusctl armoury & slash capabilities (non-fatal)
+        if let Ok(arm_out) = run_cli("asusctl", &["armoury", "list"], 2).await {
+            state.armoury = parse_asusctl_armoury_list(&arm_out);
+        }
+        if let Ok(slash_out) = run_cli("asusctl", &["slash", "--list"], 2).await {
+            if !slash_out.contains("UnknownInterface") && !slash_out.trim().is_empty() {
+                state.armoury.slash_supported = true;
+                if let Some(first_mode) = slash_out
+                    .lines()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty() && !l.ends_with(':'))
+                {
+                    state.armoury.slash_mode = first_mode.to_string();
+                }
+            }
+        }
+    } else {
+        let mut generic_ok = false;
+        if let Some(ppd) = probe_generic_power_profile().await {
+            state.power_profile = ppd;
+            generic_ok = true;
+        }
+        if let Some(limit) = read_sysfs_charge_limit() {
+            state.charge_limit = limit;
+            generic_ok = true;
+        }
+        if state.display_brightness.is_none() {
+            if let Some(pct) = read_sysfs_backlight_pct() {
+                state.display_brightness = Some(pct);
+                generic_ok = true;
+            }
+        }
+        if let Some((cur, max)) = read_sysfs_kbd_backlight() {
+            state.kbd_brightness = cur;
+            state.kbd_max_brightness = max;
+            generic_ok = true;
+        }
+        if generic_ok {
+            state.backend = HardwareBackend::GenericLinux;
+            state.connected = true;
+        }
+    }
+
+    let fan_supported = state.fan_curves_supported;
+    (state, profile_choices, fan_supported)
+}
+
+/// Probe hardware state once with tight timeouts for one-shot CLI subcommands.
+pub async fn probe_hardware_once() -> HardwareState {
+    let conn = tokio::time::timeout(Duration::from_millis(500), Connection::system())
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    let fut = collect_hardware_state(conn.as_ref());
+    match tokio::time::timeout(Duration::from_millis(750), fut).await {
+        Ok((state, _, _)) => state,
+        Err(_) => HardwareState::default(),
+    }
+}
+
+/// Set power profile directly from the CLI (`asusd` D-Bus -> `asusctl` -> `powerprofilesctl`).
+pub async fn cli_set_power_profile(profile: PowerProfile) -> Result<String, String> {
+    if let Ok(Ok(conn)) =
+        tokio::time::timeout(Duration::from_millis(500), Connection::system()).await
+    {
+        if let Ok(proxy) = AsusPlatformProxy::new(&conn).await {
+            let choices = proxy.platform_profile_choices().await.unwrap_or_default();
+            let raw = if profile == PowerProfile::Quiet && choices.contains(&2) {
+                2
+            } else {
+                profile.to_u32()
+            };
+            if proxy.set_platform_profile(raw).await.is_ok() {
+                return Ok(format!("Power profile set to {} (asusd)", profile));
+            }
+        }
+    }
+    if run_cli("asusctl", &["profile", "set", profile.as_str()], 2)
+        .await
+        .is_ok()
+    {
+        return Ok(format!("Power profile set to {} (asusctl)", profile));
+    }
+    set_generic_power_profile(profile)
+        .await
+        .map(|()| format!("Power profile set to {} (powerprofilesctl)", profile))
+}
+
+/// Set battery charge limit directly from the CLI (`asusd` D-Bus -> `asusctl` -> sysfs).
+pub async fn cli_set_charge_limit(limit: u8) -> Result<String, String> {
+    let clamped = limit.clamp(20, 100);
+    if let Ok(Ok(conn)) =
+        tokio::time::timeout(Duration::from_millis(500), Connection::system()).await
+    {
+        if let Ok(proxy) = AsusPlatformProxy::new(&conn).await {
+            if proxy
+                .set_charge_control_end_threshold(clamped)
+                .await
+                .is_ok()
+            {
+                return Ok(format!("Battery charge limit set to {}% (asusd)", clamped));
+            }
+        }
+    }
+    let limit_str = clamped.to_string();
+    if run_cli("asusctl", &["battery", "limit", &limit_str], 2)
+        .await
+        .is_ok()
+    {
+        return Ok(format!(
+            "Battery charge limit set to {}% (asusctl)",
+            clamped
+        ));
+    }
+    write_sysfs_charge_limit(clamped)
+        .map(|()| format!("Battery charge limit set to {}% (sysfs)", clamped))
+}
+
+/// Apply a fan curve preset to CPU & GPU fans via `asusctl`.
+pub async fn cli_set_fan_preset(preset: FanPreset) -> Result<String, String> {
+    let hw = probe_hardware_once().await;
+    let prof = hw.power_profile.as_str();
+    let data = format_fan_curve_data(&preset.points());
+    run_cli(
+        "asusctl",
+        &[
+            "fan-curve",
+            "--mod-profile",
+            prof,
+            "--fan",
+            "cpu",
+            "--data",
+            &data,
+        ],
+        3,
+    )
+    .await?;
+    let _ = run_cli(
+        "asusctl",
+        &[
+            "fan-curve",
+            "--mod-profile",
+            prof,
+            "--fan",
+            "gpu",
+            "--data",
+            &data,
+        ],
+        3,
+    )
+    .await;
+    let _ = run_cli(
+        "asusctl",
+        &[
+            "fan-curve",
+            "--mod-profile",
+            prof,
+            "--enable-fan-curves",
+            "true",
+        ],
+        3,
+    )
+    .await;
+    Ok(format!(
+        "Applied {} fan preset for {} profile",
+        preset.label(),
+        prof
+    ))
+}
+
+/// Enable or disable custom fan curves via `asusctl`.
+pub async fn cli_set_fan_enabled(enabled: bool) -> Result<String, String> {
+    let hw = probe_hardware_once().await;
+    let prof = hw.power_profile.as_str();
+    let flag = if enabled { "true" } else { "false" };
+    run_cli(
+        "asusctl",
+        &[
+            "fan-curve",
+            "--mod-profile",
+            prof,
+            "--enable-fan-curves",
+            flag,
+        ],
+        3,
+    )
+    .await?;
+    Ok(format!(
+        "Custom fan curves {} for {} profile",
+        if enabled { "enabled" } else { "disabled" },
+        prof
+    ))
 }
 
 // =============================================================================
@@ -581,10 +1377,7 @@ impl HardwareActor {
         use futures::StreamExt;
 
         self.connect().await;
-
-        if self.connection.is_some() {
-            self.refresh_state().await;
-        }
+        self.refresh_state().await;
 
         let mut property_stream = if let Some(conn) = &self.connection {
             match AsusPlatformProxy::new(conn).await {
@@ -610,6 +1403,20 @@ impl HardwareActor {
                         HardwareIntent::ResetFanCurveDefault => self.reset_fan_curve_default().await,
                         HardwareIntent::SetDisplayBrightness(b) => self.set_display_brightness(b).await,
                         HardwareIntent::SetKbdBrightness(b) => self.set_kbd_brightness(b).await,
+                        HardwareIntent::SetAuraEffect {
+                            mode,
+                            color1,
+                            color2,
+                            speed,
+                        } => self.set_aura_effect(mode, color1, color2, speed).await,
+                        HardwareIntent::SetArmouryAttr { attr, value } => {
+                            self.set_armoury_attr(&attr, &value).await
+                        }
+                        HardwareIntent::SetSlash {
+                            enabled,
+                            mode,
+                            brightness,
+                        } => self.set_slash(enabled, &mode, brightness).await,
                         HardwareIntent::Shutdown => break,
                     }
                 }
@@ -636,13 +1443,9 @@ impl HardwareActor {
         match Connection::system().await {
             Ok(conn) => {
                 self.connection = Some(conn);
-                let _ = self.update_tx.send(HardwareUpdate::ConnectionStatus(true));
             }
-            Err(e) => {
-                let _ = self
-                    .update_tx
-                    .send(HardwareUpdate::Error(Arc::new(HachiError::from(e))));
-                let _ = self.update_tx.send(HardwareUpdate::ConnectionStatus(false));
+            Err(_) => {
+                self.connection = None;
             }
         }
     }
@@ -656,87 +1459,11 @@ impl HardwareActor {
     }
 
     async fn refresh_state(&mut self) {
-        let Some(conn) = &self.connection else {
-            return;
-        };
-
-        let mut state = HardwareState {
-            connected: true,
-            charge_limit: 80,
-            kbd_max_brightness: 3,
-            fan_curve: FanCurve::default_curve(),
-            ..Default::default()
-        };
-
-        if let Ok(proxy) = AsusPlatformProxy::new(conn).await {
-            if let Ok(choices) = proxy.platform_profile_choices().await {
-                state.profile_choices = choices.clone();
-                self.profile_choices = choices;
-            }
-            if let Ok(profile) = proxy.platform_profile().await {
-                state.power_profile = PowerProfile::from_u32(profile);
-                self.active_profile = state.power_profile;
-            }
-            if let Ok(ac_p) = proxy.platform_profile_on_ac().await {
-                state.ac_profile = PowerProfile::from_u32(ac_p);
-            }
-            if let Ok(bat_p) = proxy.platform_profile_on_battery().await {
-                state.battery_profile = PowerProfile::from_u32(bat_p);
-            }
-            if let Ok(v) = proxy.change_platform_profile_on_ac().await {
-                state.change_profile_on_ac = v;
-            }
-            if let Ok(v) = proxy.change_platform_profile_on_battery().await {
-                state.change_profile_on_battery = v;
-            }
-            if let Ok(v) = proxy.platform_profile_linked_epp().await {
-                state.linked_epp = v;
-            }
-            if let Ok(limit) = proxy.charge_control_end_threshold().await {
-                state.charge_limit = limit;
-            }
-            if let Ok(ver) = proxy.version().await {
-                state.asusd_version = ver;
-            }
-            if let Ok(props) = proxy.supported_properties().await {
-                state.supported_properties = props;
-            }
-        }
-
-        if let Ok(bl_proxy) = AsusBacklightProxy::new(conn).await {
-            if let Ok(val) = bl_proxy.primary_brightness().await {
-                state.display_brightness = Some(val.clamp(0, 100) as u8);
-            }
-        }
-
-        if let Ok(kbd_proxy) = UPowerKbdBacklightProxy::new(conn).await {
-            if let Ok(max) = kbd_proxy.get_max_brightness().await {
-                state.kbd_max_brightness = max.clamp(1, 10) as u8;
-            }
-            if let Ok(cur) = kbd_proxy.get_brightness().await {
-                state.kbd_brightness = cur.clamp(0, state.kbd_max_brightness as i32) as u8;
-            }
-        }
-
-        // Probe fan curves via asusctl (non-fatal if unsupported on board)
-        if let Ok(output) = run_cli(
-            "asusctl",
-            &["fan-curve", "--mod-profile", state.power_profile.as_str()],
-            2,
-        )
-        .await
-        {
-            if let Some((enabled, cpu, gpu)) = parse_asusctl_fan_curve(&output) {
-                state.fan_curves_supported = true;
-                self.fan_curves_supported = true;
-                state.fan_curve = FanCurve {
-                    cpu_curve: cpu,
-                    gpu_curve: gpu,
-                    enabled,
-                };
-            }
-        }
-
+        let (state, choices, fan_supported) =
+            collect_hardware_state(self.connection.as_ref()).await;
+        self.profile_choices = choices;
+        self.active_profile = state.power_profile;
+        self.fan_curves_supported = fan_supported;
         let _ = self.update_tx.send(HardwareUpdate::StateRefresh(state));
     }
 
@@ -752,8 +1479,16 @@ impl HardwareActor {
             }
         }
 
+        if !ok
+            && run_cli("asusctl", &["profile", "set", profile.as_str()], 3)
+                .await
+                .is_ok()
+        {
+            ok = true;
+        }
+
         if !ok {
-            if let Err(e) = run_cli("asusctl", &["profile", "set", profile.as_str()], 3).await {
+            if let Err(e) = set_generic_power_profile(profile).await {
                 let _ = self
                     .update_tx
                     .send(HardwareUpdate::Error(Arc::new(HachiError::DbusCall(e))));
@@ -826,14 +1561,26 @@ impl HardwareActor {
             }
         }
         let limit_str = limit.to_string();
-        if let Err(e) = run_cli("asusctl", &["battery", "limit", &limit_str], 3).await {
-            let _ = self
-                .update_tx
-                .send(HardwareUpdate::Error(Arc::new(HachiError::DbusCall(e))));
-        } else {
+        if run_cli("asusctl", &["battery", "limit", &limit_str], 3)
+            .await
+            .is_ok()
+        {
             let _ = self
                 .update_tx
                 .send(HardwareUpdate::ChargeLimitChanged(limit));
+            return;
+        }
+        match write_sysfs_charge_limit(limit) {
+            Ok(()) => {
+                let _ = self
+                    .update_tx
+                    .send(HardwareUpdate::ChargeLimitChanged(limit));
+            }
+            Err(e) => {
+                let _ = self
+                    .update_tx
+                    .send(HardwareUpdate::Error(Arc::new(HachiError::DbusCall(e))));
+            }
         }
     }
 
@@ -1025,6 +1772,78 @@ impl HardwareActor {
             }
         }
     }
+
+    async fn set_aura_effect(
+        &self,
+        mode: AuraMode,
+        color1: (u8, u8, u8),
+        color2: (u8, u8, u8),
+        speed: AuraSpeed,
+    ) {
+        let args_owned = aura_cli_args(mode, color1, color2, speed);
+        let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+        match run_cli("asusctl", &arg_refs, 3).await {
+            Ok(_) => {
+                let _ = self.update_tx.send(HardwareUpdate::Info(format!(
+                    "Aura -> {} (#{})",
+                    mode.label(),
+                    format_rgb_hex(color1)
+                )));
+            }
+            Err(e) => {
+                let _ = self
+                    .update_tx
+                    .send(HardwareUpdate::Error(Arc::new(HachiError::CliTool(e))));
+            }
+        }
+    }
+
+    async fn set_armoury_attr(&self, attr: &str, value: &str) {
+        match run_cli("asusctl", &["armoury", "set", attr, value], 3).await {
+            Ok(_) => {
+                let _ = self.update_tx.send(HardwareUpdate::Info(format!(
+                    "Armoury {} -> {}",
+                    attr, value
+                )));
+            }
+            Err(e) => {
+                let _ = self
+                    .update_tx
+                    .send(HardwareUpdate::Error(Arc::new(HachiError::CliTool(e))));
+            }
+        }
+    }
+
+    async fn set_slash(&self, enabled: bool, mode: &str, brightness: u8) {
+        let en_flag = if enabled { "--enable" } else { "--disable" };
+        let bright_s = brightness.to_string();
+        let args = if enabled && !mode.is_empty() {
+            vec![
+                "slash",
+                en_flag,
+                "--mode",
+                mode,
+                "--brightness",
+                bright_s.as_str(),
+            ]
+        } else {
+            vec!["slash", en_flag, "--brightness", bright_s.as_str()]
+        };
+        match run_cli("asusctl", &args, 3).await {
+            Ok(_) => {
+                let _ = self.update_tx.send(HardwareUpdate::Info(format!(
+                    "Slash LED {} ({})",
+                    if enabled { "ON" } else { "OFF" },
+                    mode
+                )));
+            }
+            Err(e) => {
+                let _ = self
+                    .update_tx
+                    .send(HardwareUpdate::Error(Arc::new(HachiError::CliTool(e))));
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -1111,6 +1930,36 @@ impl DaemonHandle {
 
     pub fn set_kbd_brightness(&self, level: u8) {
         self.send(HardwareIntent::SetKbdBrightness(level));
+    }
+
+    pub fn set_aura_effect(
+        &self,
+        mode: AuraMode,
+        color1: (u8, u8, u8),
+        color2: (u8, u8, u8),
+        speed: AuraSpeed,
+    ) {
+        self.send(HardwareIntent::SetAuraEffect {
+            mode,
+            color1,
+            color2,
+            speed,
+        });
+    }
+
+    pub fn set_armoury_attr(&self, attr: impl Into<String>, value: impl Into<String>) {
+        self.send(HardwareIntent::SetArmouryAttr {
+            attr: attr.into(),
+            value: value.into(),
+        });
+    }
+
+    pub fn set_slash(&self, enabled: bool, mode: impl Into<String>, brightness: u8) {
+        self.send(HardwareIntent::SetSlash {
+            enabled,
+            mode: mode.into(),
+            brightness,
+        });
     }
 
     pub fn try_recv(&mut self) -> Option<HardwareUpdate> {

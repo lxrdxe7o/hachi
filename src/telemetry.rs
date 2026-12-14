@@ -76,6 +76,19 @@ pub struct TelemetrySnapshot {
 
 const HISTORY_CAPACITY: usize = 90;
 
+/// Single point-in-time snapshot extracted from `TelemetryHistory` for Time-Machine scrubbing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HistoryFrame {
+    pub secs_ago: usize,
+    pub cpu: f32,
+    pub mem: f32,
+    pub temp: f32,
+    pub fan_rpm: f32,
+    pub power_w: f32,
+    pub net_rx: f32,
+    pub net_tx: f32,
+}
+
 /// Rolling ring-buffer history for sparklines and live telemetry plots.
 #[derive(Debug, Clone)]
 pub struct TelemetryHistory {
@@ -83,8 +96,10 @@ pub struct TelemetryHistory {
     pub mem: VecDeque<f32>,
     pub temp: VecDeque<f32>,
     pub fan_rpm: VecDeque<f32>,
+    pub power_w: VecDeque<f32>,
     pub net_rx: VecDeque<f32>,
     pub net_tx: VecDeque<f32>,
+    pub sample_seq: u64,
 }
 
 impl Default for TelemetryHistory {
@@ -100,12 +115,15 @@ impl TelemetryHistory {
             mem: VecDeque::with_capacity(HISTORY_CAPACITY),
             temp: VecDeque::with_capacity(HISTORY_CAPACITY),
             fan_rpm: VecDeque::with_capacity(HISTORY_CAPACITY),
+            power_w: VecDeque::with_capacity(HISTORY_CAPACITY),
             net_rx: VecDeque::with_capacity(HISTORY_CAPACITY),
             net_tx: VecDeque::with_capacity(HISTORY_CAPACITY),
+            sample_seq: 0,
         }
     }
 
     pub fn push_snapshot(&mut self, snap: &TelemetrySnapshot) {
+        self.sample_seq = self.sample_seq.wrapping_add(1);
         push_ring(&mut self.cpu, snap.cpu_usage_pct);
         push_ring(&mut self.mem, snap.mem_pct);
         if let Some(t) = snap.cpu_temp_c {
@@ -114,6 +132,7 @@ impl TelemetryHistory {
             push_ring(&mut self.temp, first.celsius);
         }
         push_ring(&mut self.fan_rpm, snap.primary_fan_rpm as f32);
+        push_ring(&mut self.power_w, snap.battery.power_watts);
         push_ring(&mut self.net_rx, snap.net_rx_kbs);
         push_ring(&mut self.net_tx, snap.net_tx_kbs);
     }
@@ -122,6 +141,47 @@ impl TelemetryHistory {
         buf.iter()
             .map(|&v| (v * scale).max(0.0).round() as u64)
             .collect()
+    }
+
+    /// Sample telemetry from `steps_back` samples ago (`0` = latest recorded sample).
+    pub fn sample_from_end(&self, steps_back: usize) -> Option<HistoryFrame> {
+        let len = self.cpu.len();
+        if len == 0 {
+            return None;
+        }
+        let clamped = steps_back.min(len.saturating_sub(1));
+        let idx = len.saturating_sub(1 + clamped);
+        let at = |q: &VecDeque<f32>| -> f32 {
+            if q.is_empty() {
+                0.0
+            } else {
+                let offset = len.saturating_sub(q.len());
+                q.get(idx.saturating_sub(offset)).copied().unwrap_or(0.0)
+            }
+        };
+        Some(HistoryFrame {
+            secs_ago: clamped,
+            cpu: at(&self.cpu),
+            mem: at(&self.mem),
+            temp: at(&self.temp),
+            fan_rpm: at(&self.fan_rpm),
+            power_w: at(&self.power_w),
+            net_rx: at(&self.net_rx),
+            net_tx: at(&self.net_tx),
+        })
+    }
+
+    /// Mean active wattage (> 0.1W) over the recorded window.
+    pub fn avg_power_watts(&self) -> Option<f32> {
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for &w in &self.power_w {
+            if w > 0.1 {
+                sum += w;
+                cnt += 1;
+            }
+        }
+        (cnt > 0).then(|| sum / cnt as f32)
     }
 }
 
@@ -345,8 +405,8 @@ impl StaticSystemInfo {
         let hostname = read_trimmed("/etc/hostname")
             .or_else(|| read_trimmed("/proc/sys/kernel/hostname"))
             .unwrap_or_else(|| "localhost".into());
-        let product_name = read_trimmed("/sys/devices/virtual/dmi/id/product_name")
-            .unwrap_or_else(|| "ASUS Laptop".into());
+        let product_name =
+            read_trimmed("/sys/devices/virtual/dmi/id/product_name").unwrap_or_default();
         let board_name = read_trimmed("/sys/devices/virtual/dmi/id/board_name").unwrap_or_default();
         let gpu_name = detect_gpu_name().await;
 
@@ -394,6 +454,37 @@ struct PollerState {
     prev_net: Option<NetCounters>,
     prev_time: Option<Instant>,
     static_info: StaticSystemInfo,
+}
+
+/// Reusable live sampler for CLI `status` and `watch` commands.
+pub struct LiveSampler {
+    poller: PollerState,
+}
+
+impl LiveSampler {
+    pub async fn new() -> Self {
+        let static_info = StaticSystemInfo::detect().await;
+        let mut poller = PollerState {
+            prev_cpu_agg: None,
+            prev_cpu_cores: Vec::new(),
+            prev_net: None,
+            prev_time: None,
+            static_info,
+        };
+        let _ = collect_snapshot(&mut poller);
+        Self { poller }
+    }
+
+    pub fn sample(&mut self) -> TelemetrySnapshot {
+        collect_snapshot(&mut self.poller)
+    }
+}
+
+/// Collect a single live hardware/OS telemetry snapshot with real CPU & network deltas.
+pub async fn collect_snapshot_once() -> TelemetrySnapshot {
+    let mut sampler = LiveSampler::new().await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    sampler.sample()
 }
 
 async fn run_telemetry_actor(

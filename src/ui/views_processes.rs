@@ -396,10 +396,7 @@ fn pill_span<'a>(label: &'a str, active: bool, palette: &ThemePalette) -> Span<'
     if active {
         Span::styled(
             format!(" {} ", label),
-            Style::default()
-                .fg(palette.bg)
-                .bg(palette.primary)
-                .add_modifier(Modifier::BOLD),
+            palette.inverted_pill_style(palette.primary),
         )
     } else {
         Span::styled(format!(" {} ", label), palette.dim_style())
@@ -878,9 +875,9 @@ fn render_process_table(
 
         let row_bg = if is_selected {
             props.palette.row_highlight_bg()
-        } else if is_inspected {
+        } else if is_inspected && matches!(props.palette.surface, Color::Rgb(..)) {
             lerp_rgb(props.palette.surface, props.palette.primary, 0.14)
-        } else if abs_idx % 2 == 1 {
+        } else if abs_idx % 2 == 1 && matches!(props.palette.surface, Color::Rgb(..)) {
             lerp_rgb(props.palette.surface, props.palette.bg, 0.25)
         } else {
             props.palette.surface
@@ -1067,6 +1064,9 @@ fn render_process_table(
             );
         } else {
             buf.set_string(x, y, &cpu_txt, Style::default().fg(cpu_col).bg(row_bg));
+        }
+        if is_selected && props.palette.no_color {
+            buf.set_style(row_rect, props.palette.row_highlight_style());
         }
     }
 
@@ -1298,7 +1298,7 @@ fn render_signal_picker_modal(
         if is_sel {
             buf.set_style(
                 Rect::new(inner.x, y, inner.width, 1),
-                Style::default().bg(palette.row_highlight_bg()),
+                palette.row_highlight_style(),
             );
         }
         let sev_col = match sig.num {

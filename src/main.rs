@@ -1,8 +1,12 @@
 #![allow(dead_code)]
 mod app;
+mod audio_fft;
+mod cli;
 mod cli_tools;
 mod config;
 mod daemon;
+mod demo;
+mod diagnostics;
 mod error;
 mod fonts;
 mod processes;
@@ -13,9 +17,9 @@ mod ui;
 #[cfg(test)]
 mod tests;
 
-use std::io;
+use std::io::{self, Write};
 use std::panic;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use crossterm::{
@@ -27,27 +31,47 @@ use crossterm::{
 };
 use futures::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
-use tokio::time::{interval, MissedTickBehavior};
 
 use crate::app::App;
+use crate::audio_fft::AudioFftHandle;
+use crate::cli::CliAction;
 use crate::cli_tools::CliToolsHandle;
+use crate::config::load_config;
 use crate::daemon::DaemonHandle;
 use crate::fonts::FontsHandle;
 use crate::processes::ProcessHandle;
 use crate::telemetry::TelemetryHandle;
 use crate::toolbox::ToolboxHandle;
 
-/// Target 60 FPS frame interval (~16.67ms)
-const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-
 fn restore_terminal_raw() {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
+    let _ = stdout.write_all(b"\x1b[?2026l");
+    let _ = stdout.flush();
     let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let action = match cli::parse_env() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}\nRun 'hachi --help' for usage.", e);
+            std::process::exit(2);
+        }
+    };
+
+    let overrides = match action {
+        CliAction::RunTui(ov) => ov,
+        other => {
+            let code = cli::execute_headless(other).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+    };
+
     // Install panic hook so terminal is always cleanly restored on unexpected crash
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -62,16 +86,24 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.hide_cursor()?;
 
-    // Spawn background actors (D-Bus, Sysfs Telemetry, Async CLI Tools)
-    let daemon = DaemonHandle::spawn();
-    daemon.refresh();
-    let telemetry = TelemetryHandle::spawn();
-    let cli_tools = CliToolsHandle::spawn();
-    let processes = ProcessHandle::spawn();
-    let toolbox = ToolboxHandle::spawn();
-    let fonts = FontsHandle::spawn();
+    let mut app = if overrides.demo {
+        let cfg = load_config();
+        App::new_demo(cfg, overrides)
+    } else {
+        // Spawn background actors (D-Bus, Sysfs Telemetry, Async CLI Tools)
+        let daemon = DaemonHandle::spawn();
+        daemon.refresh();
+        let telemetry = TelemetryHandle::spawn();
+        let cli_tools = CliToolsHandle::spawn();
+        let processes = ProcessHandle::spawn();
+        let toolbox = ToolboxHandle::spawn();
+        let fonts = FontsHandle::spawn();
+        let audio_fft = AudioFftHandle::spawn();
 
-    let mut app = App::new(daemon, telemetry, cli_tools, processes, toolbox, fonts);
+        App::new_with_overrides(
+            daemon, telemetry, cli_tools, processes, toolbox, fonts, audio_fft, overrides,
+        )
+    };
 
     let size = terminal.size()?;
     app.init_ambient(size.width, size.height);
@@ -80,6 +112,11 @@ async fn main() -> Result<()> {
 
     app.shutdown();
 
+    let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
+    for osc in app.take_pending_osc() {
+        let _ = terminal.backend_mut().write_all(osc.as_bytes());
+    }
+    let _ = terminal.backend_mut().flush();
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -96,16 +133,29 @@ fn draw_frame(
     app: &mut App,
     last_tick: &mut Instant,
 ) -> Result<()> {
-    let now = Instant::now();
-    let delta = now.duration_since(*last_tick);
-    *last_tick = now;
+    let frame_start = Instant::now();
+    let delta = frame_start.duration_since(*last_tick);
+    *last_tick = frame_start;
 
     app.process_updates();
     app.tick(delta);
 
-    terminal.draw(|frame| {
-        app.render_with_delta(frame, delta);
-    })?;
+    let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
+    let draw_err = terminal
+        .draw(|frame| {
+            app.render_with_delta(frame, delta);
+        })
+        .err();
+    let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
+    for osc in app.take_pending_osc() {
+        let _ = terminal.backend_mut().write_all(osc.as_bytes());
+    }
+    let _ = terminal.backend_mut().flush();
+    if let Some(err) = draw_err {
+        return Err(err.into());
+    }
+
+    app.record_frame_time(frame_start.elapsed());
     Ok(())
 }
 
@@ -114,16 +164,31 @@ async fn run_app(
     app: &mut App,
 ) -> Result<()> {
     let mut reader = EventStream::new();
-    let mut frame_timer = interval(FRAME_INTERVAL);
-    frame_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_tick = Instant::now();
+    let mut needs_redraw = true;
 
     loop {
+        if needs_redraw {
+            draw_frame(terminal, app, &mut last_tick)?;
+            needs_redraw = false;
+            if app.should_quit {
+                break;
+            }
+        }
+
+        let wait_dur = app.target_frame_interval();
+        let sleep = tokio::time::sleep(wait_dur);
+        tokio::pin!(sleep);
+
         tokio::select! {
-            _ = frame_timer.tick() => {
-                draw_frame(terminal, app, &mut last_tick)?;
-                if app.should_quit {
-                    break;
+            _ = &mut sleep => {
+                let (mode, _) = app.pacing_mode();
+                if mode == "IDLE" {
+                    if app.process_updates() {
+                        needs_redraw = true;
+                    }
+                } else {
+                    needs_redraw = true;
                 }
             }
             maybe_event = reader.next() => {
@@ -133,7 +198,7 @@ async fn run_app(
                         if app.should_quit {
                             break;
                         }
-                        draw_frame(terminal, app, &mut last_tick)?;
+                        needs_redraw = true;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         let is_move = matches!(mouse.kind, MouseEventKind::Moved);
@@ -142,12 +207,12 @@ async fn run_app(
                             break;
                         }
                         if !is_move {
-                            draw_frame(terminal, app, &mut last_tick)?;
+                            needs_redraw = true;
                         }
                     }
                     Some(Ok(Event::Resize(width, height))) => {
                         app.resize(width, height);
-                        draw_frame(terminal, app, &mut last_tick)?;
+                        needs_redraw = true;
                     }
                     Some(Err(_)) | None => break,
                     _ => {}

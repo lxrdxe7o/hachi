@@ -30,6 +30,8 @@ pub struct ToolAvailability {
     pub checkupdates: bool,
     pub apt: bool,
     pub flatpak: bool,
+    pub nvidia_smi: bool,
+    pub lsof: bool,
 }
 
 impl ToolAvailability {
@@ -56,6 +58,8 @@ impl ToolAvailability {
             checkupdates: has_cmd("checkupdates"),
             apt: has_cmd("apt"),
             flatpak: has_cmd("flatpak"),
+            nvidia_smi: has_cmd("nvidia-smi"),
+            lsof: has_cmd("lsof"),
         }
     }
 
@@ -105,6 +109,26 @@ pub(crate) fn has_cmd(name: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DgpuProcess {
+    pub pid: u32,
+    pub name: String,
+    pub vram_mb: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DgpuTelemetry {
+    pub present: bool,
+    pub name: String,
+    pub temp_c: Option<f32>,
+    pub util_pct: Option<u8>,
+    pub power_w: Option<f32>,
+    pub vram_used_mb: u64,
+    pub vram_total_mb: u64,
+    pub wake_culprits: Vec<DgpuProcess>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuState {
     pub current_mode: String,
     pub supported_modes: Vec<String>,
@@ -113,6 +137,7 @@ pub struct GpuState {
     pub pending_action: String,
     pub pending_mode: String,
     pub has_dgpu: bool,
+    pub dgpu: DgpuTelemetry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +145,14 @@ pub struct AudioSink {
     pub id: u32,
     pub name: String,
     pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStream {
+    pub id: u32,
+    pub app_name: String,
+    pub volume: u8,
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -130,6 +163,7 @@ pub struct AudioState {
     pub source_volume: u8,
     pub source_muted: bool,
     pub sinks: Vec<AudioSink>,
+    pub streams: Vec<AudioStream>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +256,8 @@ pub enum ToolIntent {
     AudioSourceVolumeDelta(i8),
     AudioSourceToggleMute,
     AudioSetDefaultSink(u32),
+    AudioStreamVolumeDelta { id: u32, delta: i8 },
+    AudioStreamToggleMute(u32),
     WifiToggleRadio(bool),
     WifiRescan,
     WifiConnect(String),
@@ -330,6 +366,92 @@ pub(crate) fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
     }
 
     sinks
+}
+
+/// Parse `pactl list sink-inputs` output into per-application audio streams.
+pub(crate) fn parse_pactl_sink_inputs(output: &str) -> Vec<AudioStream> {
+    let mut streams = Vec::new();
+    let mut cur_id: Option<u32> = None;
+    let mut cur_muted = false;
+    let mut cur_vol: u8 = 100;
+    let mut app_name: Option<String> = None;
+    let mut media_name: Option<String> = None;
+
+    let flush = |streams: &mut Vec<AudioStream>,
+                 id: Option<u32>,
+                 app_name: &mut Option<String>,
+                 media_name: &mut Option<String>,
+                 vol: u8,
+                 muted: bool| {
+        if let Some(id) = id {
+            let label = app_name
+                .take()
+                .or_else(|| media_name.take())
+                .unwrap_or_else(|| format!("Stream #{}", id));
+            streams.push(AudioStream {
+                id,
+                app_name: label,
+                volume: vol,
+                muted,
+            });
+        }
+        *app_name = None;
+        *media_name = None;
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            flush(
+                &mut streams,
+                cur_id,
+                &mut app_name,
+                &mut media_name,
+                cur_vol,
+                cur_muted,
+            );
+            cur_id = rest.trim().parse::<u32>().ok();
+            cur_muted = false;
+            cur_vol = 100;
+            continue;
+        }
+        if cur_id.is_none() {
+            continue;
+        }
+        if let Some(m) = trimmed.strip_prefix("Mute:") {
+            cur_muted = m.trim().eq_ignore_ascii_case("yes");
+        } else if trimmed.starts_with("Volume:") {
+            for part in trimmed.split('/') {
+                let p = part.trim();
+                if let Some(pct_str) = p.strip_suffix('%') {
+                    if let Ok(pct) = pct_str.trim().parse::<u16>() {
+                        cur_vol = pct.min(150) as u8;
+                        break;
+                    }
+                }
+            }
+        } else if let Some(val) = trimmed.strip_prefix("application.name = ") {
+            let cleaned = val.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                app_name = Some(cleaned.to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("media.name = ") {
+            let cleaned = val.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                media_name = Some(cleaned.to_string());
+            }
+        }
+    }
+
+    flush(
+        &mut streams,
+        cur_id,
+        &mut app_name,
+        &mut media_name,
+        cur_vol,
+        cur_muted,
+    );
+    streams
 }
 
 /// Parse `nmcli -t -f NAME,TYPE,DEVICE,STATE con show --active` for active Wi-Fi connection.
@@ -477,6 +599,98 @@ pub(crate) fn parse_supergfx_modes(output: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Parse `nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits`.
+pub(crate) fn parse_nvidia_smi_query(output: &str) -> Option<DgpuTelemetry> {
+    let line = output.lines().find(|l| !l.trim().is_empty())?;
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let name = parts[0].to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let parse_f = |s: &str| -> Option<f32> { s.parse::<f32>().ok() };
+    let parse_u64 = |s: &str| -> u64 {
+        s.parse::<f64>()
+            .ok()
+            .map(|v| v.round().max(0.0) as u64)
+            .unwrap_or(0)
+    };
+    Some(DgpuTelemetry {
+        present: true,
+        name,
+        temp_c: parse_f(parts[1]),
+        util_pct: parse_f(parts[2]).map(|u| u.round().clamp(0.0, 100.0) as u8),
+        power_w: parse_f(parts[3]),
+        vram_used_mb: parse_u64(parts[4]),
+        vram_total_mb: parse_u64(parts[5]),
+        wake_culprits: Vec::new(),
+    })
+}
+
+/// Parse `nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits`.
+pub(crate) fn parse_nvidia_smi_apps(output: &str) -> Vec<DgpuProcess> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains("No running processes") {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let Ok(pid) = parts[0].parse::<u32>() else {
+            continue;
+        };
+        let raw_name = parts[1];
+        let name = raw_name.rsplit('/').next().unwrap_or(raw_name).to_string();
+        let vram_mb = parts[2]
+            .parse::<f64>()
+            .ok()
+            .map(|v| v.round().max(0.0) as u64)
+            .unwrap_or(0);
+        out.push(DgpuProcess {
+            pid,
+            name,
+            vram_mb,
+            reason: "CUDA / compute context".into(),
+        });
+    }
+    out
+}
+
+/// Parse `lsof` output referencing `/dev/nvidia*` or `/dev/dri/renderD129` into deduplicated processes.
+pub(crate) fn parse_lsof_gpu_users(output: &str) -> Vec<DgpuProcess> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("COMMAND ") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let Ok(pid) = cols[1].parse::<u32>() else {
+            continue;
+        };
+        if !seen.insert(pid) {
+            continue;
+        }
+        let dev = cols.last().copied().unwrap_or("/dev/dri");
+        out.push(DgpuProcess {
+            pid,
+            name: cols[0].to_string(),
+            vram_mb: 0,
+            reason: format!("open fd ({})", dev),
+        });
+    }
+    out
 }
 
 /// Parse `tuned-adm list` and `tuned-adm active`.
@@ -732,6 +946,10 @@ impl CliToolsActor {
                         ToolIntent::AudioSourceVolumeDelta(delta) => self.adjust_audio_volume("@DEFAULT_AUDIO_SOURCE@", delta, "1.0").await,
                         ToolIntent::AudioSourceToggleMute => self.toggle_audio_mute("@DEFAULT_AUDIO_SOURCE@", "Mic").await,
                         ToolIntent::AudioSetDefaultSink(id) => self.set_default_sink(id).await,
+                        ToolIntent::AudioStreamVolumeDelta { id, delta } => {
+                            self.adjust_stream_volume(id, delta).await
+                        }
+                        ToolIntent::AudioStreamToggleMute(id) => self.toggle_stream_mute(id).await,
                         ToolIntent::WifiToggleRadio(enable) => self.toggle_wifi_radio(enable).await,
                         ToolIntent::WifiRescan => self.rescan_wifi().await,
                         ToolIntent::WifiConnect(ssid) => self.connect_wifi(&ssid).await,
@@ -795,10 +1013,21 @@ impl CliToolsActor {
     }
 
     async fn fetch_gpu(&self) -> GpuState {
+        let dgpu = self.fetch_dgpu_telemetry().await;
         if !self.avail.supergfxctl {
             return GpuState {
-                current_mode: "Unavailable".into(),
-                power_status: "supergfxctl not installed".into(),
+                current_mode: if dgpu.present {
+                    "Active".into()
+                } else {
+                    "Unavailable".into()
+                },
+                power_status: if dgpu.present {
+                    "active".into()
+                } else {
+                    "supergfxctl not installed".into()
+                },
+                has_dgpu: dgpu.present,
+                dgpu,
                 ..Default::default()
             };
         }
@@ -823,7 +1052,7 @@ impl CliToolsActor {
             .unwrap_or_else(|_| "Integrated".into());
         let (power_status, has_dgpu) = match status_res {
             Ok(s) => (s.trim().to_string(), true),
-            Err(_) => ("iGPU Only (No discrete GPU)".into(), false),
+            Err(_) => ("iGPU Only (No discrete GPU)".into(), dgpu.present),
         };
         let pending_action = pend_act
             .map(|s| s.trim().to_string())
@@ -840,7 +1069,63 @@ impl CliToolsActor {
             pending_action,
             pending_mode,
             has_dgpu,
+            dgpu,
         }
+    }
+
+    async fn fetch_dgpu_telemetry(&self) -> DgpuTelemetry {
+        let mut dgpu = if self.avail.nvidia_smi {
+            let (q_res, apps_res) = tokio::join!(
+                run_tool(
+                    "nvidia-smi",
+                    &[
+                        "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total",
+                        "--format=csv,noheader,nounits"
+                    ],
+                    2
+                ),
+                run_tool(
+                    "nvidia-smi",
+                    &[
+                        "--query-compute-apps=pid,process_name,used_memory",
+                        "--format=csv,noheader,nounits"
+                    ],
+                    2
+                )
+            );
+            let mut parsed = q_res
+                .ok()
+                .and_then(|s| parse_nvidia_smi_query(&s))
+                .unwrap_or_default();
+            if let Ok(apps) = apps_res {
+                parsed.wake_culprits = parse_nvidia_smi_apps(&apps);
+            }
+            parsed
+        } else {
+            DgpuTelemetry::default()
+        };
+
+        if !dgpu.present {
+            dgpu = read_sysfs_dgpu();
+        }
+
+        if self.avail.lsof {
+            if let Ok(out) = run_tool(
+                "lsof",
+                &["/dev/nvidia0", "/dev/nvidiactl", "/dev/dri/renderD129"],
+                2,
+            )
+            .await
+            {
+                let mut seen: HashSet<u32> = dgpu.wake_culprits.iter().map(|c| c.pid).collect();
+                for user in parse_lsof_gpu_users(&out) {
+                    if seen.insert(user.pid) {
+                        dgpu.wake_culprits.push(user);
+                    }
+                }
+            }
+        }
+        dgpu
     }
 
     async fn fetch_audio(&self) -> AudioState {
@@ -851,10 +1136,17 @@ impl CliToolsActor {
             };
         }
 
-        let (sink_res, src_res, status_res) = tokio::join!(
+        let (sink_res, src_res, status_res, streams_res) = tokio::join!(
             run_tool("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"], 2),
             run_tool("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"], 2),
             run_tool("wpctl", &["status"], 2),
+            async {
+                if self.avail.pactl {
+                    run_tool("pactl", &["list", "sink-inputs"], 2).await
+                } else {
+                    Err("pactl missing".into())
+                }
+            },
         );
 
         let (sink_volume, sink_muted) = sink_res
@@ -868,6 +1160,10 @@ impl CliToolsActor {
         let sinks = status_res
             .ok()
             .map(|s| parse_wpctl_sinks(&s))
+            .unwrap_or_default();
+        let streams = streams_res
+            .ok()
+            .map(|s| parse_pactl_sink_inputs(&s))
             .unwrap_or_default();
 
         let sink_name = sinks
@@ -883,6 +1179,7 @@ impl CliToolsActor {
             source_volume,
             source_muted,
             sinks,
+            streams,
         }
     }
 
@@ -1072,6 +1369,38 @@ impl CliToolsActor {
         }
     }
 
+    async fn adjust_stream_volume(&self, id: u32, delta: i8) {
+        if !self.avail.pactl {
+            return;
+        }
+        let id_str = id.to_string();
+        let arg = if delta >= 0 {
+            format!("+{}%", delta)
+        } else {
+            format!("{}%", delta)
+        };
+        if let Err(e) = run_tool("pactl", &["set-sink-input-volume", &id_str, &arg], 2).await {
+            self.toast(format!("Stream volume failed: {}", e), true);
+            return;
+        }
+        let audio = self.fetch_audio().await;
+        let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
+    }
+
+    async fn toggle_stream_mute(&self, id: u32) {
+        if !self.avail.pactl {
+            return;
+        }
+        let id_str = id.to_string();
+        match run_tool("pactl", &["set-sink-input-mute", &id_str, "toggle"], 2).await {
+            Ok(_) => {
+                let audio = self.fetch_audio().await;
+                let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
+            }
+            Err(e) => self.toast(format!("Stream mute failed: {}", e), true),
+        }
+    }
+
     async fn toggle_wifi_radio(&self, enable: bool) {
         if !self.avail.nmcli {
             return;
@@ -1191,4 +1520,49 @@ impl CliToolsActor {
             is_error,
         });
     }
+}
+
+fn read_sysfs_dgpu() -> DgpuTelemetry {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return DgpuTelemetry::default();
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if !fname.starts_with("card") || fname.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let is_boot = std::fs::read_to_string(dev.join("boot_vga"))
+            .ok()
+            .is_some_and(|s| s.trim() == "1");
+        if is_boot {
+            continue;
+        }
+        let busy = std::fs::read_to_string(dev.join("gpu_busy_percent"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        let vram_used = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0);
+        let vram_total = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0);
+        if busy.is_some() || vram_total > 0 {
+            return DgpuTelemetry {
+                present: true,
+                name: format!("dGPU ({})", fname),
+                temp_c: None,
+                util_pct: busy,
+                power_w: None,
+                vram_used_mb: vram_used,
+                vram_total_mb: vram_total,
+                wake_culprits: Vec::new(),
+            };
+        }
+    }
+    DgpuTelemetry::default()
 }

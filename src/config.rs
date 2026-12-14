@@ -12,6 +12,8 @@ use crate::ui::theme::{ThemePreset, UiDensity};
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HachiConfig {
     pub theme: ThemePreset,
+    pub custom_theme: Option<String>,
+    pub transparent: bool,
     pub ambient: AmbientMode,
     pub glyph_mode: GlyphMode,
     pub header_style: HeaderLogoStyle,
@@ -89,8 +91,22 @@ pub fn parse_config(content: &str) -> HachiConfig {
 
         match key.as_str() {
             "theme" => {
-                if let Some(theme) = ThemePreset::from_key(val) {
+                if let Some(custom_key) = val
+                    .strip_prefix("custom:")
+                    .or_else(|| val.strip_prefix("CUSTOM:"))
+                {
+                    let trimmed = custom_key.trim().to_ascii_lowercase();
+                    if !trimmed.is_empty() {
+                        cfg.custom_theme = Some(trimmed);
+                    }
+                } else if let Some(theme) = ThemePreset::from_key(val) {
                     cfg.theme = theme;
+                    cfg.custom_theme = None;
+                }
+            }
+            "transparent" => {
+                if let Some(flag) = parse_bool(val) {
+                    cfg.transparent = flag;
                 }
             }
             "ambient" => {
@@ -131,9 +147,15 @@ pub fn parse_config(content: &str) -> HachiConfig {
 }
 
 pub fn serialize_config(cfg: &HachiConfig) -> String {
+    let theme_val = if let Some(ref custom) = cfg.custom_theme {
+        format!("custom:{}", custom)
+    } else {
+        cfg.theme.as_key().to_string()
+    };
     format!(
-        "# HACHI configuration\ntheme = {}\nambient = {}\nglyph_mode = {}\nheader_style = {}\ndensity = {}\nreduced_motion = {}\nfont_target = {}\n",
-        cfg.theme.as_key(),
+        "# HACHI configuration\ntheme = {}\ntransparent = {}\nambient = {}\nglyph_mode = {}\nheader_style = {}\ndensity = {}\nreduced_motion = {}\nfont_target = {}\n",
+        theme_val,
+        cfg.transparent,
         ambient_key(cfg.ambient),
         cfg.glyph_mode.as_key(),
         cfg.header_style.as_key(),

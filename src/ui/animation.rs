@@ -77,6 +77,10 @@ impl SpringValue {
     pub fn value(&self) -> f32 {
         self.value
     }
+
+    pub fn is_settled(&self) -> bool {
+        (self.target - self.value).abs() < 0.02 && self.velocity.abs() < 0.05
+    }
 }
 
 /// Smoothly interpolate two RGB colors. Falls back gracefully for non-RGB colors.
@@ -188,7 +192,7 @@ pub fn draw_smooth_bar(
         let mut fg = lerp_rgb(start_color, end_color, t);
         if let Some(phase) = shimmer_phase {
             let wave = (t * 6.0 - phase * 3.5).sin();
-            if wave > 0.72 {
+            if wave > 0.72 && matches!(start_color, Color::Rgb(..)) {
                 let glow = ((wave - 0.72) / 0.28).clamp(0.0, 1.0) * 0.45;
                 fg = lerp_rgb(fg, Color::Rgb(255, 255, 255), glow);
             }

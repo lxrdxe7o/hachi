@@ -249,9 +249,13 @@ pub fn render_katana_header_logo(
             let u = col as f32 / blade_w.max(1) as f32;
             let mut fg = lerp_rgb(palette.primary, palette.secondary, u);
             let dist = (u - shimmer_pos).abs();
-            if !reduced_motion && dist < 0.14 {
-                let sheen = 1.0 - (dist / 0.14);
-                fg = lerp_rgb(fg, Color::Rgb(255, 255, 255), sheen * 0.65);
+            if !reduced_motion && dist < 0.14 && !palette.no_color {
+                if matches!(palette.primary, Color::Rgb(..)) {
+                    let sheen = 1.0 - (dist / 0.14);
+                    fg = lerp_rgb(fg, Color::Rgb(255, 255, 255), sheen * 0.65);
+                } else {
+                    fg = palette.accent;
+                }
             }
             let ch = if col + 1 == blade_w {
                 tip_char
