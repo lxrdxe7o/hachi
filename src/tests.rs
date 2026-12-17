@@ -14,9 +14,11 @@ use crate::cli::{
 };
 use crate::cli_tools::{
     parse_bluetoothctl_devices, parse_bluetoothctl_show, parse_lsof_gpu_users, parse_nmcli_active,
-    parse_nmcli_wifi_list, parse_nvidia_smi_apps, parse_nvidia_smi_query, parse_pactl_sink_inputs,
-    parse_rfkill_list, parse_supergfx_modes, parse_tuned_list, parse_upower_info,
-    parse_wpctl_sinks, parse_wpctl_volume, AudioSink, AudioStream, ToolAvailability,
+    parse_nmcli_dev_ip, parse_nmcli_saved_wifi, parse_nmcli_wifi_aps, parse_nmcli_wifi_list,
+    parse_nvidia_smi_apps, parse_nvidia_smi_query, parse_pactl_sink_inputs, parse_rfkill_list,
+    parse_supergfx_modes, parse_tuned_list, parse_upower_info, parse_wpctl_sinks,
+    parse_wpctl_volume, split_nmcli_terse_fields, AudioSink, AudioStream, ToolAvailability,
+    WifiBand, WifiNetwork, WifiState,
 };
 use crate::config::{parse_config, serialize_config, HachiConfig};
 use crate::daemon::{
@@ -64,7 +66,13 @@ use crate::ui::telemetry_graph::{compute_ema, MonotoneSpline};
 use crate::ui::theme::{parse_theme_toml, ThemePalette, ThemePreset};
 use crate::ui::views_processes::ProcessModal;
 use crate::ui::widgets::{filter_commands, ActiveTab};
-use crate::ui::{AmbientMode, GlyphMode, HeaderLogoStyle, IconSet, UiDensity};
+use crate::ui::wifi_graph::{
+    ap_azimuth_rad, filtered_wifi_indices, rf_channel_envelope, signal_to_dbm,
+};
+use crate::ui::{
+    AmbientMode, GlyphMode, HeaderLogoStyle, IconSet, UiDensity, WifiFilterMode, WifiRfBandView,
+    WifiScopeMode, WifiSortMode,
+};
 
 #[test]
 fn test_power_profile_cycle() {
@@ -3066,4 +3074,473 @@ fn test_mem_net_panel_keys_and_mouse_hitboxes() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(app.selected_net_iface.as_deref(), Some("wlo1"));
+}
+
+#[test]
+fn test_nmcli_extended_parsers_and_terse_unescaping() {
+    let fields = split_nmcli_terse_fields(
+        r" *:My\:Wifi:72:WPA2:6:2437 MHz:270 Mbit/s:6C\:5A\:B0\:46\:28\:70",
+    );
+    assert_eq!(fields.len(), 8);
+    assert_eq!(fields[1], "My:Wifi");
+    assert_eq!(fields[7], "6C:5A:B0:46:28:70");
+
+    let list_ext = "\
+ :xero-2.4:72:WPA1 WPA2:2:2417 MHz:270 Mbit/s:6C\\:5A\\:B0\\:46\\:28\\:70
+*:xero-5:50:WPA1 WPA2:149:5745 MHz:1170 Mbit/s:6C\\:5A\\:B0\\:46\\:28\\:72
+ :xero-5:38:WPA2:153:5765 MHz:866 Mbit/s:6C\\:5A\\:B0\\:46\\:28\\:74
+ :Sumon_5G:37:WPA2:36:5180 MHz:1170 Mbit/s:3C\\:64\\:CF\\:21\\:A1\\:EB
+ ::40:WPA2:149:5745 MHz:1170 Mbit/s:3E\\:64\\:CF\\:71\\:A1\\:EB
+";
+    let nets = parse_nmcli_wifi_list(list_ext);
+    assert_eq!(nets.len(), 3);
+    assert!(nets[0].in_use);
+    assert_eq!(nets[0].ssid, "xero-5");
+    assert_eq!(nets[0].signal, 50);
+    assert_eq!(nets[0].channel, Some(149));
+    assert_eq!(nets[0].freq_mhz, Some(5745));
+    assert_eq!(nets[0].rate_mbps, Some(1170));
+    assert_eq!(nets[0].bssid, "6C:5A:B0:46:28:72");
+    assert_eq!(nets[0].ap_count, 2);
+    assert_eq!(nets[0].band(), WifiBand::Band5);
+    assert_eq!(nets[0].security_short(), "WPA2");
+    assert_eq!(nets[1].ssid, "xero-2.4");
+    assert_eq!(nets[1].band(), WifiBand::Band24);
+
+    let aps = parse_nmcli_wifi_aps(list_ext);
+    assert_eq!(aps.len(), 5);
+    assert_eq!(aps[4].ssid, "<hidden>");
+    assert_eq!(aps[4].freq_mhz, 5745);
+
+    let saved = parse_nmcli_saved_wifi(
+        "xero-5:802-11-wireless\nHomeNet:wifi\nlo:loopback\nWired 1:802-3-ethernet\n",
+    );
+    assert_eq!(saved, vec!["xero-5", "HomeNet"]);
+
+    let dev_ip = "GENERAL.DEVICE:wlo1\nIP4.ADDRESS[1]:192.168.0.104/24\nIP4.GATEWAY:192.168.0.1\n";
+    assert_eq!(
+        parse_nmcli_dev_ip(dev_ip),
+        (Some("192.168.0.104/24".into()), Some("192.168.0.1".into()))
+    );
+    assert_eq!(
+        parse_nmcli_dev_ip("IP4.ADDRESS:\nIP4.GATEWAY:--\n"),
+        (None, None)
+    );
+}
+
+#[test]
+fn test_wifi_rf_math_and_filter_sort() {
+    assert_eq!(signal_to_dbm(0), -100);
+    assert_eq!(signal_to_dbm(50), -70);
+    assert_eq!(signal_to_dbm(100), -40);
+
+    let peak = rf_channel_envelope(2437.0, 2437.0, 11.0, 0.8);
+    assert!((peak - 0.8).abs() < 1e-5);
+    assert_eq!(rf_channel_envelope(2448.0, 2437.0, 11.0, 0.8), 0.0);
+    assert_eq!(rf_channel_envelope(2462.0, 2437.0, 11.0, 0.8), 0.0);
+    let left = rf_channel_envelope(2432.0, 2437.0, 11.0, 0.8);
+    let right = rf_channel_envelope(2442.0, 2437.0, 11.0, 0.8);
+    assert!((left - right).abs() < 1e-5 && left > 0.0 && left < peak);
+
+    let a1 = ap_azimuth_rad("6C:5A:B0:46:28:72");
+    let a2 = ap_azimuth_rad("6C:5A:B0:46:28:72");
+    let b = ap_azimuth_rad("3C:64:CF:21:A1:EB");
+    assert_eq!(a1, a2);
+    assert_ne!(a1, b);
+    assert!((0.0..=std::f32::consts::TAU).contains(&a1));
+
+    let wifi = WifiState {
+        radio_enabled: true,
+        networks: vec![
+            WifiNetwork {
+                in_use: false,
+                ssid: "Alpha_2G".into(),
+                signal: 45,
+                channel: Some(11),
+                freq_mhz: Some(2462),
+                rate_mbps: Some(144),
+                saved: false,
+                ..Default::default()
+            },
+            WifiNetwork {
+                in_use: true,
+                ssid: "Zebra_5G".into(),
+                signal: 70,
+                channel: Some(149),
+                freq_mhz: Some(5745),
+                rate_mbps: Some(1200),
+                saved: true,
+                ..Default::default()
+            },
+            WifiNetwork {
+                in_use: false,
+                ssid: "Beta_6G".into(),
+                signal: 85,
+                channel: Some(37),
+                freq_mhz: Some(6135),
+                rate_mbps: Some(2400),
+                saved: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::SignalDesc),
+        vec![1, 2, 0]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::ChannelAsc),
+        vec![0, 2, 1]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::RateDesc),
+        vec![2, 1, 0]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::NameAsc),
+        vec![0, 2, 1]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::Band24, WifiSortMode::SignalDesc),
+        vec![0]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::Band56, WifiSortMode::SignalDesc),
+        vec![1, 2]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::Saved, WifiSortMode::SignalDesc),
+        vec![1, 2]
+    );
+}
+
+#[test]
+fn test_wifi_panel_render_matrix_and_animations() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 1;
+
+    // Prime once and clear boot cascade
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    // 1. Inline passphrase prompt must mask characters and NEVER reveal plaintext
+    app.wifi_pass_prompt = Some(("NeonLab_5G".into(), "supersecret".into()));
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let p1_text: String = (p1.y..p1.bottom())
+            .flat_map(|y| (p1.x..p1.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(
+            p1_text.contains("***********_"),
+            "Expected masked passphrase dots in Panel 2: {p1_text}"
+        );
+        assert!(
+            !p1_text.contains("supersecret"),
+            "Plaintext Wi-Fi passphrase leaked in buffer!"
+        );
+    }
+    app.wifi_pass_prompt = None;
+
+    // 2. Render matrix across scope modes, RF bands, filters, radio on/off, scan, sizes, themes, zoomed & scrub
+    for mode in [
+        WifiScopeMode::RfSpectrum,
+        WifiScopeMode::NetScope,
+        WifiScopeMode::SignalRadar,
+    ] {
+        app.wifi_scope_mode = mode;
+        for band in [
+            WifiRfBandView::All,
+            WifiRfBandView::Band24,
+            WifiRfBandView::Band56,
+        ] {
+            app.wifi_rf_band = band;
+            for radio_on in [true, false] {
+                app.tools.wifi.radio_enabled = radio_on;
+                app.wifi_scan_age = if radio_on { 0.4 } else { 10.0 };
+                for (w, h) in [(140, 42), (110, 34), (82, 24), (40, 12)] {
+                    app.resize(w, h);
+                    for (preset, transparent, no_color, reduced, glyph) in [
+                        (ThemePreset::Ronin, false, false, false, GlyphMode::Nerd),
+                        (
+                            ThemePreset::NativeAnsi,
+                            true,
+                            false,
+                            false,
+                            GlyphMode::Unicode,
+                        ),
+                        (ThemePreset::Ronin, true, false, false, GlyphMode::Ascii),
+                        (ThemePreset::Ronin, false, true, true, GlyphMode::Ascii),
+                    ] {
+                        app.theme = if no_color {
+                            ThemePalette::from_preset(preset).into_monochrome()
+                        } else {
+                            ThemePalette::from_preset(preset).with_transparent(transparent)
+                        };
+                        app.transparent = transparent;
+                        app.no_color = no_color;
+                        app.reduced_motion = reduced;
+                        app.glyph_mode = glyph;
+
+                        let backend = TestBackend::new(w, h);
+                        let mut terminal = Terminal::new(backend).unwrap();
+                        app.zoomed_panel = None;
+                        app.scrub_offset = None;
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = Some(1);
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = None;
+                        if mode == WifiScopeMode::NetScope {
+                            app.scrub_offset = Some(4);
+                            terminal
+                                .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Verify 60Hz animation evolution across all 3 scope modes & deterministic reduced_motion
+    let mut anim_app = App::new_detached();
+    DemoSim::seed_app(
+        &mut anim_app.state,
+        &mut anim_app.telemetry,
+        &mut anim_app.history,
+        &mut anim_app.tools,
+        &mut anim_app.proc_tab.snapshot,
+        &mut anim_app.toolbox,
+    );
+    if let Some(ref mut amb) = anim_app.ambient {
+        amb.set_mode(AmbientMode::Off);
+    }
+    anim_app.effects.clear();
+    anim_app.active_tab = ActiveTab::MediaNet;
+    anim_app.panel_focus[ActiveTab::MediaNet.index()] = 1;
+    anim_app.wifi_idx = 2;
+    anim_app.springs.net_rx_kbs.snap(1840.0);
+    anim_app.springs.net_tx_kbs.snap(245.0);
+
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| anim_app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        anim_app.effects.clear();
+    }
+
+    let capture_p1 = |a: &mut App, phase: f32| {
+        a.phase_secs = phase;
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| a.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = a.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let mut cells = Vec::new();
+        for y in p1.y..p1.bottom() {
+            for x in p1.x..p1.right() {
+                let c = &buf[(x, y)];
+                cells.push((c.symbol().to_string(), c.fg, c.bg));
+            }
+        }
+        cells
+    };
+
+    assert_eq!(anim_app.pacing_mode().0, "60Hz");
+    for mode in [
+        WifiScopeMode::RfSpectrum,
+        WifiScopeMode::NetScope,
+        WifiScopeMode::SignalRadar,
+    ] {
+        anim_app.wifi_scope_mode = mode;
+        let fa = capture_p1(&mut anim_app, 0.25);
+        let fb = capture_p1(&mut anim_app, 1.35);
+        assert_ne!(
+            fa, fb,
+            "Expected live animation evolution in Wi-Fi mode {:?}",
+            mode
+        );
+    }
+
+    anim_app.reduced_motion = true;
+    assert_eq!(anim_app.pacing_mode().0, "IDLE");
+    anim_app.wifi_scope_mode = WifiScopeMode::SignalRadar;
+    let ra = capture_p1(&mut anim_app, 0.25);
+    let rb = capture_p1(&mut anim_app, 1.35);
+    assert_eq!(ra, rb, "Expected reduced_motion to keep radar frame static");
+}
+
+#[test]
+fn test_wifi_panel_keys_passphrase_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 1;
+
+    let send_key = |a: &mut App, code: KeyCode| {
+        a.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::RfSpectrum);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::NetScope);
+    send_key(&mut app, KeyCode::Char('g'));
+    assert!(!app.wifi_net_log_scale);
+    send_key(&mut app, KeyCode::Left);
+    assert_eq!(app.scrub_offset, Some(1));
+    send_key(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.scrub_offset, None);
+
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::SignalRadar);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::RfSpectrum);
+
+    send_key(&mut app, KeyCode::Right);
+    assert_eq!(app.wifi_rf_band, WifiRfBandView::Band24);
+
+    send_key(&mut app, KeyCode::Char('b'));
+    assert_eq!(app.wifi_filter, WifiFilterMode::Band56);
+    send_key(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.wifi_sort, WifiSortMode::ChannelAsc);
+    send_key(&mut app, KeyCode::Char('b'));
+    send_key(&mut app, KeyCode::Char('b'));
+    send_key(&mut app, KeyCode::Char('b'));
+    assert_eq!(app.wifi_filter, WifiFilterMode::All);
+
+    app.wifi_scan_age = 9.0;
+    send_key(&mut app, KeyCode::Char('R'));
+    assert_eq!(app.wifi_scan_age, 0.0);
+
+    // Disconnect active Wi-Fi in demo
+    assert!(app.tools.wifi.active_ssid.is_some());
+    send_key(&mut app, KeyCode::Char('x'));
+    assert!(app.tools.wifi.active_ssid.is_none());
+
+    // Forget saved profile in demo
+    app.wifi_sort = WifiSortMode::SignalDesc;
+    app.wifi_idx = 2; // RoninMesh_6E (saved)
+    assert!(app.tools.wifi.networks[1].saved);
+    send_key(&mut app, KeyCode::Char('D'));
+    assert!(!app.tools.wifi.networks[1].saved);
+
+    // Live-mode inline passphrase prompt (on unsaved secured AP)
+    app.demo = None;
+    app.wifi_idx = 4; // NeonLab_5G (unsaved WPA2)
+    send_key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.wifi_pass_prompt,
+        Some(("NeonLab_5G".into(), String::new()))
+    );
+    send_key(&mut app, KeyCode::Char('q')); // must NOT quit app while prompt open!
+    send_key(&mut app, KeyCode::Char('9'));
+    assert!(!app.should_quit);
+    assert_eq!(
+        app.wifi_pass_prompt,
+        Some(("NeonLab_5G".into(), "q9".into()))
+    );
+    send_key(&mut app, KeyCode::Backspace);
+    assert_eq!(
+        app.wifi_pass_prompt,
+        Some(("NeonLab_5G".into(), "q".into()))
+    );
+    send_key(&mut app, KeyCode::Esc);
+    assert!(app.wifi_pass_prompt.is_none());
+
+    // Render and test mouse hitboxes
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_rect = app.hitboxes.wifi_mode_chip_rect;
+    let sub_rect = app.hitboxes.wifi_sub_chip_rect;
+    let flt_rect = app.hitboxes.wifi_filter_chip_rect;
+    let sort_rect = app.hitboxes.wifi_sort_chip_rect;
+    let scan_rect = app.hitboxes.wifi_scan_chip_rect;
+    assert!(
+        mode_rect.width >= 5
+            && sub_rect.width >= 4
+            && flt_rect.width >= 4
+            && sort_rect.width >= 4
+            && scan_rect.width >= 5
+    );
+    assert!(!app.hitboxes.wifi_row_rects.is_empty());
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sub_rect.x,
+        row: sub_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_rf_band, WifiRfBandView::Band56);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_rect.x,
+        row: mode_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::NetScope);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: flt_rect.x,
+        row: flt_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_filter, WifiFilterMode::Band56);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sort_rect.x,
+        row: sort_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_sort, WifiSortMode::ChannelAsc);
+
+    app.wifi_scan_age = 8.0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: scan_rect.x,
+        row: scan_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_scan_age, 0.0);
+
+    let (row_rect, target_idx) = app.hitboxes.wifi_row_rects[0];
+    app.wifi_idx = 0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row_rect.x,
+        row: row_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_idx, target_idx);
 }

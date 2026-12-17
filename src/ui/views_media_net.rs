@@ -1,20 +1,36 @@
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Sparkline, Widget},
 };
 
 use crate::audio_fft::{MprisState, SpectrumState, SPECTRUM_BANDS};
-use crate::cli_tools::ToolsState;
+use crate::cli_tools::{ToolsState, WifiBand};
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
-    draw_divider, draw_scrollbar, draw_smooth_bar, format_rate_kbs, lerp_rgb, truncate_chars,
+    draw_divider, draw_scrollbar, draw_smooth_bar, format_bytes_compact, format_rate_kbs, lerp_rgb,
+    pulse_color, truncate_chars,
 };
-use crate::ui::icons::IconSet;
+use crate::ui::icons::{GlyphMode, IconSet};
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::{hint_spans, render_panel_block};
+use crate::ui::wifi_graph::{
+    filtered_wifi_indices, render_wifi_visualizer, signal_to_dbm, WifiFilterMode, WifiRfBandView,
+    WifiScopeMode, WifiSortMode, WifiVisualizerProps,
+};
+
+/// Clickable hitboxes exposed by Tab 3 (Media & Net).
+#[derive(Debug, Clone, Default)]
+pub struct MediaNetHitboxes {
+    pub wifi_mode_chip_rect: Rect,
+    pub wifi_sub_chip_rect: Rect,
+    pub wifi_filter_chip_rect: Rect,
+    pub wifi_sort_chip_rect: Rect,
+    pub wifi_scan_chip_rect: Rect,
+    pub wifi_radio_rect: Rect,
+    pub wifi_row_rects: Vec<(Rect, usize)>,
+}
 
 pub struct MediaNetViewProps<'a> {
     pub tools: &'a ToolsState,
@@ -29,8 +45,22 @@ pub struct MediaNetViewProps<'a> {
     pub zoomed_panel: Option<usize>,
     pub sink_vol_anim: f32,
     pub source_vol_anim: f32,
+    pub net_rx_anim: f32,
+    pub net_tx_anim: f32,
+    pub telemetry_pulse_age: f32,
+    pub wifi_scan_age: f32,
+    pub scrub_offset: Option<usize>,
+    pub wifi_scope_mode: WifiScopeMode,
+    pub wifi_rf_band: WifiRfBandView,
+    pub wifi_net_log_scale: bool,
+    pub wifi_filter: WifiFilterMode,
+    pub wifi_sort: WifiSortMode,
+    pub wifi_pass_prompt: Option<(&'a str, usize)>,
+    pub net_session_rx_bytes: u64,
+    pub net_session_tx_bytes: u64,
     pub phase_secs: f32,
     pub reduced_motion: bool,
+    pub glyph_mode: GlyphMode,
     pub palette: &'a ThemePalette,
     pub icons: &'a IconSet,
 }
@@ -40,6 +70,7 @@ pub fn render_media_net_view(
     area: Rect,
     buf: &mut Buffer,
     props: &MediaNetViewProps<'_>,
+    hitboxes: &mut MediaNetHitboxes,
 ) -> Vec<Rect> {
     if area.width < 18 || area.height < 6 {
         return Vec::new();
@@ -52,7 +83,7 @@ pub fn render_media_net_view(
         }
         match zoomed {
             0 => render_audio_panel(area, buf, props, true),
-            1 => render_wifi_panel(area, buf, props, true),
+            1 => render_wifi_panel(area, buf, props, true, hitboxes),
             2 => render_bluetooth_panel(area, buf, props, true),
             _ => {}
         }
@@ -82,7 +113,7 @@ pub fn render_media_net_view(
     };
 
     render_audio_panel(cols[0], buf, props, props.focused_panel == 0);
-    render_wifi_panel(cols[1], buf, props, props.focused_panel == 1);
+    render_wifi_panel(cols[1], buf, props, props.focused_panel == 1, hitboxes);
     render_bluetooth_panel(cols[2], buf, props, props.focused_panel == 2);
 
     vec![cols[0], cols[1], cols[2]]
@@ -587,18 +618,124 @@ fn render_fft_spectrum(
     }
 }
 
-fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>, focused: bool) {
-    let hint =
-        focused.then(|| hint_spans(&[("Enter", "Connect/Toggle"), ("R", "Scan")], props.palette));
+fn render_wifi_panel(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+    focused: bool,
+    hitboxes: &mut MediaNetHitboxes,
+) {
+    let ascii = props.glyph_mode == GlyphMode::Ascii;
+    let swatch_line = if ascii { "-" } else { "━" };
+    let mut bottom_spans = vec![Span::raw(" ")];
 
-    let title = format!("² {} Wi-Fi & Network (nmcli)", props.icons.wifi);
+    if focused {
+        if props.wifi_pass_prompt.is_some() {
+            bottom_spans.push(Span::styled("Enter", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Auth ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("Esc", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Cancel ", props.palette.dim_style()));
+        } else if props.scrub_offset.is_some() && props.wifi_scope_mode == WifiScopeMode::NetScope {
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scrub ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("Enter/0", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Live ", props.palette.dim_style()));
+        } else if area.width >= 60 {
+            bottom_spans.push(Span::styled("Enter", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Conn ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("R", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scan ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" View ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("b", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Flt ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("o", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Sort ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("x", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Disc ", props.palette.dim_style()));
+        } else if area.width >= 42 {
+            bottom_spans.push(Span::styled("Enter", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Conn ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("R", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scan ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" View ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("b", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Flt ", props.palette.dim_style()));
+        } else {
+            bottom_spans.push(Span::styled("Enter", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Conn ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("R", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scan ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" View ", props.palette.dim_style()));
+        }
+    }
+
+    if !focused || area.width >= 76 {
+        match props.wifi_scope_mode {
+            WifiScopeMode::RfSpectrum => {
+                bottom_spans.push(Span::styled(
+                    format!("{swatch_line} "),
+                    Style::default()
+                        .fg(props.palette.success)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                bottom_spans.push(Span::styled("Active", props.palette.dim_style()));
+                bottom_spans.push(Span::styled(
+                    format!(" {swatch_line} "),
+                    Style::default()
+                        .fg(props.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                bottom_spans.push(Span::styled("Lock", props.palette.dim_style()));
+            }
+            WifiScopeMode::NetScope => {
+                bottom_spans.push(Span::styled(
+                    format!("{swatch_line} "),
+                    Style::default()
+                        .fg(props.palette.primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                bottom_spans.push(Span::styled(
+                    if ascii { "vRX" } else { "↓RX" },
+                    props.palette.dim_style(),
+                ));
+                bottom_spans.push(Span::styled(
+                    format!(" {swatch_line} "),
+                    Style::default()
+                        .fg(props.palette.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                bottom_spans.push(Span::styled(
+                    if ascii { "^TX" } else { "↑TX" },
+                    props.palette.dim_style(),
+                ));
+            }
+            WifiScopeMode::SignalRadar => {
+                bottom_spans.push(Span::styled(
+                    format!("{} ", if ascii { "o" } else { "◉" }),
+                    Style::default().fg(props.palette.success),
+                ));
+                bottom_spans.push(Span::styled("Active", props.palette.dim_style()));
+                bottom_spans.push(Span::styled(
+                    format!(" {} ", if ascii { "*" } else { "◈" }),
+                    Style::default().fg(props.palette.accent),
+                ));
+                bottom_spans.push(Span::styled("Lock", props.palette.dim_style()));
+            }
+        }
+        bottom_spans.push(Span::raw(" "));
+    }
+
+    let title = format!("² {} Wi-Fi & RF Scope (nmcli)", props.icons.wifi);
     let inner = render_panel_block(
         buf,
         area,
         &title,
-        hint,
+        Some(Line::from(bottom_spans)),
         focused,
-        false,
+        props.wifi_pass_prompt.is_some(),
         props.phase_secs,
         props.reduced_motion,
         props.palette,
@@ -608,133 +745,622 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
     }
 
     let wifi = &props.tools.wifi;
+    let zoomed = props.zoomed_panel == Some(1);
+    let scanning = props.wifi_scan_age < 4.0;
+    let viz_h: u16 = if props.wifi_pass_prompt.is_some() && inner.height < 10 {
+        0
+    } else if zoomed && inner.height >= 20 {
+        10
+    } else if inner.height >= 18 {
+        8
+    } else if inner.height >= 13 {
+        5
+    } else if inner.height >= 8 {
+        3
+    } else {
+        0
+    };
+    let show_inspector = props.wifi_pass_prompt.is_some() || inner.height >= 14;
+    let show_toolbar = inner.height >= 12;
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Radio toggle row (idx 0)
-            Constraint::Length(1), // Live throughput
-            Constraint::Length(2), // Net sparkline
-            Constraint::Min(1),    // SSID list (idx 1+)
+            Constraint::Length(1),     // 0: Radio toggle + active AP
+            Constraint::Length(1),     // 1: Link diag + Mode/Sub chips
+            Constraint::Length(viz_h), // 2: Braille RF/Net/Radar Scope
+            Constraint::Length(if show_inspector { 1 } else { 0 }), // 3: RF Inspector / Passphrase
+            Constraint::Length(if show_toolbar { 1 } else { 0 }), // 4: Filter/Sort/Scan toolbar
+            Constraint::Min(1),        // 5: Rich Multi-Column AP List
         ])
         .split(inner);
 
-    // Row 0: Radio toggle + active SSID
+    // Row 0: Radio Toggle + Active SSID + Active Band/Ch/Sig Badge
+    hitboxes.wifi_radio_rect = chunks[0];
     let sel_radio = props.wifi_idx == 0;
     if sel_radio && focused {
         buf.set_style(chunks[0], props.palette.row_highlight_style());
     }
-    let radio_badge = if wifi.radio_enabled {
+
+    let beacon_sym = if ascii {
+        if scanning || wifi.radio_enabled {
+            "*"
+        } else {
+            "o"
+        }
+    } else if scanning {
+        "◌"
+    } else if wifi.radio_enabled {
+        "◉"
+    } else {
+        "○"
+    };
+    let beacon_col = if props.palette.no_color {
+        Color::Reset
+    } else if scanning && !props.reduced_motion {
+        pulse_color(
+            props.palette.accent,
+            props.palette.primary,
+            props.phase_secs,
+            2.4,
+        )
+    } else if wifi.radio_enabled {
+        if props.reduced_motion {
+            props.palette.success
+        } else {
+            pulse_color(
+                props.palette.success,
+                props.palette.primary,
+                props.phase_secs,
+                0.85,
+            )
+        }
+    } else {
+        props.palette.danger
+    };
+    let radio_badge = if scanning {
         Span::styled(
-            "● ON",
-            Style::default()
-                .fg(props.palette.success)
-                .add_modifier(Modifier::BOLD),
+            format!("{beacon_sym} SCAN"),
+            Style::default().fg(beacon_col).add_modifier(Modifier::BOLD),
+        )
+    } else if wifi.radio_enabled {
+        Span::styled(
+            format!("{beacon_sym} ON"),
+            Style::default().fg(beacon_col).add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
-            "○ OFF",
-            Style::default()
-                .fg(props.palette.danger)
-                .add_modifier(Modifier::BOLD),
+            format!("{beacon_sym} OFF"),
+            Style::default().fg(beacon_col).add_modifier(Modifier::BOLD),
         )
     };
+
+    let active_net = wifi.networks.iter().find(|n| n.in_use);
     let active_ssid = wifi.active_ssid.as_deref().unwrap_or("Disconnected");
-    let row0 = Line::from(vec![
+    let active_meta = active_net
+        .map(|n| {
+            let band = n.band().short_label();
+            if let Some(ch) = n.channel {
+                format!(" {band}·{ch} {}%", n.signal)
+            } else {
+                format!(" {}%", n.signal)
+            }
+        })
+        .unwrap_or_default();
+    let meta_w = active_meta.chars().count();
+    let ssid_max = (chunks[0].width as usize).saturating_sub(21 + meta_w);
+
+    let mut row0_spans = vec![
         Span::styled(
-            if sel_radio && focused { " ▶ " } else { "   " },
+            if sel_radio && focused {
+                format!(" {} ", props.icons.cursor)
+            } else {
+                "   ".into()
+            },
             props.palette.highlight_style(),
         ),
-        Span::styled("Wi-Fi Radio ", props.palette.text_style()),
+        Span::styled("Wi-Fi ", props.palette.text_style()),
         radio_badge,
         Span::styled(" · ", props.palette.dim_style()),
         Span::styled(
-            truncate_chars(active_ssid, chunks[0].width.saturating_sub(24) as usize),
-            Style::default().fg(props.palette.primary),
-        ),
-    ]);
-    buf.set_line(chunks[0].x, chunks[0].y, &row0, chunks[0].width);
-
-    // Row 1: RX / TX live throughput
-    let net_line = Line::from(vec![
-        Span::styled(
-            format!(
-                "   {} ",
-                if props.telemetry.net_iface.is_empty() {
-                    "net"
+            truncate_chars(active_ssid, ssid_max.max(4)),
+            Style::default()
+                .fg(if wifi.active_ssid.is_some() {
+                    props.palette.primary
                 } else {
-                    &props.telemetry.net_iface
-                }
-            ),
-            props.palette.dim_style(),
+                    props.palette.text_dim
+                })
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("↓ ", Style::default().fg(props.palette.primary)),
-        Span::styled(
-            format_rate_kbs(props.telemetry.net_rx_kbs),
-            props.palette.text_style(),
-        ),
-        Span::styled("  ↑ ", Style::default().fg(props.palette.secondary)),
-        Span::styled(
-            format_rate_kbs(props.telemetry.net_tx_kbs),
-            props.palette.text_style(),
-        ),
-    ]);
-    buf.set_line(chunks[1].x, chunks[1].y, &net_line, chunks[1].width);
+    ];
+    if !active_meta.is_empty() && chunks[0].width >= 30 {
+        let sig_col = active_net
+            .map(|n| props.palette.signal_color(n.signal))
+            .unwrap_or(props.palette.primary);
+        row0_spans.push(Span::styled(active_meta, Style::default().fg(sig_col)));
+    }
+    buf.set_line(
+        chunks[0].x,
+        chunks[0].y,
+        &Line::from(row0_spans),
+        chunks[0].width,
+    );
 
-    // Row 2: Live RX sparkline
-    if chunks[2].height >= 1 {
-        let rx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_rx, 1.0);
-        Sparkline::default()
-            .data(&rx_data)
-            .style(Style::default().fg(props.palette.primary))
-            .render(chunks[2], buf);
+    // Row 1: Link Diagnostics (iface, RX/TX LEDs, IPv4/Session) + Mode/Sub Control Chips
+    let r1_y = chunks[1].y;
+    let r1_w = chunks[1].width;
+    let mode_lbl = format!("[{}]", props.wifi_scope_mode.short_label());
+    let sub_lbl = match props.wifi_scope_mode {
+        WifiScopeMode::RfSpectrum => format!("[{}]", props.wifi_rf_band.short_label()),
+        WifiScopeMode::NetScope => {
+            format!(
+                "[{}]",
+                if props.wifi_net_log_scale {
+                    "LOG"
+                } else {
+                    "LIN"
+                }
+            )
+        }
+        WifiScopeMode::SignalRadar => {
+            if ascii {
+                "[SCAN]".into()
+            } else {
+                "[↻SCAN]".into()
+            }
+        }
+    };
+    let mode_w = mode_lbl.chars().count() as u16;
+    let sub_w = sub_lbl.chars().count() as u16;
+    let chips_w = mode_w + 1 + sub_w;
+    let show_chips = r1_w >= chips_w + 8;
+
+    if show_chips {
+        let mode_x = chunks[1].right().saturating_sub(chips_w + 1);
+        let sub_x = mode_x + mode_w + 1;
+        hitboxes.wifi_mode_chip_rect = Rect::new(mode_x, r1_y, mode_w, 1);
+        hitboxes.wifi_sub_chip_rect = Rect::new(sub_x, r1_y, sub_w, 1);
+        buf.set_string(
+            mode_x,
+            r1_y,
+            &mode_lbl,
+            props.palette.badge_style(if focused {
+                props.palette.primary
+            } else {
+                props.palette.accent
+            }),
+        );
+        buf.set_string(
+            sub_x,
+            r1_y,
+            &sub_lbl,
+            props.palette.badge_style(match props.wifi_scope_mode {
+                WifiScopeMode::RfSpectrum => props.palette.balanced,
+                WifiScopeMode::NetScope if props.wifi_net_log_scale => props.palette.primary,
+                WifiScopeMode::NetScope => props.palette.secondary,
+                WifiScopeMode::SignalRadar => props.palette.accent,
+            }),
+        );
     }
 
-    // Row 3: Networks list
-    let list_area = chunks[3];
-    if wifi.networks.is_empty() {
-        buf.set_string(
-            list_area.x + 2,
-            list_area.y,
-            if wifi.radio_enabled {
-                "No networks cached (press R to scan)"
-            } else {
-                "Wi-Fi radio disabled"
+    let left_avail = r1_w.saturating_sub(if show_chips { chips_w + 2 } else { 0 });
+    let iface = wifi
+        .active_device
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!props.telemetry.net_iface.is_empty()).then_some(&props.telemetry.net_iface))
+        .unwrap_or("net");
+
+    let rx_led = if ascii { "v" } else { "▼" };
+    let tx_led = if ascii { "^" } else { "▲" };
+    let rx_led_col = if props.net_rx_anim > 1.0 && !props.reduced_motion && !props.palette.no_color
+    {
+        pulse_color(
+            props.palette.primary,
+            props.palette.accent,
+            props.phase_secs,
+            2.6,
+        )
+    } else if props.net_rx_anim > 0.5 {
+        props.palette.primary
+    } else {
+        props.palette.text_dim
+    };
+    let tx_led_col = if props.net_tx_anim > 1.0 && !props.reduced_motion && !props.palette.no_color
+    {
+        pulse_color(
+            props.palette.secondary,
+            props.palette.warning,
+            props.phase_secs,
+            2.6,
+        )
+    } else if props.net_tx_anim > 0.5 {
+        props.palette.secondary
+    } else {
+        props.palette.text_dim
+    };
+
+    let rx_str = format_rate_kbs(props.net_rx_anim);
+    let tx_str = format_rate_kbs(props.net_tx_anim);
+    let mut r1_spans = vec![
+        Span::styled(format!(" {iface} "), props.palette.dim_style()),
+        Span::styled(
+            format!("{rx_led} "),
+            Style::default().fg(rx_led_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(rx_str.clone(), props.palette.text_style()),
+        Span::raw(" "),
+        Span::styled(
+            format!("{tx_led} "),
+            Style::default().fg(tx_led_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(tx_str.clone(), props.palette.text_style()),
+    ];
+    let used_r1 =
+        1 + iface.chars().count() + 1 + 2 + rx_str.chars().count() + 1 + 2 + tx_str.chars().count();
+    if let Some(ref ip) = wifi.ip4_address {
+        let short_ip = if (left_avail as usize) >= used_r1 + ip.chars().count() + 4 {
+            ip.as_str()
+        } else {
+            ip.split('/').next().unwrap_or(ip.as_str())
+        };
+        let tag = format!(" · {short_ip}");
+        if used_r1 + tag.chars().count() <= left_avail as usize {
+            r1_spans.push(Span::styled(tag, props.palette.dim_style()));
+        }
+    } else if props.net_session_rx_bytes > 0 || props.net_session_tx_bytes > 0 {
+        let tag = if ascii {
+            format!(
+                " · v{} ^{}",
+                format_bytes_compact(props.net_session_rx_bytes),
+                format_bytes_compact(props.net_session_tx_bytes)
+            )
+        } else {
+            format!(
+                " · Σ↓{} ↑{}",
+                format_bytes_compact(props.net_session_rx_bytes),
+                format_bytes_compact(props.net_session_tx_bytes)
+            )
+        };
+        if used_r1 + tag.chars().count() <= left_avail as usize {
+            r1_spans.push(Span::styled(tag, props.palette.dim_style()));
+        }
+    }
+    buf.set_line(chunks[1].x, r1_y, &Line::from(r1_spans), left_avail);
+
+    // Filtered + Sorted AP list (shared across visualizer selection, inspector, toolbar & rows)
+    let vis_indices = filtered_wifi_indices(wifi, props.wifi_filter, props.wifi_sort);
+    let selected_net = props
+        .wifi_idx
+        .checked_sub(1)
+        .and_then(|pos| vis_indices.get(pos))
+        .and_then(|&idx| wifi.networks.get(idx));
+
+    // Row 2: Multi-Mode Cybernetic RF / Net / Radar Visualizer
+    if viz_h >= 2 && chunks[2].width >= 10 {
+        let scrub_frame = props
+            .scrub_offset
+            .and_then(|k| props.history.sample_from_end(k));
+        render_wifi_visualizer(
+            chunks[2],
+            buf,
+            &WifiVisualizerProps {
+                wifi,
+                selected_ssid: selected_net.map(|n| n.ssid.as_str()),
+                selected_channel: selected_net.and_then(|n| n.channel),
+                selected_freq_mhz: selected_net.and_then(|n| n.freq_mhz),
+                history: props.history,
+                net_rx_live: props.net_rx_anim,
+                net_tx_live: props.net_tx_anim,
+                sample_pulse_age: props.telemetry_pulse_age,
+                scan_age: props.wifi_scan_age,
+                scrub_frame,
+                mode: props.wifi_scope_mode,
+                rf_band: props.wifi_rf_band,
+                log_scale: props.wifi_net_log_scale,
+                focused,
+                zoomed,
+                phase_secs: props.phase_secs,
+                reduced_motion: props.reduced_motion,
+                glyph_mode: props.glyph_mode,
+                palette: props.palette,
             },
-            props.palette.dim_style(),
         );
+    }
+
+    // Row 3: Selected AP RF Inspector OR Inline Passphrase Entry Bar
+    if show_inspector && chunks[3].height >= 1 {
+        let insp_line = if let Some((ssid, pass_len)) = props.wifi_pass_prompt {
+            let dots = "*".repeat(pass_len.min(20));
+            let lock = if ascii { "KEY" } else { props.icons.lock };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {lock} Pass({}): ", truncate_chars(ssid, 14)),
+                    props.palette.badge_style(props.palette.secondary),
+                ),
+                Span::styled(
+                    format!("{dots}_"),
+                    Style::default()
+                        .fg(props.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  Enter/Esc", props.palette.dim_style()),
+            ])
+        } else if props.wifi_idx == 0 {
+            if wifi.active_ssid.is_some() {
+                let mut parts = Vec::new();
+                if let Some(ref ip) = wifi.ip4_address {
+                    parts.push(ip.clone());
+                }
+                if let Some(ref gw) = wifi.gateway {
+                    parts.push(format!("gw {gw}"));
+                }
+                if let Some(rate) = active_net.and_then(|n| n.rate_mbps) {
+                    parts.push(format!("{rate}M"));
+                }
+                parts.push(format!("{} APs", wifi.aps.len().max(wifi.networks.len())));
+                Line::from(vec![
+                    Span::styled(" Link ", props.palette.badge_style(props.palette.primary)),
+                    Span::styled(format!(" {}", parts.join(" · ")), props.palette.dim_style()),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(" Link ", props.palette.dim_style()),
+                    Span::styled(
+                        format!(
+                            "Disconnected · {} APs · {} saved",
+                            wifi.networks.len(),
+                            wifi.saved_profiles.len()
+                        ),
+                        props.palette.dim_style(),
+                    ),
+                ])
+            }
+        } else if let Some(net) = selected_net {
+            let band = net.band().short_label();
+            let ch_part = net
+                .channel
+                .map(|c| format!("Ch{c}"))
+                .unwrap_or_else(|| "Ch?".into());
+            let freq_part = net
+                .freq_mhz
+                .map(|f| format!(" ({f}MHz)"))
+                .unwrap_or_default();
+            let dbm = signal_to_dbm(net.signal);
+            let rate_part = net
+                .rate_mbps
+                .map(|r| format!(" · {r}M"))
+                .unwrap_or_default();
+            let saved_part = if net.saved {
+                if ascii {
+                    " · *Saved"
+                } else {
+                    " · ★Saved"
+                }
+            } else {
+                ""
+            };
+            let bssid_part = if chunks[3].width >= 66 && !net.bssid.is_empty() {
+                format!(" · {}", net.bssid)
+            } else {
+                String::new()
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {band} {ch_part}{freq_part}"),
+                    Style::default()
+                        .fg(props.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " · {dbm}dBm{rate_part} · {}{saved_part}{bssid_part}",
+                        net.security_short()
+                    ),
+                    props.palette.dim_style(),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(" No AP selected", props.palette.dim_style()))
+        };
+        buf.set_line(chunks[3].x, chunks[3].y, &insp_line, chunks[3].width);
+    }
+
+    // Row 4: AP Deck Toolbar (Count + Filter Chip + Sort Chip + Scan Chip)
+    if show_toolbar && chunks[4].height >= 1 {
+        let ty = chunks[4].y;
+        let tw = chunks[4].width;
+        let scan_lbl = if scanning {
+            if ascii {
+                "[SCAN..]"
+            } else {
+                "[◌SCAN]"
+            }
+        } else if ascii {
+            "[Scan]"
+        } else {
+            "[↻Scan]"
+        };
+        let scan_w = scan_lbl.chars().count() as u16;
+        if tw >= scan_w + 16 {
+            let sx = chunks[4].right().saturating_sub(scan_w + 1);
+            hitboxes.wifi_scan_chip_rect = Rect::new(sx, ty, scan_w, 1);
+            let scan_col = if scanning {
+                props.palette.accent
+            } else {
+                props.palette.primary
+            };
+            buf.set_string(sx, ty, scan_lbl, props.palette.badge_style(scan_col));
+        }
+
+        let left_max = chunks[4].right().saturating_sub(scan_w + 2);
+        let mut cur_x = chunks[4].x + 1;
+        let count_txt = if tw >= 40 {
+            format!("APs ({}/{}) ", vis_indices.len(), wifi.networks.len())
+        } else {
+            format!("{}/{} ", vis_indices.len(), wifi.networks.len())
+        };
+        let cw = count_txt.chars().count() as u16;
+        if cur_x + cw + 14 <= left_max {
+            buf.set_string(cur_x, ty, &count_txt, props.palette.dim_style());
+            cur_x += cw;
+        }
+
+        let flt_lbl = format!("[{}]", props.wifi_filter.short_label());
+        let fw = flt_lbl.chars().count() as u16;
+        if cur_x + fw <= left_max {
+            hitboxes.wifi_filter_chip_rect = Rect::new(cur_x, ty, fw, 1);
+            buf.set_string(
+                cur_x,
+                ty,
+                &flt_lbl,
+                props
+                    .palette
+                    .badge_style(if props.wifi_filter == WifiFilterMode::All {
+                        props.palette.balanced
+                    } else {
+                        props.palette.accent
+                    }),
+            );
+            cur_x += fw + 1;
+        }
+
+        let sort_txt = if ascii {
+            props.wifi_sort.short_label_ascii()
+        } else {
+            props.wifi_sort.short_label()
+        };
+        let sort_lbl = format!("[{sort_txt}]");
+        let sw = sort_lbl.chars().count() as u16;
+        if cur_x + sw <= left_max {
+            hitboxes.wifi_sort_chip_rect = Rect::new(cur_x, ty, sw, 1);
+            buf.set_string(
+                cur_x,
+                ty,
+                &sort_lbl,
+                props.palette.badge_style(props.palette.secondary),
+            );
+        }
+    }
+
+    // Row 5: Rich Multi-Column AP List
+    let list_area = chunks[5];
+    if list_area.height == 0 {
+        return;
+    }
+    if vis_indices.is_empty() {
+        let msg = if !wifi.radio_enabled {
+            "Wi-Fi radio disabled"
+        } else if !wifi.networks.is_empty() {
+            "No APs match filter (press b)"
+        } else {
+            "No networks cached (press R to scan)"
+        };
+        buf.set_string(list_area.x + 2, list_area.y, msg, props.palette.dim_style());
         return;
     }
 
     let max_rows = list_area.height as usize;
-    let sel_net = props.wifi_idx.saturating_sub(1);
-    let scroll = sel_net.saturating_sub(max_rows.saturating_sub(1));
-    let has_sb = wifi.networks.len() > max_rows;
+    let sel_pos = props.wifi_idx.saturating_sub(1).min(vis_indices.len() - 1);
+    let scroll = sel_pos.saturating_sub(max_rows.saturating_sub(1));
+    let has_sb = vis_indices.len() > max_rows;
     let row_w = list_area.width.saturating_sub(if has_sb { 1 } else { 0 });
 
-    for (row_idx, net) in wifi.networks.iter().skip(scroll).take(max_rows).enumerate() {
-        let abs = scroll + row_idx;
-        let is_sel = props.wifi_idx == abs + 1;
+    for (row_idx, &net_idx) in vis_indices.iter().skip(scroll).take(max_rows).enumerate() {
+        let net = &wifi.networks[net_idx];
+        let abs_pos = scroll + row_idx;
+        let item_wifi_idx = abs_pos + 1;
+        let is_sel = props.wifi_idx == item_wifi_idx;
         let y = list_area.y + row_idx as u16;
+        let row_rect = Rect::new(list_area.x, y, row_w, 1);
+        hitboxes.wifi_row_rects.push((row_rect, item_wifi_idx));
+
         if is_sel && focused {
-            buf.set_style(
-                Rect::new(list_area.x, y, row_w, 1),
-                props.palette.row_highlight_style(),
-            );
+            buf.set_style(row_rect, props.palette.row_highlight_style());
         }
 
-        let sig_bars = match net.signal {
-            75..=100 => "▂▄▆█",
-            50..=74 => "▂▄▆ ",
-            25..=49 => "▂▄  ",
-            _ => "▂   ",
+        let sig_bars = if ascii {
+            match net.signal {
+                75..=100 => "####",
+                50..=74 => "### ",
+                25..=49 => "##  ",
+                _ => "#   ",
+            }
+        } else {
+            match net.signal {
+                75..=100 => "▂▄▆█",
+                50..=74 => "▂▄▆ ",
+                25..=49 => "▂▄  ",
+                _ => "▂   ",
+            }
         };
         let lock = if net.security.is_empty() || net.security == "--" {
             " "
         } else {
             props.icons.lock
         };
-        let ssid_w = row_w.saturating_sub(16) as usize;
-        let line = Line::from(vec![
+        let saved_sym = if net.saved {
+            if ascii {
+                "*"
+            } else {
+                "★"
+            }
+        } else {
+            " "
+        };
+        let active_dot_col = if net.in_use && !props.reduced_motion && !props.palette.no_color {
+            pulse_color(
+                props.palette.success,
+                props.palette.primary,
+                props.phase_secs,
+                1.0,
+            )
+        } else {
+            props.palette.success
+        };
+
+        let band = net.band();
+        let band_col = match band {
+            WifiBand::Band6 => props.palette.accent,
+            WifiBand::Band5 => props.palette.primary,
+            WifiBand::Band24 => props.palette.warning,
+            WifiBand::Unknown => props.palette.text_dim,
+        };
+        let ch_tag = match (band, net.channel) {
+            (WifiBand::Unknown, None) => String::new(),
+            (_, Some(ch)) => format!("{}·{}", band.short_label(), ch),
+            (b, None) => b.short_label().into(),
+        };
+        let extra_right = if row_w >= 64 {
+            let rate = net
+                .rate_mbps
+                .map(|r| format!("{r:>4}M"))
+                .unwrap_or_else(|| "   --".into());
+            let dbm = format!("{:>4}dBm", signal_to_dbm(net.signal));
+            let bssid = if zoomed && row_w >= 82 && !net.bssid.is_empty() {
+                format!("  {}", net.bssid)
+            } else {
+                String::new()
+            };
+            format!(
+                "  {ch_tag:<6} {rate} {dbm} {:<4}{bssid}",
+                net.security_short()
+            )
+        } else if row_w >= 34 && !ch_tag.is_empty() {
+            format!(" {ch_tag}")
+        } else {
+            String::new()
+        };
+
+        let right_w = extra_right.chars().count();
+        let show_pct = row_w >= 30;
+        let prefix_w = 3 + 2 + 4 + if show_pct { 4 } else { 0 } + 2 + 2;
+        let ssid_max = (row_w as usize)
+            .saturating_sub(prefix_w + right_w + 1)
+            .max(4);
+        let ssid_trunc = truncate_chars(&net.ssid, ssid_max);
+
+        let mut spans = vec![
             Span::styled(
                 if is_sel && focused {
                     format!(" {} ", props.icons.cursor)
@@ -749,29 +1375,53 @@ fn render_wifi_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>
                 } else {
                     "  ".into()
                 },
-                Style::default().fg(props.palette.success),
+                Style::default().fg(active_dot_col),
             ),
             Span::styled(
                 sig_bars,
                 Style::default().fg(props.palette.signal_color(net.signal)),
             ),
-            Span::styled(format!(" {} ", lock), props.palette.dim_style()),
-            Span::styled(
-                truncate_chars(&net.ssid, ssid_w),
-                if net.in_use || is_sel {
-                    props.palette.text_style().add_modifier(Modifier::BOLD)
-                } else {
-                    props.palette.text_style()
-                },
-            ),
-        ]);
-        buf.set_line(list_area.x, y, &line, row_w);
+        ];
+        if show_pct {
+            spans.push(Span::styled(
+                format!(" {:>2}%", net.signal.min(99)),
+                props.palette.dim_style(),
+            ));
+        }
+        spans.push(Span::styled(
+            format!(" {saved_sym}"),
+            Style::default().fg(if net.saved {
+                props.palette.accent
+            } else {
+                props.palette.text_dim
+            }),
+        ));
+        spans.push(Span::styled(format!("{lock} "), props.palette.dim_style()));
+        spans.push(Span::styled(
+            ssid_trunc.clone(),
+            if net.in_use || is_sel {
+                props.palette.text_style().add_modifier(Modifier::BOLD)
+            } else {
+                props.palette.text_style()
+            },
+        ));
+
+        if right_w > 0 {
+            let used = prefix_w + ssid_trunc.chars().count();
+            let gap = (row_w as usize).saturating_sub(used + right_w + 1);
+            if gap >= 1 {
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(extra_right, Style::default().fg(band_col)));
+            }
+        }
+        buf.set_line(list_area.x, y, &Line::from(spans), row_w);
     }
+
     if has_sb {
         draw_scrollbar(
             buf,
             list_area,
-            wifi.networks.len(),
+            vis_indices.len(),
             max_rows,
             scroll,
             props.palette,

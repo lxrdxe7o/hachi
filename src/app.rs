@@ -34,7 +34,7 @@ use crate::ui::animation::SpringValue;
 use crate::ui::font_modal::filter_font_entries;
 use crate::ui::theme::{load_custom_themes, CustomTheme, ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
-use crate::ui::views_media_net::{render_media_net_view, MediaNetViewProps};
+use crate::ui::views_media_net::{render_media_net_view, MediaNetHitboxes, MediaNetViewProps};
 use crate::ui::views_processes::{
     render_processes_view, ProcessHitboxes, ProcessModal, ProcessesViewProps,
 };
@@ -47,10 +47,11 @@ use crate::ui::widgets::{
     CommandPalettePopup, FanCurveGraph, FanCurveTarget, HeaderBar, HelpPopup, LayoutHitboxes,
     PowerProfileSelector, StatusBar, ToastView, WhichKeyPopup, TAB_COUNT,
 };
+use crate::ui::wifi_graph::filtered_wifi_indices;
 use crate::ui::{
     AmbientEngine, AmbientMode, ChassisBlueprint, ChassisNode, EffectManager, FontFilterTab,
     FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet, MemNetGraphMode,
-    UiDensity,
+    UiDensity, WifiFilterMode, WifiRfBandView, WifiScopeMode, WifiSortMode,
 };
 
 /// Legacy focus enum kept for compatibility
@@ -416,6 +417,13 @@ pub struct App {
     net_last_tx_total: u64,
     pub net_session_peak_rx: f32,
     pub net_session_peak_tx: f32,
+    pub wifi_scope_mode: WifiScopeMode,
+    pub wifi_rf_band: WifiRfBandView,
+    pub wifi_net_log_scale: bool,
+    pub wifi_filter: WifiFilterMode,
+    pub wifi_sort: WifiSortMode,
+    pub wifi_scan_age: f32,
+    pub wifi_pass_prompt: Option<(String, String)>,
     aura_color_idx: usize,
     thermal_aura_accum: f32,
     last_thermal_rgb: (u8, u8, u8),
@@ -624,6 +632,13 @@ impl App {
             net_last_tx_total: 0,
             net_session_peak_rx: 0.0,
             net_session_peak_tx: 0.0,
+            wifi_scope_mode: WifiScopeMode::RfSpectrum,
+            wifi_rf_band: WifiRfBandView::All,
+            wifi_net_log_scale: true,
+            wifi_filter: WifiFilterMode::All,
+            wifi_sort: WifiSortMode::SignalDesc,
+            wifi_scan_age: 10.0,
+            wifi_pass_prompt: None,
             aura_color_idx: 0,
             thermal_aura_accum: 0.0,
             last_thermal_rgb: (0, 0, 0),
@@ -1184,6 +1199,7 @@ impl App {
         let dt = delta.as_secs_f32().clamp(0.0, 0.05);
         self.phase_secs += dt;
         self.telemetry_pulse_age = (self.telemetry_pulse_age + dt).min(10.0);
+        self.wifi_scan_age = (self.wifi_scan_age + dt).min(10.0);
 
         if let Some(ref mut demo) = self.demo {
             if demo.step(
@@ -1287,6 +1303,7 @@ impl App {
             || !self.proc_tab.detail_mem_spring.is_settled();
         let media_fft_active = self.active_tab == ActiveTab::MediaNet
             && (self.latest_fft_live || self.spectrum.active_signal);
+        let media_net_scope_active = self.active_tab == ActiveTab::MediaNet && !self.no_color;
         let system_scope_active = self.active_tab == ActiveTab::System && !self.no_color;
         let dragging = self.drag_target != DragTarget::None;
         let high_rate = !self.reduced_motion
@@ -1296,6 +1313,7 @@ impl App {
                 || self.demo.is_some()
                 || self.toast.is_some()
                 || media_fft_active
+                || media_net_scope_active
                 || system_scope_active
                 || dragging);
 
@@ -1400,6 +1418,36 @@ impl App {
 
         if self.which_key_open {
             self.handle_which_key(key);
+            return;
+        }
+
+        if let Some((ssid, mut password)) = self.wifi_pass_prompt.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.set_toast(format!("Cancelled Wi-Fi auth for {}", ssid), false);
+                }
+                KeyCode::Enter => {
+                    if password.is_empty() {
+                        self.cli_tools.send(ToolIntent::WifiConnect(ssid));
+                    } else {
+                        self.cli_tools
+                            .send(ToolIntent::WifiConnectWithPassword { ssid, password });
+                    }
+                }
+                KeyCode::Backspace => {
+                    password.pop();
+                    self.wifi_pass_prompt = Some((ssid, password));
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if password.len() < 128 {
+                        password.push(c);
+                    }
+                    self.wifi_pass_prompt = Some((ssid, password));
+                }
+                _ => {
+                    self.wifi_pass_prompt = Some((ssid, password));
+                }
+            }
             return;
         }
 
@@ -1870,6 +1918,7 @@ impl App {
         self.zoomed_panel = None;
         self.which_key_open = false;
         self.scrub_offset = None;
+        self.wifi_pass_prompt = None;
         self.drag_target = DragTarget::None;
         self.processes.set_active(next == ActiveTab::Processes);
         self.toolbox_handle.set_active(next == ActiveTab::Toolbox);
@@ -2407,7 +2456,9 @@ impl App {
                 }
             }
             1 => {
-                let max_idx = self.tools.wifi.networks.len();
+                let vis = filtered_wifi_indices(&self.tools.wifi, self.wifi_filter, self.wifi_sort);
+                let max_idx = vis.len();
+                self.wifi_idx = self.wifi_idx.min(max_idx);
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.wifi_idx = self.wifi_idx.saturating_sub(1);
@@ -2415,35 +2466,158 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         self.wifi_idx = (self.wifi_idx + 1).min(max_idx);
                     }
+                    KeyCode::Left | KeyCode::Char('h') => match self.wifi_scope_mode {
+                        WifiScopeMode::NetScope => {
+                            let max_back = self.history.cpu.len().saturating_sub(1);
+                            if max_back > 0 {
+                                let cur = self.scrub_offset.unwrap_or(0);
+                                self.scrub_offset = Some((cur + 1).min(max_back));
+                            }
+                        }
+                        WifiScopeMode::RfSpectrum => {
+                            self.wifi_rf_band = self.wifi_rf_band.prev();
+                            self.set_toast(
+                                format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                false,
+                            );
+                        }
+                        WifiScopeMode::SignalRadar => {
+                            self.wifi_filter = self.wifi_filter.next();
+                            let new_max = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            )
+                            .len();
+                            self.wifi_idx = self.wifi_idx.min(new_max);
+                            self.set_toast(
+                                format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                                false,
+                            );
+                        }
+                    },
+                    KeyCode::Right | KeyCode::Char('l') => match self.wifi_scope_mode {
+                        WifiScopeMode::NetScope => {
+                            if let Some(cur) = self.scrub_offset {
+                                self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
+                            }
+                        }
+                        WifiScopeMode::RfSpectrum => {
+                            self.wifi_rf_band = self.wifi_rf_band.next();
+                            self.set_toast(
+                                format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                false,
+                            );
+                        }
+                        WifiScopeMode::SignalRadar => {
+                            self.wifi_filter = self.wifi_filter.next();
+                            let new_max = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            )
+                            .len();
+                            self.wifi_idx = self.wifi_idx.min(new_max);
+                            self.set_toast(
+                                format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                                false,
+                            );
+                        }
+                    },
+                    KeyCode::Char('0') => {
+                        self.scrub_offset = None;
+                    }
+                    KeyCode::Char('v') => {
+                        self.wifi_scope_mode = self.wifi_scope_mode.next();
+                        if self.wifi_scope_mode != WifiScopeMode::NetScope {
+                            self.scrub_offset = None;
+                        }
+                        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                            self.effects.trigger_focus_glint(r, self.theme.primary);
+                        }
+                        self.set_toast(
+                            format!("Wi-Fi Scope -> {}", self.wifi_scope_mode.name()),
+                            false,
+                        );
+                    }
+                    KeyCode::Char('g') => match self.wifi_scope_mode {
+                        WifiScopeMode::NetScope => {
+                            self.wifi_net_log_scale = !self.wifi_net_log_scale;
+                            self.set_toast(
+                                format!(
+                                    "Net Scale -> {}",
+                                    if self.wifi_net_log_scale {
+                                        "Symlog"
+                                    } else {
+                                        "Linear"
+                                    }
+                                ),
+                                false,
+                            );
+                        }
+                        WifiScopeMode::RfSpectrum | WifiScopeMode::SignalRadar => {
+                            self.wifi_rf_band = self.wifi_rf_band.next();
+                            self.set_toast(
+                                format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                false,
+                            );
+                        }
+                    },
+                    KeyCode::Char('b') => {
+                        self.wifi_filter = self.wifi_filter.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                            false,
+                        );
+                    }
+                    KeyCode::Char('o') => {
+                        self.wifi_sort = self.wifi_sort.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Sort -> {}", self.wifi_sort.short_label()),
+                            false,
+                        );
+                    }
                     KeyCode::Char('R') => {
-                        self.cli_tools.send(ToolIntent::WifiRescan);
+                        self.trigger_wifi_rescan();
+                    }
+                    KeyCode::Char('x') => {
+                        self.disconnect_active_wifi();
+                    }
+                    KeyCode::Char('D') => {
+                        if let Some(&net_idx) =
+                            self.wifi_idx.checked_sub(1).and_then(|p| vis.get(p))
+                        {
+                            self.forget_wifi_profile(net_idx);
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        self.net_session_rx_bytes = 0;
+                        self.net_session_tx_bytes = 0;
+                        self.net_session_peak_rx = 0.0;
+                        self.net_session_peak_tx = 0.0;
+                        self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+                        self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+                        self.set_toast("Net session counters reset", false);
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        if self.demo.is_some() {
-                            if self.wifi_idx == 0 {
-                                self.tools.wifi.radio_enabled = !self.tools.wifi.radio_enabled;
-                            } else {
-                                let net_idx = self.wifi_idx - 1;
-                                if let Some(ssid) = self
-                                    .tools
-                                    .wifi
-                                    .networks
-                                    .get(net_idx)
-                                    .map(|n| n.ssid.clone())
-                                {
-                                    for (i, n) in self.tools.wifi.networks.iter_mut().enumerate() {
-                                        n.in_use = i == net_idx;
-                                    }
-                                    self.tools.wifi.active_ssid = Some(ssid.clone());
-                                    self.set_toast(format!("Demo Wi-Fi -> {}", ssid), false);
-                                }
-                            }
-                        } else if self.wifi_idx == 0 {
-                            let target = !self.tools.wifi.radio_enabled;
-                            self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
-                        } else if let Some(net) = self.tools.wifi.networks.get(self.wifi_idx - 1) {
-                            self.cli_tools
-                                .send(ToolIntent::WifiConnect(net.ssid.clone()));
+                        if self.scrub_offset.is_some() {
+                            self.scrub_offset = None;
+                        } else {
+                            self.activate_selected_wifi(&vis);
                         }
                     }
                     _ => {}
@@ -2492,6 +2666,115 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn trigger_wifi_rescan(&mut self) {
+        self.wifi_scan_age = 0.0;
+        if self.demo.is_some() {
+            self.set_toast("Demo Wi-Fi RF scan complete", false);
+        } else {
+            self.cli_tools.send(ToolIntent::WifiRescan);
+        }
+    }
+
+    fn disconnect_active_wifi(&mut self) {
+        if self.demo.is_some() {
+            for net in &mut self.tools.wifi.networks {
+                net.in_use = false;
+            }
+            for ap in &mut self.tools.wifi.aps {
+                ap.in_use = false;
+            }
+            self.tools.wifi.active_ssid = None;
+            self.tools.wifi.ip4_address = None;
+            self.tools.wifi.gateway = None;
+            self.set_toast("Demo Wi-Fi disconnected", false);
+        } else {
+            let ssid = self.tools.wifi.active_ssid.clone().unwrap_or_default();
+            self.cli_tools.send(ToolIntent::WifiDisconnect(ssid));
+        }
+    }
+
+    fn forget_wifi_profile(&mut self, net_idx: usize) {
+        let Some(net) = self.tools.wifi.networks.get(net_idx) else {
+            return;
+        };
+        let ssid = net.ssid.clone();
+        let is_saved = net.saved;
+        if self.demo.is_some() {
+            if let Some(n) = self.tools.wifi.networks.get_mut(net_idx) {
+                n.saved = false;
+            }
+            self.tools.wifi.saved_profiles.retain(|p| p != &ssid);
+            self.set_toast(format!("Forgot demo Wi-Fi profile: {}", ssid), false);
+        } else if is_saved {
+            self.cli_tools.send(ToolIntent::WifiForget(ssid));
+        } else {
+            self.set_toast(format!("{} is not a saved profile", ssid), false);
+        }
+    }
+
+    fn activate_selected_wifi(&mut self, vis: &[usize]) {
+        if self.wifi_idx == 0 {
+            if self.demo.is_some() {
+                self.tools.wifi.radio_enabled = !self.tools.wifi.radio_enabled;
+                if !self.tools.wifi.radio_enabled {
+                    for net in &mut self.tools.wifi.networks {
+                        net.in_use = false;
+                    }
+                    for ap in &mut self.tools.wifi.aps {
+                        ap.in_use = false;
+                    }
+                    self.tools.wifi.active_ssid = None;
+                }
+            } else {
+                let target = !self.tools.wifi.radio_enabled;
+                self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
+            }
+            return;
+        }
+
+        let Some(&net_idx) = vis.get(self.wifi_idx - 1) else {
+            return;
+        };
+        let Some(net) = self.tools.wifi.networks.get(net_idx).cloned() else {
+            return;
+        };
+
+        if self.demo.is_some() {
+            for (i, n) in self.tools.wifi.networks.iter_mut().enumerate() {
+                n.in_use = i == net_idx;
+                if i == net_idx {
+                    n.saved = true;
+                }
+            }
+            let mut marked = false;
+            for ap in &mut self.tools.wifi.aps {
+                if !marked && ap.ssid == net.ssid {
+                    ap.in_use = true;
+                    marked = true;
+                } else {
+                    ap.in_use = false;
+                }
+            }
+            self.tools.wifi.active_ssid = Some(net.ssid.clone());
+            self.tools.wifi.ip4_address = Some("192.168.1.42/24".into());
+            self.tools.wifi.gateway = Some("192.168.1.1".into());
+            if !self
+                .tools
+                .wifi
+                .saved_profiles
+                .iter()
+                .any(|p| p == &net.ssid)
+            {
+                self.tools.wifi.saved_profiles.push(net.ssid.clone());
+            }
+            self.set_toast(format!("Demo Wi-Fi -> {}", net.ssid), false);
+        } else if net.saved || net.security_short() == "OPEN" {
+            self.cli_tools.send(ToolIntent::WifiConnect(net.ssid));
+        } else {
+            self.wifi_pass_prompt = Some((net.ssid, String::new()));
         }
     }
 
@@ -3398,6 +3681,123 @@ impl App {
                     self.cycle_net_iface();
                     return;
                 }
+                if self.active_tab == ActiveTab::MediaNet {
+                    if self.hitboxes.wifi_mode_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.wifi_scope_mode = self.wifi_scope_mode.next();
+                        if self.wifi_scope_mode != WifiScopeMode::NetScope {
+                            self.scrub_offset = None;
+                        }
+                        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                            self.effects.trigger_focus_glint(r, self.theme.primary);
+                        }
+                        self.set_toast(
+                            format!("Wi-Fi Scope -> {}", self.wifi_scope_mode.name()),
+                            false,
+                        );
+                        return;
+                    }
+                    if self.hitboxes.wifi_sub_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        match self.wifi_scope_mode {
+                            WifiScopeMode::RfSpectrum => {
+                                self.wifi_rf_band = self.wifi_rf_band.next();
+                                self.set_toast(
+                                    format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                    false,
+                                );
+                            }
+                            WifiScopeMode::NetScope => {
+                                self.wifi_net_log_scale = !self.wifi_net_log_scale;
+                                self.set_toast(
+                                    format!(
+                                        "Net Scale -> {}",
+                                        if self.wifi_net_log_scale {
+                                            "Symlog"
+                                        } else {
+                                            "Linear"
+                                        }
+                                    ),
+                                    false,
+                                );
+                            }
+                            WifiScopeMode::SignalRadar => {
+                                self.trigger_wifi_rescan();
+                            }
+                        }
+                        return;
+                    }
+                    if self.hitboxes.wifi_filter_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.wifi_filter = self.wifi_filter.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                            false,
+                        );
+                        return;
+                    }
+                    if self.hitboxes.wifi_sort_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.wifi_sort = self.wifi_sort.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Sort -> {}", self.wifi_sort.short_label()),
+                            false,
+                        );
+                        return;
+                    }
+                    if self.hitboxes.wifi_scan_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.trigger_wifi_rescan();
+                        return;
+                    }
+                    if self.hitboxes.wifi_radio_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        if self.wifi_idx == 0 {
+                            let vis = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            );
+                            self.activate_selected_wifi(&vis);
+                        } else {
+                            self.wifi_idx = 0;
+                        }
+                        return;
+                    }
+                    if let Some(&(_, item_idx)) = self
+                        .hitboxes
+                        .wifi_row_rects
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        if self.wifi_idx == item_idx {
+                            let vis = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            );
+                            self.activate_selected_wifi(&vis);
+                        } else {
+                            self.wifi_idx = item_idx;
+                        }
+                        return;
+                    }
+                }
                 if self.active_tab == ActiveTab::Overview
                     && !self.overview_show_chassis
                     && self.hitboxes.fan_graph_rect.contains(pos)
@@ -3498,6 +3898,9 @@ impl App {
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
                 }
+                ActiveTab::MediaNet if self.current_panel() == 1 => {
+                    self.wifi_idx = self.wifi_idx.saturating_sub(1);
+                }
                 ActiveTab::System if self.current_panel() == 1 => {
                     if let Some(cur) = self.scrub_offset {
                         self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
@@ -3533,6 +3936,12 @@ impl App {
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
+                }
+                ActiveTab::MediaNet if self.current_panel() == 1 => {
+                    let max_idx =
+                        filtered_wifi_indices(&self.tools.wifi, self.wifi_filter, self.wifi_sort)
+                            .len();
+                    self.wifi_idx = (self.wifi_idx + 1).min(max_idx);
                 }
                 ActiveTab::System if self.current_panel() == 1 => {
                     if let Some(cur) = self.scrub_offset {
@@ -3676,11 +4085,7 @@ impl App {
                 }
             }
             "wifi_rescan" => {
-                if self.demo.is_some() {
-                    self.set_toast("Demo Wi-Fi scan complete", false);
-                } else {
-                    self.cli_tools.send(ToolIntent::WifiRescan);
-                }
+                self.trigger_wifi_rescan();
             }
             "wifi_toggle" => {
                 if self.demo.is_some() {
@@ -3689,6 +4094,24 @@ impl App {
                     let target = !self.tools.wifi.radio_enabled;
                     self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
                 }
+            }
+            "wifi_mode_cycle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                self.wifi_scope_mode = self.wifi_scope_mode.next();
+                if self.wifi_scope_mode != WifiScopeMode::NetScope {
+                    self.scrub_offset = None;
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                    self.effects.trigger_focus_glint(r, self.theme.primary);
+                }
+                self.set_toast(
+                    format!("Wi-Fi Scope -> {}", self.wifi_scope_mode.name()),
+                    false,
+                );
+            }
+            "wifi_disconnect" => {
+                self.disconnect_active_wifi();
             }
             "bt_toggle" => {
                 if self.demo.is_some() {
@@ -4032,6 +4455,13 @@ impl App {
         self.hitboxes.sys_mem_mode_chip_rect = Rect::ZERO;
         self.hitboxes.sys_mem_scale_chip_rect = Rect::ZERO;
         self.hitboxes.sys_net_iface_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_sub_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_filter_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_sort_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_scan_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_radio_rect = Rect::ZERO;
+        self.hitboxes.wifi_row_rects.clear();
         self.hitboxes.diag_fix_rect = Rect::ZERO;
         self.hitboxes.diag_dismiss_rect = Rect::ZERO;
 
@@ -4181,28 +4611,58 @@ impl App {
                 },
                 &mut self.hitboxes.hw_sensor_mode_chip_rect,
             ),
-            ActiveTab::MediaNet => render_media_net_view(
-                content_inner,
-                buf,
-                &MediaNetViewProps {
-                    tools: &self.tools,
-                    telemetry: &self.telemetry,
-                    history: &self.history,
-                    spectrum: &self.spectrum,
-                    mpris: &self.mpris,
-                    focused_panel: self.current_panel(),
-                    audio_idx: self.audio_idx,
-                    wifi_idx: self.wifi_idx,
-                    bt_idx: self.bt_idx,
-                    zoomed_panel: self.zoomed_panel,
-                    sink_vol_anim: self.springs.audio_sink_vol.value(),
-                    source_vol_anim: self.springs.audio_source_vol.value(),
-                    phase_secs: self.phase_secs,
-                    reduced_motion: self.reduced_motion,
-                    palette: &self.theme,
-                    icons: &icons,
-                },
-            ),
+            ActiveTab::MediaNet => {
+                let mut mn_hits = MediaNetHitboxes::default();
+                let prompt_view = self
+                    .wifi_pass_prompt
+                    .as_ref()
+                    .map(|(ssid, pass)| (ssid.as_str(), pass.chars().count()));
+                let rects = render_media_net_view(
+                    content_inner,
+                    buf,
+                    &MediaNetViewProps {
+                        tools: &self.tools,
+                        telemetry: &self.telemetry,
+                        history: &self.history,
+                        spectrum: &self.spectrum,
+                        mpris: &self.mpris,
+                        focused_panel: self.current_panel(),
+                        audio_idx: self.audio_idx,
+                        wifi_idx: self.wifi_idx,
+                        bt_idx: self.bt_idx,
+                        zoomed_panel: self.zoomed_panel,
+                        sink_vol_anim: self.springs.audio_sink_vol.value(),
+                        source_vol_anim: self.springs.audio_source_vol.value(),
+                        net_rx_anim: self.springs.net_rx_kbs.value(),
+                        net_tx_anim: self.springs.net_tx_kbs.value(),
+                        telemetry_pulse_age: self.telemetry_pulse_age,
+                        wifi_scan_age: self.wifi_scan_age,
+                        scrub_offset: self.scrub_offset,
+                        wifi_scope_mode: self.wifi_scope_mode,
+                        wifi_rf_band: self.wifi_rf_band,
+                        wifi_net_log_scale: self.wifi_net_log_scale,
+                        wifi_filter: self.wifi_filter,
+                        wifi_sort: self.wifi_sort,
+                        wifi_pass_prompt: prompt_view,
+                        net_session_rx_bytes: self.net_session_rx_bytes,
+                        net_session_tx_bytes: self.net_session_tx_bytes,
+                        phase_secs: self.phase_secs,
+                        reduced_motion: self.reduced_motion,
+                        glyph_mode: self.glyph_mode,
+                        palette: &self.theme,
+                        icons: &icons,
+                    },
+                    &mut mn_hits,
+                );
+                self.hitboxes.wifi_mode_chip_rect = mn_hits.wifi_mode_chip_rect;
+                self.hitboxes.wifi_sub_chip_rect = mn_hits.wifi_sub_chip_rect;
+                self.hitboxes.wifi_filter_chip_rect = mn_hits.wifi_filter_chip_rect;
+                self.hitboxes.wifi_sort_chip_rect = mn_hits.wifi_sort_chip_rect;
+                self.hitboxes.wifi_scan_chip_rect = mn_hits.wifi_scan_chip_rect;
+                self.hitboxes.wifi_radio_rect = mn_hits.wifi_radio_rect;
+                self.hitboxes.wifi_row_rects = mn_hits.wifi_row_rects;
+                rects
+            }
             ActiveTab::System => {
                 let mut sys_hits = SystemPanelHitboxes::default();
                 let rects = render_system_view(
