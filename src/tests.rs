@@ -44,15 +44,16 @@ use crate::processes::{
     ProcessSummary, ProcessViewOptions,
 };
 use crate::telemetry::{
-    parse_all_proc_net_dev, parse_proc_meminfo, parse_proc_meminfo_detailed, parse_proc_net_dev,
-    parse_proc_pressure, parse_proc_stat, BatteryTelemetry, MemoryDetail, PowerSource,
-    TelemetryHistory, TelemetrySnapshot,
+    is_whole_physical_disk, mount_source_to_block_dev, parse_active_scheduler,
+    parse_all_proc_net_dev, parse_proc_diskstats, parse_proc_meminfo, parse_proc_meminfo_detailed,
+    parse_proc_net_dev, parse_proc_pressure, parse_proc_stat, BatteryTelemetry, DiskIoTelemetry,
+    MemoryDetail, PowerSource, TelemetryHistory, TelemetrySnapshot,
 };
 use crate::toolbox::{
     fetch_disks, fetch_health, fetch_net, fetch_sysinfo, parse_apt_upgradable, parse_checkupdates,
     parse_df, parse_dnf_check_update, parse_failed_units, parse_fastfetch_logo,
     parse_fastfetch_pipe, parse_flatpak_updates, parse_ip_br_addr, parse_ip_route_default,
-    parse_journal, parse_ping, parse_ss_listen, ListenSocket,
+    parse_journal, parse_ping, parse_ss_listen, DiskUsage, ListenSocket,
 };
 use crate::ui::animation::{
     format_bytes_compact, format_rate_compact, format_rate_kbs, format_uptime, lerp_rgb,
@@ -67,6 +68,9 @@ use crate::ui::font_modal::{filter_font_entries, FontFilterTab};
 use crate::ui::mem_net_graph::{
     invert_rate_norm, map_rate_norm, nice_power_ceiling, nice_rate_ceiling, MemNetGraphMode,
 };
+use crate::ui::storage_graph::{
+    format_iops_compact, nice_disk_rate_ceiling, nice_iops_ceiling, sorted_disk_indices,
+};
 use crate::ui::telemetry_graph::{compute_ema, MonotoneSpline};
 use crate::ui::theme::{parse_theme_toml, ThemePalette, ThemePreset};
 use crate::ui::views_processes::ProcessModal;
@@ -75,8 +79,8 @@ use crate::ui::wifi_graph::{
     ap_azimuth_rad, filtered_wifi_indices, rf_channel_envelope, signal_to_dbm,
 };
 use crate::ui::{
-    AmbientMode, AudioVizMode, GlyphMode, HeaderLogoStyle, IconSet, UiDensity, WifiFilterMode,
-    WifiRfBandView, WifiScopeMode, WifiSortMode,
+    AmbientMode, AudioVizMode, GlyphMode, HeaderLogoStyle, IconSet, StorageScopeMode,
+    StorageSortMode, UiDensity, WifiFilterMode, WifiRfBandView, WifiScopeMode, WifiSortMode,
 };
 
 #[test]
@@ -3980,4 +3984,378 @@ fn test_audio_panel_keys_drag_seek_and_mouse_hitboxes() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(app.tools.audio.sink_volume, 55);
+}
+
+#[test]
+fn test_diskstats_block_dev_and_scheduler_parsers() {
+    assert!(is_whole_physical_disk("nvme0n1"));
+    assert!(is_whole_physical_disk("nvme1n2"));
+    assert!(is_whole_physical_disk("sda"));
+    assert!(is_whole_physical_disk("vdb"));
+    assert!(is_whole_physical_disk("mmcblk0"));
+    assert!(!is_whole_physical_disk("nvme0n1p3"));
+    assert!(!is_whole_physical_disk("sda1"));
+    assert!(!is_whole_physical_disk("mmcblk0p2"));
+    assert!(!is_whole_physical_disk("loop0"));
+    assert!(!is_whole_physical_disk("zram0"));
+    assert!(!is_whole_physical_disk("dm-0"));
+
+    assert_eq!(
+        mount_source_to_block_dev("/dev/nvme0n1p3"),
+        Some("nvme0n1".into())
+    );
+    assert_eq!(mount_source_to_block_dev("/dev/sda2"), Some("sda".into()));
+    assert_eq!(
+        mount_source_to_block_dev("/dev/mmcblk0p1"),
+        Some("mmcblk0".into())
+    );
+    assert_eq!(
+        mount_source_to_block_dev("/dev/nvme1n1"),
+        Some("nvme1n1".into())
+    );
+    assert_eq!(mount_source_to_block_dev("/dev/mapper/vg-root"), None);
+    assert_eq!(mount_source_to_block_dev("tmpfs"), None);
+
+    assert_eq!(
+        parse_active_scheduler("mq-deadline [kyber] none\n"),
+        "kyber"
+    );
+    assert_eq!(parse_active_scheduler("[none]\n"), "none");
+
+    let diskstats_sample = "\
+ 259       0 nvme0n1 12400 180 842000 3200 9800 410 410000 1900 2 2450 5100 0 0 0 0
+ 259       1 nvme0n1p3 12000 180 800000 3000 9600 400 400000 1850 2 2300 4900
+ 253       0 zram0 500000 0 4000000 100 500000 0 4000000 100 0 200 200
+   8       0 sda 400 10 12000 150 120 5 4000 80 0 120 230 0 0 0 0
+";
+    let counters = parse_proc_diskstats(diskstats_sample);
+    assert_eq!(counters.len(), 2);
+    assert_eq!(counters[0].dev, "nvme0n1");
+    assert_eq!(counters[0].sectors_read, 842000);
+    assert_eq!(counters[0].sectors_written, 410000);
+    assert_eq!(counters[0].io_in_progress, 2);
+    assert_eq!(counters[1].dev, "sda");
+
+    let mut hist = TelemetryHistory::new();
+    let snap = TelemetrySnapshot {
+        cpu_usage_pct: 25.0,
+        disk_io: DiskIoTelemetry {
+            device: "nvme0n1".into(),
+            read_kbs: 51_200.0,
+            write_kbs: 12_800.0,
+            read_iops: 1100.0,
+            write_iops: 400.0,
+            busy_pct: 22.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    hist.push_snapshot(&snap);
+    assert_eq!(hist.disk_read.len(), 1);
+    let hf = hist.sample_from_end(0).unwrap();
+    assert_eq!(hf.disk_read, 51_200.0);
+    assert_eq!(hf.disk_write, 12_800.0);
+    assert_eq!(hf.disk_busy, 22.5);
+    assert_eq!(hf.disk_iops, 1500.0);
+
+    hist.clear_disk();
+    assert!(hist.disk_read.is_empty());
+    assert!(hist.disk_write.is_empty());
+}
+
+#[test]
+fn test_storage_graph_math_and_sorting() {
+    assert_eq!(nice_disk_rate_ceiling(0.0), 16.0);
+    assert_eq!(nice_disk_rate_ceiling(500_000.0), 1048576.0);
+    assert_eq!(nice_disk_rate_ceiling(3_500_000.0), 4194304.0);
+
+    assert_eq!(nice_iops_ceiling(0.0), 100.0);
+    assert_eq!(nice_iops_ceiling(900.0), 2_500.0);
+    assert_eq!(nice_iops_ceiling(40_000.0), 50_000.0);
+
+    assert_eq!(format_iops_compact(0.0), "0");
+    assert_eq!(format_iops_compact(420.0), "420");
+    assert_eq!(format_iops_compact(2450.0), "2.5k");
+    assert_eq!(format_iops_compact(142_000.0), "142k");
+
+    let disks = vec![
+        DiskUsage {
+            source: "/dev/nvme0n1p2".into(),
+            fstype: "ext4".into(),
+            size: 2_000,
+            used: 1_800,
+            avail: 200,
+            pct: 90,
+            targets: vec!["/boot".into()],
+        },
+        DiskUsage {
+            source: "/dev/nvme0n1p3".into(),
+            fstype: "btrfs".into(),
+            size: 1_000_000,
+            used: 450_000,
+            avail: 550_000,
+            pct: 45,
+            targets: vec!["/".into(), "/home".into()],
+        },
+        DiskUsage {
+            source: "/dev/nvme0n1p1".into(),
+            fstype: "vfat".into(),
+            size: 600,
+            used: 60,
+            avail: 540,
+            pct: 10,
+            targets: vec!["/boot/efi".into()],
+        },
+    ];
+
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::MountAsc),
+        vec![1, 0, 2]
+    );
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::UsedPctDesc),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::SizeDesc),
+        vec![1, 0, 2]
+    );
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::FreeDesc),
+        vec![1, 2, 0]
+    );
+}
+
+#[test]
+fn test_storage_panel_render_matrix_and_animations() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::Toolbox;
+    app.panel_focus[ActiveTab::Toolbox.index()] = 1;
+
+    {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    for &mode in &[
+        StorageScopeMode::IoMirror,
+        StorageScopeMode::IopsLatency,
+        StorageScopeMode::CapacityMap,
+    ] {
+        for &log_scale in &[true, false] {
+            for &zoom in &[None, Some(1)] {
+                app.storage_mode = mode;
+                app.storage_log_scale = log_scale;
+                app.zoomed_panel = zoom;
+                app.phase_secs = if log_scale { 1.4 } else { 2.8 };
+
+                let backend = TestBackend::new(120, 36);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                    .unwrap();
+                let rendered: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(rendered.contains("Storage"));
+                assert!(rendered.contains(mode.short_label()));
+            }
+        }
+    }
+
+    // Time-Machine scrub + empty disks fallback + NativeAnsi + no_color + ASCII + tiny 40x12
+    app.zoomed_panel = None;
+    app.storage_mode = StorageScopeMode::IoMirror;
+    app.scrub_offset = Some(4);
+    {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("SCRUB"));
+    }
+    app.scrub_offset = None;
+
+    let saved_disks = app.toolbox.disks.clone();
+    app.toolbox.disks.clear();
+    for &(no_color, transparent, glyph_mode, w, h) in &[
+        (false, false, GlyphMode::Ascii, 120u16, 36u16),
+        (true, true, GlyphMode::Unicode, 100, 30),
+        (false, false, GlyphMode::Nerd, 40, 12),
+    ] {
+        app.no_color = no_color;
+        app.transparent = transparent;
+        app.glyph_mode = glyph_mode;
+        let base = ThemePalette::from_preset(ThemePreset::NativeAnsi).with_transparent(transparent);
+        app.theme = if no_color {
+            base.into_monochrome()
+        } else {
+            base
+        };
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    // Animation advancement vs reduced_motion determinism
+    app.toolbox.disks = saved_disks;
+    app.no_color = false;
+    app.transparent = false;
+    app.glyph_mode = GlyphMode::Nerd;
+    app.theme = ThemePalette::from_preset(ThemePreset::Ronin);
+    app.reduced_motion = false;
+    app.effects.clear();
+
+    let draw_panel_text = |app_ref: &mut App| -> String {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app_ref.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    };
+
+    app.phase_secs = 0.2;
+    let f0 = draw_panel_text(&mut app);
+    app.phase_secs = 2.1;
+    let f1 = draw_panel_text(&mut app);
+    assert_ne!(f0, f1);
+
+    app.reduced_motion = true;
+    app.effects.clear();
+    let r0 = draw_panel_text(&mut app);
+    let r1 = draw_panel_text(&mut app);
+    assert_eq!(r0, r1);
+}
+
+#[test]
+fn test_storage_panel_keys_scrub_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::Toolbox;
+    app.panel_focus[ActiveTab::Toolbox.index()] = 1;
+
+    let press = |app_ref: &mut App, code: KeyCode| {
+        app_ref.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    assert_eq!(app.storage_mode, StorageScopeMode::IoMirror);
+    press(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.storage_mode, StorageScopeMode::IopsLatency);
+    press(&mut app, KeyCode::Char('b'));
+    assert!(!app.storage_log_scale);
+
+    // Time-Machine history scrub across seeded disk I/O history
+    assert_eq!(app.scrub_offset, None);
+    press(&mut app, KeyCode::Left);
+    assert!(app.scrub_offset.is_some());
+    press(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.scrub_offset, None);
+
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.telemetry.disk_io.device, "nvme0n1");
+    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.storage_sort, StorageSortMode::UsedPctDesc);
+
+    app.storage_session_read_bytes = 99_999;
+    press(&mut app, KeyCode::Char('c'));
+    assert_eq!(app.storage_session_read_bytes, 0);
+
+    // Mount selection & OSC 52 copy
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.tb_scroll[1], 1);
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app
+        .take_pending_osc()
+        .iter()
+        .any(|s| s.starts_with("\x1b]52;c;")));
+
+    // Reset mode & render at 120x36 to verify all 5 chips + mount row hitboxes
+    app.storage_mode = StorageScopeMode::IoMirror;
+    app.storage_log_scale = true;
+    app.selected_disk_dev = None;
+    app.telemetry.disk_io.device = "ALL".into();
+    app.tb_scroll[1] = 0;
+    {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_r = app.hitboxes.storage_mode_chip_rect;
+    let sub_r = app.hitboxes.storage_sub_chip_rect;
+    let dev_r = app.hitboxes.storage_dev_chip_rect;
+    let sort_r = app.hitboxes.storage_sort_chip_rect;
+    let ref_r = app.hitboxes.storage_refresh_chip_rect;
+
+    assert!(mode_r.width >= 4 && sub_r.width >= 4 && dev_r.width >= 4);
+    assert!(sort_r.width >= 4 && ref_r.width >= 4);
+    assert!(!app.hitboxes.storage_row_rects.is_empty());
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_r.x,
+        row: mode_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.storage_mode, StorageScopeMode::IopsLatency);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sub_r.x,
+        row: sub_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.storage_log_scale);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dev_r.x,
+        row: dev_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.telemetry.disk_io.device, "nvme0n1");
+
+    let prev_sort = app.storage_sort;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sort_r.x,
+        row: sort_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.storage_sort, prev_sort.next());
+
+    let (row_r, target_vis) = *app.hitboxes.storage_row_rects.last().unwrap();
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row_r.x,
+        row: row_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.tb_scroll[1], target_vis);
 }

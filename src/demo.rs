@@ -12,8 +12,8 @@ use crate::daemon::{
 };
 use crate::processes::{ProcessDetail, ProcessInfo, ProcessSnapshot, ProcessSummary};
 use crate::telemetry::{
-    BatteryTelemetry, FanSensor, MemoryDetail, PowerSource, TelemetryHistory, TelemetrySnapshot,
-    TempSensor,
+    BatteryTelemetry, DiskIoTelemetry, FanSensor, MemoryDetail, PowerSource, TelemetryHistory,
+    TelemetrySnapshot, TempSensor,
 };
 use crate::toolbox::{
     DiskUsage, FailedUnit, HealthState, JournalEntry, ListenSocket, NetDiagState, NetIface,
@@ -271,6 +271,24 @@ impl DemoSim {
             net_rx_errors: 4,
             net_tx_errors: 0,
             net_link_speed_mbps: Some(1200),
+            disk_io: DiskIoTelemetry {
+                device: "ALL".into(),
+                devices: vec!["nvme0n1".into(), "nvme1n1".into()],
+                model: "Samsung SSD 990 PRO 1TB".into(),
+                media_type: "NVMe".into(),
+                scheduler: "none".into(),
+                read_kbs: 48_200.0,
+                write_kbs: 14_600.0,
+                read_iops: 1420.0,
+                write_iops: 460.0,
+                busy_pct: 18.4,
+                queue_depth: 3,
+                avg_await_ms: 0.42,
+                read_bytes_total: 18_420_000_000,
+                write_bytes_total: 6_150_000_000,
+                psi_some_avg10: Some(0.14),
+                psi_full_avg10: Some(0.02),
+            },
             load_avg: (1.42, 1.18, 0.94),
             uptime_secs: 14_820,
             kernel: "6.14.0-zen-demo".into(),
@@ -300,6 +318,14 @@ impl DemoSim {
             h_snap.battery.power_watts =
                 (14.8 + (t * 0.6).sin() * 4.2 + cpu * 0.08).clamp(8.0, 42.0);
             h_snap.cpu_pkg_power_watts = Some(h_snap.battery.power_watts);
+            let dr =
+                (32_000.0 + (t * 0.85).sin() * 24_000.0 + (t * 2.2).cos() * 14_000.0).max(400.0);
+            let dw = (9_500.0 + (t * 1.15).cos() * 7_500.0 + (t * 2.7).sin() * 4_000.0).max(180.0);
+            h_snap.disk_io.read_kbs = dr;
+            h_snap.disk_io.write_kbs = dw;
+            h_snap.disk_io.read_iops = (dr / 32.0).max(12.0);
+            h_snap.disk_io.write_iops = (dw / 28.0).max(8.0);
+            h_snap.disk_io.busy_pct = ((dr + dw) / 2800.0).clamp(2.0, 92.0);
             history.push_snapshot(&h_snap);
         }
 
@@ -850,6 +876,43 @@ impl DemoSim {
         telemetry.net_tx_bytes_total = telemetry.net_tx_bytes_total.saturating_add(dtx_bytes);
         telemetry.net_rx_pps = (telemetry.net_rx_kbs * 0.78).max(1.0);
         telemetry.net_tx_pps = (telemetry.net_tx_kbs * 1.15).max(1.0);
+
+        let scale = match telemetry.disk_io.device.as_str() {
+            "nvme1n1" => 0.38,
+            "nvme0n1" => 0.72,
+            _ => 1.0,
+        };
+        let dr = ((42_000.0
+            + (t * 0.95).sin() * 34_000.0
+            + (t * 2.6).cos() * 22_000.0
+            + stress_factor * 380_000.0)
+            * scale)
+            .max(320.0);
+        let dw = ((12_500.0
+            + (t * 1.25).cos() * 9_800.0
+            + (t * 3.1).sin() * 6_400.0
+            + stress_factor * 195_000.0)
+            * scale)
+            .max(140.0);
+        telemetry.disk_io.read_kbs = dr;
+        telemetry.disk_io.write_kbs = dw;
+        telemetry.disk_io.read_iops = (dr / 32.0 + (t * 3.7).sin().abs() * 420.0).max(8.0);
+        telemetry.disk_io.write_iops = (dw / 24.0 + (t * 2.9).cos().abs() * 210.0).max(4.0);
+        telemetry.disk_io.busy_pct =
+            (8.0 + (dr + dw) / 4200.0 + stress_factor * 42.0).clamp(1.5, 98.0);
+        telemetry.disk_io.queue_depth =
+            ((1.0 + telemetry.disk_io.busy_pct / 12.0 + stress_factor * 12.0).round() as u32)
+                .clamp(1, 64);
+        telemetry.disk_io.avg_await_ms =
+            (0.24 + telemetry.disk_io.busy_pct * 0.018 + stress_factor * 1.4).max(0.12);
+        telemetry.disk_io.psi_some_avg10 = Some((0.05 + stress_factor * 1.2).clamp(0.0, 15.0));
+        let dr_bytes = (dr * 1024.0 * step_dt).max(0.0).round() as u64;
+        let dw_bytes = (dw * 1024.0 * step_dt).max(0.0).round() as u64;
+        telemetry.disk_io.read_bytes_total =
+            telemetry.disk_io.read_bytes_total.saturating_add(dr_bytes);
+        telemetry.disk_io.write_bytes_total =
+            telemetry.disk_io.write_bytes_total.saturating_add(dw_bytes);
+
         telemetry.uptime_secs += 1;
 
         for (i, proc_item) in proc_snap.processes.iter_mut().enumerate() {
@@ -1135,6 +1198,15 @@ fn demo_toolbox() -> ToolboxState {
                 avail: 1320 * 1024 * 1024,
                 pct: 34,
                 targets: vec!["/boot".into()],
+            },
+            DiskUsage {
+                source: "/dev/nvme0n1p1".into(),
+                fstype: "vfat".into(),
+                size: 600 * 1024 * 1024,
+                used: 24 * 1024 * 1024,
+                avail: 576 * 1024 * 1024,
+                pct: 4,
+                targets: vec!["/boot/efi".into()],
             },
         ],
         health: HealthState {

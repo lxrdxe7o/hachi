@@ -122,6 +122,7 @@ pub enum ToolboxIntent {
     SetActive(bool),
     RefreshAll,
     RefreshSysInfo,
+    RefreshDisks,
     SetJournalWarnings(bool),
     CheckUpdates,
     PingTest,
@@ -1067,6 +1068,13 @@ impl ToolboxActor {
                             self.publish_sysinfo().await;
                             let _ = self.update_tx.send(ToolboxUpdate::Toast {
                                 message: "System info refreshed".into(),
+                                is_error: false,
+                            });
+                        }
+                        ToolboxIntent::RefreshDisks => {
+                            self.publish_disks().await;
+                            let _ = self.update_tx.send(ToolboxUpdate::Toast {
+                                message: "Storage mounts refreshed".into(),
                                 is_error: false,
                             });
                         }

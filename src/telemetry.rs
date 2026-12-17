@@ -84,6 +84,41 @@ pub enum PowerSource {
     CpuRapl,
 }
 
+/// Real-time Linux block I/O & controller telemetry from `/proc/diskstats` and `/sys/block`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiskIoTelemetry {
+    pub device: String,
+    pub devices: Vec<String>,
+    pub model: String,
+    pub media_type: String,
+    pub scheduler: String,
+    pub read_kbs: f32,
+    pub write_kbs: f32,
+    pub read_iops: f32,
+    pub write_iops: f32,
+    pub busy_pct: f32,
+    pub queue_depth: u32,
+    pub avg_await_ms: f32,
+    pub read_bytes_total: u64,
+    pub write_bytes_total: u64,
+    pub psi_some_avg10: Option<f32>,
+    pub psi_full_avg10: Option<f32>,
+}
+
+/// Raw per-device counters parsed from `/proc/diskstats`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DiskIoCounters {
+    pub dev: String,
+    pub read_ios: u64,
+    pub sectors_read: u64,
+    pub read_ms: u64,
+    pub write_ios: u64,
+    pub sectors_written: u64,
+    pub write_ms: u64,
+    pub io_in_progress: u32,
+    pub io_ms: u64,
+}
+
 /// Live hardware & OS telemetry snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct TelemetrySnapshot {
@@ -124,6 +159,7 @@ pub struct TelemetrySnapshot {
     pub net_rx_errors: u64,
     pub net_tx_errors: u64,
     pub net_link_speed_mbps: Option<u32>,
+    pub disk_io: DiskIoTelemetry,
     pub load_avg: (f32, f32, f32),
     pub uptime_secs: u64,
     pub kernel: String,
@@ -147,6 +183,10 @@ pub struct HistoryFrame {
     pub power_w: f32,
     pub net_rx: f32,
     pub net_tx: f32,
+    pub disk_read: f32,
+    pub disk_write: f32,
+    pub disk_busy: f32,
+    pub disk_iops: f32,
 }
 
 /// Rolling ring-buffer history for sparklines and live telemetry plots.
@@ -160,6 +200,10 @@ pub struct TelemetryHistory {
     pub power_w: VecDeque<f32>,
     pub net_rx: VecDeque<f32>,
     pub net_tx: VecDeque<f32>,
+    pub disk_read: VecDeque<f32>,
+    pub disk_write: VecDeque<f32>,
+    pub disk_busy: VecDeque<f32>,
+    pub disk_iops: VecDeque<f32>,
     pub sample_seq: u64,
 }
 
@@ -180,6 +224,10 @@ impl TelemetryHistory {
             power_w: VecDeque::with_capacity(HISTORY_CAPACITY),
             net_rx: VecDeque::with_capacity(HISTORY_CAPACITY),
             net_tx: VecDeque::with_capacity(HISTORY_CAPACITY),
+            disk_read: VecDeque::with_capacity(HISTORY_CAPACITY),
+            disk_write: VecDeque::with_capacity(HISTORY_CAPACITY),
+            disk_busy: VecDeque::with_capacity(HISTORY_CAPACITY),
+            disk_iops: VecDeque::with_capacity(HISTORY_CAPACITY),
             sample_seq: 0,
         }
     }
@@ -203,11 +251,25 @@ impl TelemetryHistory {
         push_ring(&mut self.power_w, eff_power);
         push_ring(&mut self.net_rx, snap.net_rx_kbs);
         push_ring(&mut self.net_tx, snap.net_tx_kbs);
+        push_ring(&mut self.disk_read, snap.disk_io.read_kbs);
+        push_ring(&mut self.disk_write, snap.disk_io.write_kbs);
+        push_ring(&mut self.disk_busy, snap.disk_io.busy_pct);
+        push_ring(
+            &mut self.disk_iops,
+            snap.disk_io.read_iops + snap.disk_io.write_iops,
+        );
     }
 
     pub fn clear_net(&mut self) {
         self.net_rx.clear();
         self.net_tx.clear();
+    }
+
+    pub fn clear_disk(&mut self) {
+        self.disk_read.clear();
+        self.disk_write.clear();
+        self.disk_busy.clear();
+        self.disk_iops.clear();
     }
 
     pub fn as_u64_sparkline(buf: &VecDeque<f32>, scale: f32) -> Vec<u64> {
@@ -242,6 +304,10 @@ impl TelemetryHistory {
             power_w: at(&self.power_w),
             net_rx: at(&self.net_rx),
             net_tx: at(&self.net_tx),
+            disk_read: at(&self.disk_read),
+            disk_write: at(&self.disk_write),
+            disk_busy: at(&self.disk_busy),
+            disk_iops: at(&self.disk_iops),
         })
     }
 
@@ -517,9 +583,124 @@ pub(crate) fn parse_proc_net_dev(contents: &str) -> Option<NetCounters> {
         })
 }
 
+/// Returns true for whole physical block devices (`nvme0n1`, `sda`, `vda`, `mmcblk0`),
+/// excluding partitions (`nvme0n1p1`, `sda1`, `mmcblk0p2`) and virtual devices (`loop0`, `zram0`, `dm-0`).
+pub(crate) fn is_whole_physical_disk(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("nvme") {
+        if let Some((ctrl, ns)) = rest.split_once('n') {
+            return !ctrl.is_empty()
+                && ctrl.chars().all(|c| c.is_ascii_digit())
+                && !ns.is_empty()
+                && ns.chars().all(|c| c.is_ascii_digit());
+        }
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    for prefix in ["sd", "vd", "hd", "xvd"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase());
+        }
+    }
+    false
+}
+
+/// Map a mount source like `"/dev/nvme0n1p3"` or `"/dev/sda2"` to its whole physical disk name.
+pub(crate) fn mount_source_to_block_dev(source: &str) -> Option<String> {
+    let dev = source.strip_prefix("/dev/").unwrap_or(source).trim();
+    if dev.is_empty() || dev.contains('/') {
+        return None;
+    }
+    if is_whole_physical_disk(dev) {
+        return Some(dev.to_string());
+    }
+    if dev.starts_with("nvme") || dev.starts_with("mmcblk") {
+        if let Some(pos) = dev.rfind('p') {
+            let suffix = &dev[pos + 1..];
+            let base = &dev[..pos];
+            if !suffix.is_empty()
+                && suffix.chars().all(|c| c.is_ascii_digit())
+                && is_whole_physical_disk(base)
+            {
+                return Some(base.to_string());
+            }
+        }
+        return None;
+    }
+    let trimmed = dev.trim_end_matches(|c: char| c.is_ascii_digit());
+    is_whole_physical_disk(trimmed).then(|| trimmed.to_string())
+}
+
+/// Extract the active `[scheduler]` token from `/sys/block/<dev>/queue/scheduler`.
+pub(crate) fn parse_active_scheduler(raw: &str) -> String {
+    for tok in raw.split_whitespace() {
+        if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return inner.to_string();
+        }
+    }
+    raw.split_whitespace().next().unwrap_or("").to_string()
+}
+
+/// Parse whole physical disks from Linux `/proc/diskstats`.
+pub(crate) fn parse_proc_diskstats(contents: &str) -> Vec<DiskIoCounters> {
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 14 {
+            continue;
+        }
+        let dev = f[2];
+        if !is_whole_physical_disk(dev) {
+            continue;
+        }
+        let Ok(read_ios) = f[3].parse::<u64>() else {
+            continue;
+        };
+        let Ok(sectors_read) = f[5].parse::<u64>() else {
+            continue;
+        };
+        let Ok(read_ms) = f[6].parse::<u64>() else {
+            continue;
+        };
+        let Ok(write_ios) = f[7].parse::<u64>() else {
+            continue;
+        };
+        let Ok(sectors_written) = f[9].parse::<u64>() else {
+            continue;
+        };
+        let Ok(write_ms) = f[10].parse::<u64>() else {
+            continue;
+        };
+        let io_in_progress = f[11].parse::<u32>().unwrap_or(0);
+        let io_ms = f[12].parse::<u64>().unwrap_or(0);
+        out.push(DiskIoCounters {
+            dev: dev.to_string(),
+            read_ios,
+            sectors_read,
+            read_ms,
+            write_ios,
+            sectors_written,
+            write_ms,
+            io_in_progress,
+            io_ms,
+        });
+    }
+    out.sort_by(|a, b| {
+        let a_tot = a.sectors_read.saturating_add(a.sectors_written);
+        let b_tot = b.sectors_read.saturating_add(b.sectors_written);
+        b_tot.cmp(&a_tot).then_with(|| a.dev.cmp(&b.dev))
+    });
+    out
+}
+
 enum TelemetryIntent {
     Refresh,
     SelectNetIface(Option<String>),
+    SelectDiskDevice(Option<String>),
     Shutdown,
 }
 
@@ -566,6 +747,12 @@ impl TelemetryHandle {
         let _ = self
             .intent_tx
             .try_send(TelemetryIntent::SelectNetIface(iface));
+    }
+
+    pub fn select_disk_device(&self, dev: Option<String>) {
+        let _ = self
+            .intent_tx
+            .try_send(TelemetryIntent::SelectDiskDevice(dev));
     }
 
     pub fn try_recv(&mut self) -> Option<TelemetrySnapshot> {
@@ -643,6 +830,8 @@ struct PollerState {
     prev_cpu_cores: Vec<CpuSample>,
     prev_net_full: Option<NetIfaceCounters>,
     pinned_net_iface: Option<String>,
+    prev_disk_counters: Vec<DiskIoCounters>,
+    pinned_disk_dev: Option<String>,
     prev_rapl: Option<(u64, u64)>,
     prev_time: Option<Instant>,
     static_info: StaticSystemInfo,
@@ -661,6 +850,8 @@ impl LiveSampler {
             prev_cpu_cores: Vec::new(),
             prev_net_full: None,
             pinned_net_iface: None,
+            prev_disk_counters: Vec::new(),
+            pinned_disk_dev: None,
             prev_rapl: None,
             prev_time: None,
             static_info,
@@ -691,6 +882,8 @@ async fn run_telemetry_actor(
         prev_cpu_cores: Vec::new(),
         prev_net_full: None,
         pinned_net_iface: None,
+        prev_disk_counters: Vec::new(),
+        pinned_disk_dev: None,
         prev_rapl: None,
         prev_time: None,
         static_info,
@@ -720,6 +913,12 @@ async fn run_telemetry_actor(
                     TelemetryIntent::SelectNetIface(choice) => {
                         poller.pinned_net_iface = choice;
                         poller.prev_net_full = None;
+                        let snap = collect_snapshot(&mut poller);
+                        let _ = tx.send(snap);
+                    }
+                    TelemetryIntent::SelectDiskDevice(choice) => {
+                        poller.pinned_disk_dev = choice;
+                        poller.prev_disk_counters.clear();
                         let snap = collect_snapshot(&mut poller);
                         let _ = tx.send(snap);
                     }
@@ -857,6 +1056,9 @@ fn collect_snapshot(poller: &mut PollerState) -> TelemetrySnapshot {
             poller.prev_net_full = Some(cur);
         }
     }
+
+    // Block I/O throughput, IOPS, queue depth, latency & sysfs drive metadata
+    collect_disk_io(poller, &mut snap, elapsed_secs);
 
     // Hwmon sensors (temps & fans)
     read_hwmon_sensors(&mut snap);
@@ -1121,6 +1323,106 @@ fn read_kbd_backlight() -> (Option<u8>, u8) {
         }
     }
     (None, 3)
+}
+
+fn collect_disk_io(poller: &mut PollerState, snap: &mut TelemetrySnapshot, elapsed_secs: f32) {
+    let Ok(diskstats_raw) = fs::read_to_string("/proc/diskstats") else {
+        return;
+    };
+    let all_disks = parse_proc_diskstats(&diskstats_raw);
+    if all_disks.is_empty() {
+        return;
+    }
+
+    snap.disk_io.devices = all_disks.iter().map(|d| d.dev.clone()).collect();
+    let pinned = poller
+        .pinned_disk_dev
+        .as_deref()
+        .filter(|p| all_disks.iter().any(|d| d.dev == *p));
+    snap.disk_io.device = pinned.unwrap_or("ALL").to_string();
+
+    let selected: Vec<&DiskIoCounters> = if let Some(dev_name) = pinned {
+        all_disks.iter().filter(|d| d.dev == dev_name).collect()
+    } else {
+        all_disks.iter().collect()
+    };
+
+    let mut total_read_bytes = 0u64;
+    let mut total_write_bytes = 0u64;
+    let mut d_sectors_read = 0u64;
+    let mut d_sectors_written = 0u64;
+    let mut d_read_ios = 0u64;
+    let mut d_write_ios = 0u64;
+    let mut d_wait_ms = 0u64;
+    let mut max_busy_pct = 0.0f32;
+    let mut queue_depth = 0u32;
+
+    for cur in &selected {
+        total_read_bytes = total_read_bytes.saturating_add(cur.sectors_read.saturating_mul(512));
+        total_write_bytes =
+            total_write_bytes.saturating_add(cur.sectors_written.saturating_mul(512));
+        queue_depth = queue_depth.saturating_add(cur.io_in_progress);
+
+        if let Some(prev) = poller.prev_disk_counters.iter().find(|p| p.dev == cur.dev) {
+            d_sectors_read =
+                d_sectors_read.saturating_add(cur.sectors_read.saturating_sub(prev.sectors_read));
+            d_sectors_written = d_sectors_written
+                .saturating_add(cur.sectors_written.saturating_sub(prev.sectors_written));
+            let r_ios = cur.read_ios.saturating_sub(prev.read_ios);
+            let w_ios = cur.write_ios.saturating_sub(prev.write_ios);
+            d_read_ios = d_read_ios.saturating_add(r_ios);
+            d_write_ios = d_write_ios.saturating_add(w_ios);
+            let r_ms = cur.read_ms.saturating_sub(prev.read_ms);
+            let w_ms = cur.write_ms.saturating_sub(prev.write_ms);
+            d_wait_ms = d_wait_ms.saturating_add(r_ms).saturating_add(w_ms);
+            let io_ms = cur.io_ms.saturating_sub(prev.io_ms) as f32;
+            let busy = ((io_ms / (elapsed_secs * 1000.0)) * 100.0).clamp(0.0, 100.0);
+            if busy > max_busy_pct {
+                max_busy_pct = busy;
+            }
+        }
+    }
+
+    snap.disk_io.read_bytes_total = total_read_bytes;
+    snap.disk_io.write_bytes_total = total_write_bytes;
+    snap.disk_io.read_kbs = (d_sectors_read as f32 * 512.0 / 1024.0) / elapsed_secs;
+    snap.disk_io.write_kbs = (d_sectors_written as f32 * 512.0 / 1024.0) / elapsed_secs;
+    snap.disk_io.read_iops = d_read_ios as f32 / elapsed_secs;
+    snap.disk_io.write_iops = d_write_ios as f32 / elapsed_secs;
+    snap.disk_io.busy_pct = max_busy_pct;
+    snap.disk_io.queue_depth = queue_depth;
+    let total_ios = d_read_ios.saturating_add(d_write_ios);
+    snap.disk_io.avg_await_ms = if total_ios > 0 {
+        d_wait_ms as f32 / total_ios as f32
+    } else {
+        0.0
+    };
+
+    if let Some(meta_dev) = pinned.or_else(|| snap.disk_io.devices.first().map(String::as_str)) {
+        let blk = Path::new("/sys/block").join(meta_dev);
+        snap.disk_io.model = read_trimmed_path(&blk.join("device/model")).unwrap_or_default();
+        let rot = read_trimmed_path(&blk.join("queue/rotational"));
+        snap.disk_io.media_type = if meta_dev.starts_with("nvme") {
+            "NVMe".into()
+        } else if rot.as_deref() == Some("0") {
+            "SSD".into()
+        } else if rot.as_deref() == Some("1") {
+            "HDD".into()
+        } else {
+            "BLK".into()
+        };
+        if let Some(sched) = read_trimmed_path(&blk.join("queue/scheduler")) {
+            snap.disk_io.scheduler = parse_active_scheduler(&sched);
+        }
+    }
+
+    if let Ok(psi_io) = fs::read_to_string("/proc/pressure/io") {
+        let (some_io, full_io) = parse_proc_pressure(&psi_io);
+        snap.disk_io.psi_some_avg10 = some_io;
+        snap.disk_io.psi_full_avg10 = full_io;
+    }
+
+    poller.prev_disk_counters = all_disks;
 }
 
 fn read_net_link_speed_mbps(iface: &str) -> Option<u32> {

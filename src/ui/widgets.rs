@@ -200,6 +200,12 @@ pub struct LayoutHitboxes {
     pub wifi_scan_chip_rect: Rect,
     pub wifi_radio_rect: Rect,
     pub wifi_row_rects: Vec<(Rect, usize)>,
+    pub storage_mode_chip_rect: Rect,
+    pub storage_sub_chip_rect: Rect,
+    pub storage_dev_chip_rect: Rect,
+    pub storage_sort_chip_rect: Rect,
+    pub storage_refresh_chip_rect: Rect,
+    pub storage_row_rects: Vec<(Rect, usize)>,
     pub diag_fix_rect: Rect,
     pub diag_dismiss_rect: Rect,
 }
@@ -644,6 +650,30 @@ pub const COMMANDS: &[CommandEntry] = &[
         category: "MEDIA",
         label: "Reset Selected Audio Fader to 100% (0.0 dB)",
         hint: "Snap Output, Mic, or Stream to unity gain (0)",
+    },
+    CommandEntry {
+        id: "storage_mode_cycle",
+        category: "DISK",
+        label: "Cycle Storage Scope (Read/Write / IOPS / Map)",
+        hint: "Tab 6 Panel 2 visualizer (v)",
+    },
+    CommandEntry {
+        id: "storage_scale_toggle",
+        category: "DISK",
+        label: "Toggle Storage Scope Log / Linear Scale",
+        hint: "Symlog vs Linear auto-scaling (b)",
+    },
+    CommandEntry {
+        id: "storage_dev_cycle",
+        category: "DISK",
+        label: "Cycle Monitored Block Device (ALL / nvme*)",
+        hint: "Switch physical drive telemetry (i)",
+    },
+    CommandEntry {
+        id: "storage_refresh",
+        category: "DISK",
+        label: "Refresh Storage Filesystems (df)",
+        hint: "Re-poll mounted partitions & usage (R)",
     },
 ];
 
@@ -3060,6 +3090,7 @@ impl Widget for HelpPopup<'_> {
             )),
             self.key_row("Enter / u / p", "Fastfetch, Updates, Ping"),
             self.key_row("e (Health)", "Errors <-> Warnings"),
+            self.key_row("v/b/i/o/←→ (Storage)", "R/W Scope, Log, Drive, Sort, Scrub"),
             self.key_row("j/k PgUp/Dn", "Scroll focused list"),
         ];
 

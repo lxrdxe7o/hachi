@@ -30,11 +30,14 @@ use crate::processes::{
     build_visible_rows, IoNiceClass, ProcessDetail, ProcessHandle, ProcessInfo, ProcessSnapshot,
     ProcessSummary, ProcessUpdate, ProcessViewOptions, VisibleProcessRow, COMMON_SIGNALS,
 };
-use crate::telemetry::{TelemetryHandle, TelemetryHistory, TelemetrySnapshot};
+use crate::telemetry::{
+    mount_source_to_block_dev, TelemetryHandle, TelemetryHistory, TelemetrySnapshot,
+};
 use crate::toolbox::{ToolboxHandle, ToolboxIntent, ToolboxState, ToolboxUpdate};
-use crate::ui::animation::SpringValue;
+use crate::ui::animation::{format_rate_compact, SpringValue};
 use crate::ui::audio_viz::{map_pos_to_audio_volume, map_pos_to_mpris_secs};
 use crate::ui::font_modal::filter_font_entries;
+use crate::ui::storage_graph::sorted_disk_indices;
 use crate::ui::theme::{load_custom_themes, CustomTheme, ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
 use crate::ui::views_media_net::{render_media_net_view, MediaNetHitboxes, MediaNetViewProps};
@@ -44,7 +47,7 @@ use crate::ui::views_processes::{
 use crate::ui::views_system::{
     render_system_view, SystemPanelHitboxes, SystemViewProps, SYSTEM_ACTIONS,
 };
-use crate::ui::views_toolbox::{render_toolbox_view, ToolboxViewProps};
+use crate::ui::views_toolbox::{render_toolbox_view, ToolboxHitboxes, ToolboxViewProps};
 use crate::ui::widgets::{
     filter_commands, render_diagnostics_banner, render_toast_banner, ActiveTab, BatteryKatana,
     CommandPalettePopup, FanCurveGraph, FanCurveTarget, HeaderBar, HelpPopup, LayoutHitboxes,
@@ -54,7 +57,8 @@ use crate::ui::wifi_graph::filtered_wifi_indices;
 use crate::ui::{
     AmbientEngine, AmbientMode, AudioVizMode, ChassisBlueprint, ChassisNode, EffectManager,
     FontFilterTab, FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet,
-    MemNetGraphMode, UiDensity, WifiFilterMode, WifiRfBandView, WifiScopeMode, WifiSortMode,
+    MemNetGraphMode, StorageScopeMode, StorageSortMode, UiDensity, WifiFilterMode, WifiRfBandView,
+    WifiScopeMode, WifiSortMode,
 };
 
 /// Legacy focus enum kept for compatibility
@@ -117,6 +121,8 @@ pub struct UiSprings {
     pub power_watts: SpringValue,
     pub net_rx_kbs: SpringValue,
     pub net_tx_kbs: SpringValue,
+    pub disk_read_kbs: SpringValue,
+    pub disk_write_kbs: SpringValue,
     pub per_core_pct: Vec<SpringValue>,
     pub per_core_peaks: Vec<f32>,
 }
@@ -141,6 +147,8 @@ impl Default for UiSprings {
             power_watts: SpringValue::standard(0.0),
             net_rx_kbs: SpringValue::standard(0.0),
             net_tx_kbs: SpringValue::standard(0.0),
+            disk_read_kbs: SpringValue::standard(0.0),
+            disk_write_kbs: SpringValue::standard(0.0),
             per_core_pct: Vec::new(),
             per_core_peaks: Vec::new(),
         }
@@ -170,6 +178,8 @@ impl UiSprings {
         self.power_watts.update_or_snap(dt, reduced_motion);
         self.net_rx_kbs.update_or_snap(dt, reduced_motion);
         self.net_tx_kbs.update_or_snap(dt, reduced_motion);
+        self.disk_read_kbs.update_or_snap(dt, reduced_motion);
+        self.disk_write_kbs.update_or_snap(dt, reduced_motion);
         for (i, spring) in self.per_core_pct.iter_mut().enumerate() {
             spring.update_or_snap(dt, reduced_motion);
             if let Some(peak) = self.per_core_peaks.get_mut(i) {
@@ -199,6 +209,8 @@ impl UiSprings {
             && self.power_watts.is_settled()
             && self.net_rx_kbs.is_settled()
             && self.net_tx_kbs.is_settled()
+            && self.disk_read_kbs.is_settled()
+            && self.disk_write_kbs.is_settled()
             && self.per_core_pct.iter().all(|s| s.is_settled()))
     }
 }
@@ -441,6 +453,17 @@ pub struct App {
     pub wifi_sort: WifiSortMode,
     pub wifi_scan_age: f32,
     pub wifi_pass_prompt: Option<(String, String)>,
+    pub storage_mode: StorageScopeMode,
+    pub storage_log_scale: bool,
+    pub storage_sort: StorageSortMode,
+    pub selected_disk_dev: Option<String>,
+    pub storage_session_read_bytes: u64,
+    pub storage_session_write_bytes: u64,
+    storage_last_dev: String,
+    storage_last_read_total: u64,
+    storage_last_write_total: u64,
+    pub storage_peak_read_kbs: f32,
+    pub storage_peak_write_kbs: f32,
     aura_color_idx: usize,
     thermal_aura_accum: f32,
     last_thermal_rgb: (u8, u8, u8),
@@ -664,6 +687,17 @@ impl App {
             wifi_sort: WifiSortMode::SignalDesc,
             wifi_scan_age: 10.0,
             wifi_pass_prompt: None,
+            storage_mode: StorageScopeMode::IoMirror,
+            storage_log_scale: true,
+            storage_sort: StorageSortMode::MountAsc,
+            selected_disk_dev: None,
+            storage_session_read_bytes: 0,
+            storage_session_write_bytes: 0,
+            storage_last_dev: String::new(),
+            storage_last_read_total: 0,
+            storage_last_write_total: 0,
+            storage_peak_read_kbs: 0.0,
+            storage_peak_write_kbs: 0.0,
             aura_color_idx: 0,
             thermal_aura_accum: 0.0,
             last_thermal_rgb: (0, 0, 0),
@@ -1194,6 +1228,12 @@ impl App {
             .net_tx_kbs
             .set_target(self.telemetry.net_tx_kbs);
         self.springs
+            .disk_read_kbs
+            .set_target(self.telemetry.disk_io.read_kbs);
+        self.springs
+            .disk_write_kbs
+            .set_target(self.telemetry.disk_io.write_kbs);
+        self.springs
             .cpu_temp
             .set_target(self.telemetry.cpu_temp_c.unwrap_or(45.0));
         self.springs
@@ -1341,6 +1381,7 @@ impl App {
             && (self.latest_fft_live || self.spectrum.active_signal);
         let media_net_scope_active = self.active_tab == ActiveTab::MediaNet && !self.no_color;
         let system_scope_active = self.active_tab == ActiveTab::System && !self.no_color;
+        let toolbox_scope_active = self.active_tab == ActiveTab::Toolbox && !self.no_color;
         let dragging = self.drag_target != DragTarget::None;
         let high_rate = !self.reduced_motion
             && (ambient_active
@@ -1351,6 +1392,7 @@ impl App {
                 || media_fft_active
                 || media_net_scope_active
                 || system_scope_active
+                || toolbox_scope_active
                 || dragging);
 
         if self.reduced_motion
@@ -2787,6 +2829,128 @@ impl App {
         if self.telemetry.mem_pct.is_finite() {
             self.springs.mem_peak_pct = self.springs.mem_peak_pct.max(self.telemetry.mem_pct);
         }
+
+        let dev = &self.telemetry.disk_io.device;
+        if dev != &self.storage_last_dev {
+            self.storage_last_dev = dev.clone();
+            self.storage_last_read_total = self.telemetry.disk_io.read_bytes_total;
+            self.storage_last_write_total = self.telemetry.disk_io.write_bytes_total;
+        } else {
+            if self.telemetry.disk_io.read_bytes_total >= self.storage_last_read_total {
+                self.storage_session_read_bytes = self.storage_session_read_bytes.saturating_add(
+                    self.telemetry.disk_io.read_bytes_total - self.storage_last_read_total,
+                );
+            }
+            if self.telemetry.disk_io.write_bytes_total >= self.storage_last_write_total {
+                self.storage_session_write_bytes = self.storage_session_write_bytes.saturating_add(
+                    self.telemetry.disk_io.write_bytes_total - self.storage_last_write_total,
+                );
+            }
+            self.storage_last_read_total = self.telemetry.disk_io.read_bytes_total;
+            self.storage_last_write_total = self.telemetry.disk_io.write_bytes_total;
+        }
+        if self.telemetry.disk_io.read_kbs.is_finite() {
+            self.storage_peak_read_kbs = self
+                .storage_peak_read_kbs
+                .max(self.telemetry.disk_io.read_kbs);
+        }
+        if self.telemetry.disk_io.write_kbs.is_finite() {
+            self.storage_peak_write_kbs = self
+                .storage_peak_write_kbs
+                .max(self.telemetry.disk_io.write_kbs);
+        }
+    }
+
+    fn set_selected_disk_device(&mut self, dev: Option<String>) {
+        self.selected_disk_dev = dev.clone();
+        self.scrub_offset = None;
+        self.history.clear_disk();
+        self.storage_session_read_bytes = 0;
+        self.storage_session_write_bytes = 0;
+        self.storage_peak_read_kbs = 0.0;
+        self.storage_peak_write_kbs = 0.0;
+        self.storage_last_dev.clear();
+        self.springs.disk_read_kbs.snap(0.0);
+        self.springs.disk_write_kbs.snap(0.0);
+
+        if self.demo.is_some() {
+            self.telemetry.disk_io.device = dev.clone().unwrap_or_else(|| "ALL".into());
+            self.storage_last_dev = self.telemetry.disk_io.device.clone();
+            self.storage_last_read_total = self.telemetry.disk_io.read_bytes_total;
+            self.storage_last_write_total = self.telemetry.disk_io.write_bytes_total;
+        } else {
+            self.telemetry_handle.select_disk_device(dev.clone());
+        }
+
+        let label = dev.as_deref().unwrap_or("ALL");
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(format!("Block Device -> {}", label), false);
+    }
+
+    fn cycle_disk_device(&mut self) {
+        let devs = &self.telemetry.disk_io.devices;
+        let next: Option<String> = if devs.is_empty() {
+            None
+        } else if let Some(cur) = &self.selected_disk_dev {
+            if let Some(pos) = devs.iter().position(|d| d == cur) {
+                if pos + 1 < devs.len() {
+                    Some(devs[pos + 1].clone())
+                } else {
+                    None
+                }
+            } else {
+                Some(devs[0].clone())
+            }
+        } else {
+            Some(devs[0].clone())
+        };
+        self.set_selected_disk_device(next);
+    }
+
+    fn cycle_storage_mode(&mut self) {
+        self.storage_mode = self.storage_mode.next();
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(
+            format!("Storage Scope -> {}", self.storage_mode.name()),
+            false,
+        );
+    }
+
+    fn toggle_storage_scale(&mut self) {
+        self.storage_log_scale = !self.storage_log_scale;
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.accent);
+        }
+        self.set_toast(
+            format!(
+                "Storage Scale -> {}",
+                if self.storage_log_scale {
+                    "Symlog"
+                } else {
+                    "Linear"
+                }
+            ),
+            false,
+        );
+    }
+
+    fn cycle_storage_sort(&mut self) {
+        self.storage_sort = self.storage_sort.next();
+        self.tb_scroll[1] = 0;
+        self.set_toast(
+            format!("Mount Sort -> {}", self.storage_sort.short_label()),
+            false,
+        );
+    }
+
+    fn trigger_storage_refresh(&mut self) {
+        self.toolbox_handle.send(ToolboxIntent::RefreshDisks);
+        self.telemetry_handle.refresh();
+        self.set_toast("Refreshing storage mounts & diskstats...", false);
     }
 
     fn cycle_net_iface(&mut self) {
@@ -3097,6 +3261,103 @@ impl App {
             }
             KeyCode::Char('e') if p == 2 => {
                 self.execute_command("journal_toggle");
+            }
+            KeyCode::Char('v') if p == 1 => {
+                self.cycle_storage_mode();
+            }
+            KeyCode::Char('b') if p == 1 => {
+                if self.storage_mode == StorageScopeMode::CapacityMap {
+                    self.cycle_storage_sort();
+                } else {
+                    self.toggle_storage_scale();
+                }
+            }
+            KeyCode::Char('i') if p == 1 => {
+                self.cycle_disk_device();
+            }
+            KeyCode::Char('o') if p == 1 => {
+                self.cycle_storage_sort();
+            }
+            KeyCode::Char('R') if p == 1 => {
+                self.trigger_storage_refresh();
+            }
+            KeyCode::Char('c') if p == 1 => {
+                self.storage_session_read_bytes = 0;
+                self.storage_session_write_bytes = 0;
+                self.storage_peak_read_kbs = self.telemetry.disk_io.read_kbs;
+                self.storage_peak_write_kbs = self.telemetry.disk_io.write_kbs;
+                self.set_toast("Storage session counters reset", false);
+            }
+            KeyCode::Left | KeyCode::Char('h') if p == 1 => {
+                let max_back = self.history.disk_read.len().saturating_sub(1);
+                if max_back > 0 {
+                    let next = match self.scrub_offset {
+                        None => 1.min(max_back),
+                        Some(cur) => (cur + 2).min(max_back),
+                    };
+                    self.scrub_offset = Some(next);
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') if p == 1 => {
+                if let Some(cur) = self.scrub_offset {
+                    self.scrub_offset = if cur <= 2 { None } else { Some(cur - 2) };
+                }
+            }
+            KeyCode::Char('0') if p == 1 => {
+                self.scrub_offset = None;
+            }
+            KeyCode::Enter if p == 1 => {
+                if self.scrub_offset.is_some() {
+                    self.scrub_offset = None;
+                } else {
+                    let order = sorted_disk_indices(&self.toolbox.disks, self.storage_sort);
+                    if let Some(&orig_idx) = order.get(self.tb_scroll[1]) {
+                        if let Some(disk) = self.toolbox.disks.get(orig_idx) {
+                            if let Some(blk) = mount_source_to_block_dev(&disk.source) {
+                                if self.selected_disk_dev.as_deref() == Some(blk.as_str()) {
+                                    self.set_selected_disk_device(None);
+                                } else {
+                                    self.set_selected_disk_device(Some(blk));
+                                }
+                            } else {
+                                self.cycle_disk_device();
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('y') if p == 1 => {
+                let order = sorted_disk_indices(&self.toolbox.disks, self.storage_sort);
+                let mount_str = order
+                    .get(self.tb_scroll[1])
+                    .and_then(|&idx| self.toolbox.disks.get(idx))
+                    .map(|d| {
+                        let t = d.targets.join(",");
+                        let g = 1024.0 * 1024.0 * 1024.0;
+                        format!(
+                            "{} ({}) {:.1}/{:.1}G {}%",
+                            t,
+                            d.fstype,
+                            d.used as f64 / g,
+                            d.size as f64 / g,
+                            d.pct
+                        )
+                    })
+                    .unwrap_or_else(|| "no mounts".into());
+                let io = &self.telemetry.disk_io;
+                let summary = format!(
+                    "{} | {}: R:{} W:{} Busy:{:.0}%",
+                    mount_str,
+                    if io.device.is_empty() {
+                        "ALL"
+                    } else {
+                        &io.device
+                    },
+                    format_rate_compact(io.read_kbs),
+                    format_rate_compact(io.write_kbs),
+                    io.busy_pct
+                );
+                self.copy_to_clipboard(&summary, "storage");
             }
             KeyCode::Char('y') if p == 3 => {
                 if let Some(sock) = self.toolbox.net.sockets.get(self.tb_scroll[3]).cloned() {
@@ -3932,6 +4193,47 @@ impl App {
                         return;
                     }
                 }
+                if self.active_tab == ActiveTab::Toolbox {
+                    if self.hitboxes.storage_mode_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.cycle_storage_mode();
+                        return;
+                    }
+                    if self.hitboxes.storage_sub_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        if self.storage_mode == StorageScopeMode::CapacityMap {
+                            self.cycle_storage_sort();
+                        } else {
+                            self.toggle_storage_scale();
+                        }
+                        return;
+                    }
+                    if self.hitboxes.storage_dev_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.cycle_disk_device();
+                        return;
+                    }
+                    if self.hitboxes.storage_sort_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.cycle_storage_sort();
+                        return;
+                    }
+                    if self.hitboxes.storage_refresh_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.trigger_storage_refresh();
+                        return;
+                    }
+                    if let Some(&(_, vis_idx)) = self
+                        .hitboxes
+                        .storage_row_rects
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.tb_scroll[1] = vis_idx;
+                        return;
+                    }
+                }
                 for (i, rect) in self.hitboxes.panel_rects.iter().enumerate() {
                     if rect.contains(pos) {
                         let tab_idx = self.active_tab.index();
@@ -4541,6 +4843,26 @@ impl App {
                 self.panel_focus[ActiveTab::MediaNet.index()] = 0;
                 self.set_selected_audio_exact(100);
             }
+            "storage_mode_cycle" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.cycle_storage_mode();
+            }
+            "storage_scale_toggle" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.toggle_storage_scale();
+            }
+            "storage_dev_cycle" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.cycle_disk_device();
+            }
+            "storage_refresh" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.trigger_storage_refresh();
+            }
             _ => {}
         }
     }
@@ -4583,6 +4905,12 @@ impl App {
         self.hitboxes.wifi_scan_chip_rect = Rect::ZERO;
         self.hitboxes.wifi_radio_rect = Rect::ZERO;
         self.hitboxes.wifi_row_rects.clear();
+        self.hitboxes.storage_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_sub_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_dev_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_sort_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_refresh_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_row_rects.clear();
         self.hitboxes.diag_fix_rect = Rect::ZERO;
         self.hitboxes.diag_dismiss_rect = Rect::ZERO;
 
@@ -4892,22 +5220,47 @@ impl App {
                 self.proc_tab.hitboxes = p_hits;
                 panels
             }
-            ActiveTab::Toolbox => render_toolbox_view(
-                content_inner,
-                buf,
-                &ToolboxViewProps {
-                    state: &self.toolbox,
-                    focused_panel: self.current_panel(),
-                    scroll: self.tb_scroll,
-                    zoomed_panel: self.zoomed_panel,
-                    updates_checking: self.tb_updates_checking,
-                    ping_running: self.tb_ping_running,
-                    phase_secs: self.phase_secs,
-                    reduced_motion: self.reduced_motion,
-                    palette: &self.theme,
-                    icons: &icons,
-                },
-            ),
+            ActiveTab::Toolbox => {
+                let mut tb_hits = ToolboxHitboxes::default();
+                let rects = render_toolbox_view(
+                    content_inner,
+                    buf,
+                    &ToolboxViewProps {
+                        state: &self.toolbox,
+                        telemetry: &self.telemetry,
+                        history: &self.history,
+                        focused_panel: self.current_panel(),
+                        scroll: self.tb_scroll,
+                        zoomed_panel: self.zoomed_panel,
+                        updates_checking: self.tb_updates_checking,
+                        ping_running: self.tb_ping_running,
+                        disk_read_anim: self.springs.disk_read_kbs.value(),
+                        disk_write_anim: self.springs.disk_write_kbs.value(),
+                        telemetry_pulse_age: self.telemetry_pulse_age,
+                        scrub_offset: self.scrub_offset,
+                        storage_mode: self.storage_mode,
+                        storage_log_scale: self.storage_log_scale,
+                        storage_sort: self.storage_sort,
+                        storage_session_read_bytes: self.storage_session_read_bytes,
+                        storage_session_write_bytes: self.storage_session_write_bytes,
+                        storage_peak_read_kbs: self.storage_peak_read_kbs,
+                        storage_peak_write_kbs: self.storage_peak_write_kbs,
+                        phase_secs: self.phase_secs,
+                        reduced_motion: self.reduced_motion,
+                        glyph_mode: self.glyph_mode,
+                        palette: &self.theme,
+                        icons: &icons,
+                    },
+                    &mut tb_hits,
+                );
+                self.hitboxes.storage_mode_chip_rect = tb_hits.storage_mode_chip_rect;
+                self.hitboxes.storage_sub_chip_rect = tb_hits.storage_sub_chip_rect;
+                self.hitboxes.storage_dev_chip_rect = tb_hits.storage_dev_chip_rect;
+                self.hitboxes.storage_sort_chip_rect = tb_hits.storage_sort_chip_rect;
+                self.hitboxes.storage_refresh_chip_rect = tb_hits.storage_refresh_chip_rect;
+                self.hitboxes.storage_row_rects = tb_hits.storage_row_rects;
+                rects
+            }
         };
 
         // 5. Render Status Bar
