@@ -7,7 +7,9 @@ use ratatui::{
     widgets::Widget,
 };
 
-use crate::audio_fft::{AudioFftHandle, MprisCommand, MprisState, SpectrumState, SPECTRUM_BANDS};
+use crate::audio_fft::{
+    AudioFftHandle, MprisCommand, MprisState, SpectrumState, SPECTRUM_BANDS, WAVEFORM_SAMPLES,
+};
 use crate::cli::LaunchOverrides;
 use crate::cli_tools::{CliToolsHandle, ToolIntent, ToolUpdate, ToolsState};
 use crate::config::{load_config, save_config, HachiConfig};
@@ -28,26 +30,35 @@ use crate::processes::{
     build_visible_rows, IoNiceClass, ProcessDetail, ProcessHandle, ProcessInfo, ProcessSnapshot,
     ProcessSummary, ProcessUpdate, ProcessViewOptions, VisibleProcessRow, COMMON_SIGNALS,
 };
-use crate::telemetry::{TelemetryHandle, TelemetryHistory, TelemetrySnapshot};
+use crate::telemetry::{
+    mount_source_to_block_dev, TelemetryHandle, TelemetryHistory, TelemetrySnapshot,
+};
 use crate::toolbox::{ToolboxHandle, ToolboxIntent, ToolboxState, ToolboxUpdate};
-use crate::ui::animation::SpringValue;
+use crate::ui::animation::{format_rate_compact, SpringValue};
+use crate::ui::audio_viz::{map_pos_to_audio_volume, map_pos_to_mpris_secs};
 use crate::ui::font_modal::filter_font_entries;
+use crate::ui::storage_graph::sorted_disk_indices;
 use crate::ui::theme::{load_custom_themes, CustomTheme, ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
-use crate::ui::views_media_net::{render_media_net_view, MediaNetViewProps};
+use crate::ui::views_media_net::{render_media_net_view, MediaNetHitboxes, MediaNetViewProps};
 use crate::ui::views_processes::{
     render_processes_view, ProcessHitboxes, ProcessModal, ProcessesViewProps,
 };
-use crate::ui::views_system::{render_system_view, SystemViewProps, SYSTEM_ACTIONS};
-use crate::ui::views_toolbox::{render_toolbox_view, ToolboxViewProps};
+use crate::ui::views_system::{
+    render_system_view, SystemPanelHitboxes, SystemViewProps, SYSTEM_ACTIONS,
+};
+use crate::ui::views_toolbox::{render_toolbox_view, ToolboxHitboxes, ToolboxViewProps};
 use crate::ui::widgets::{
     filter_commands, render_diagnostics_banner, render_toast_banner, ActiveTab, BatteryKatana,
     CommandPalettePopup, FanCurveGraph, FanCurveTarget, HeaderBar, HelpPopup, LayoutHitboxes,
     PowerProfileSelector, StatusBar, ToastView, WhichKeyPopup, TAB_COUNT,
 };
+use crate::ui::wifi_graph::filtered_wifi_indices;
 use crate::ui::{
-    AmbientEngine, AmbientMode, ChassisBlueprint, ChassisNode, EffectManager, FontFilterTab,
-    FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet, UiDensity,
+    AmbientEngine, AmbientMode, AudioVizMode, ChassisBlueprint, ChassisNode, EffectManager,
+    FontFilterTab, FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet,
+    MemNetGraphMode, StorageScopeMode, StorageSortMode, UiDensity, WifiFilterMode, WifiRfBandView,
+    WifiScopeMode, WifiSortMode,
 };
 
 /// Legacy focus enum kept for compatibility
@@ -75,6 +86,12 @@ pub enum DragTarget {
         index: usize,
     },
     BatteryGuard,
+    AudioSinkFader,
+    AudioSourceFader,
+    AudioStreamFader {
+        index: usize,
+    },
+    MprisSeekBar,
 }
 
 /// Command palette state
@@ -95,9 +112,17 @@ pub struct UiSprings {
     pub audio_source_vol: SpringValue,
     pub cpu_pct: SpringValue,
     pub mem_pct: SpringValue,
+    pub swap_pct: SpringValue,
+    pub mem_cache_pct: SpringValue,
+    pub mem_peak_pct: f32,
     pub cpu_temp: SpringValue,
     pub cpu_freq: SpringValue,
     pub fan_rpm: SpringValue,
+    pub power_watts: SpringValue,
+    pub net_rx_kbs: SpringValue,
+    pub net_tx_kbs: SpringValue,
+    pub disk_read_kbs: SpringValue,
+    pub disk_write_kbs: SpringValue,
     pub per_core_pct: Vec<SpringValue>,
     pub per_core_peaks: Vec<f32>,
 }
@@ -113,9 +138,17 @@ impl Default for UiSprings {
             audio_source_vol: SpringValue::standard(50.0),
             cpu_pct: SpringValue::standard(0.0),
             mem_pct: SpringValue::standard(0.0),
+            swap_pct: SpringValue::standard(0.0),
+            mem_cache_pct: SpringValue::standard(0.0),
+            mem_peak_pct: 0.0,
             cpu_temp: SpringValue::standard(45.0),
             cpu_freq: SpringValue::standard(1500.0),
             fan_rpm: SpringValue::standard(0.0),
+            power_watts: SpringValue::standard(0.0),
+            net_rx_kbs: SpringValue::standard(0.0),
+            net_tx_kbs: SpringValue::standard(0.0),
+            disk_read_kbs: SpringValue::standard(0.0),
+            disk_write_kbs: SpringValue::standard(0.0),
             per_core_pct: Vec::new(),
             per_core_peaks: Vec::new(),
         }
@@ -132,9 +165,21 @@ impl UiSprings {
         self.audio_source_vol.update_or_snap(dt, reduced_motion);
         self.cpu_pct.update_or_snap(dt, reduced_motion);
         self.mem_pct.update_or_snap(dt, reduced_motion);
+        self.swap_pct.update_or_snap(dt, reduced_motion);
+        self.mem_cache_pct.update_or_snap(dt, reduced_motion);
+        if reduced_motion {
+            self.mem_peak_pct = self.mem_pct.value();
+        } else {
+            self.mem_peak_pct = (self.mem_peak_pct - dt * 0.25).max(self.mem_pct.value());
+        }
         self.cpu_temp.update_or_snap(dt, reduced_motion);
         self.cpu_freq.update_or_snap(dt, reduced_motion);
         self.fan_rpm.update_or_snap(dt, reduced_motion);
+        self.power_watts.update_or_snap(dt, reduced_motion);
+        self.net_rx_kbs.update_or_snap(dt, reduced_motion);
+        self.net_tx_kbs.update_or_snap(dt, reduced_motion);
+        self.disk_read_kbs.update_or_snap(dt, reduced_motion);
+        self.disk_write_kbs.update_or_snap(dt, reduced_motion);
         for (i, spring) in self.per_core_pct.iter_mut().enumerate() {
             spring.update_or_snap(dt, reduced_motion);
             if let Some(peak) = self.per_core_peaks.get_mut(i) {
@@ -156,9 +201,16 @@ impl UiSprings {
             && self.audio_source_vol.is_settled()
             && self.cpu_pct.is_settled()
             && self.mem_pct.is_settled()
+            && self.swap_pct.is_settled()
+            && self.mem_cache_pct.is_settled()
             && self.cpu_temp.is_settled()
             && self.cpu_freq.is_settled()
             && self.fan_rpm.is_settled()
+            && self.power_watts.is_settled()
+            && self.net_rx_kbs.is_settled()
+            && self.net_tx_kbs.is_settled()
+            && self.disk_read_kbs.is_settled()
+            && self.disk_write_kbs.is_settled()
             && self.per_core_pct.iter().all(|s| s.is_settled()))
     }
 }
@@ -312,9 +364,14 @@ pub struct App {
     pub spectrum: SpectrumState,
     pub mpris: MprisState,
     latest_fft_bands: [f32; SPECTRUM_BANDS],
+    latest_fft_waveform: [f32; WAVEFORM_SAMPLES],
+    latest_fft_rms: f32,
+    latest_fft_peak: f32,
     latest_fft_live: bool,
     demo_track_idx: usize,
+    demo_player_idx: usize,
     demo_mpris_accum: f32,
+    mpris_seek_origin_secs: u64,
 
     pub active_tab: ActiveTab,
     pub panel_focus: [usize; TAB_COUNT],
@@ -329,6 +386,9 @@ pub struct App {
     pub tuned_idx: usize,
     pub sensor_scroll: usize,
     pub audio_idx: usize,
+    pub audio_viz_mode: AudioVizMode,
+    pub audio_viz_alt: bool,
+    pub audio_show_sources: bool,
     pub wifi_idx: usize,
     pub bt_idx: usize,
     pub action_idx: usize,
@@ -376,6 +436,34 @@ pub struct App {
     pub diag_dismissed: bool,
     pub which_key_open: bool,
     pub scrub_offset: Option<usize>,
+    pub mem_net_mode: MemNetGraphMode,
+    pub mem_net_log_scale: bool,
+    pub selected_net_iface: Option<String>,
+    pub net_session_rx_bytes: u64,
+    pub net_session_tx_bytes: u64,
+    net_last_iface: String,
+    net_last_rx_total: u64,
+    net_last_tx_total: u64,
+    pub net_session_peak_rx: f32,
+    pub net_session_peak_tx: f32,
+    pub wifi_scope_mode: WifiScopeMode,
+    pub wifi_rf_band: WifiRfBandView,
+    pub wifi_net_log_scale: bool,
+    pub wifi_filter: WifiFilterMode,
+    pub wifi_sort: WifiSortMode,
+    pub wifi_scan_age: f32,
+    pub wifi_pass_prompt: Option<(String, String)>,
+    pub storage_mode: StorageScopeMode,
+    pub storage_log_scale: bool,
+    pub storage_sort: StorageSortMode,
+    pub selected_disk_dev: Option<String>,
+    pub storage_session_read_bytes: u64,
+    pub storage_session_write_bytes: u64,
+    storage_last_dev: String,
+    storage_last_read_total: u64,
+    storage_last_write_total: u64,
+    pub storage_peak_read_kbs: f32,
+    pub storage_peak_write_kbs: f32,
     aura_color_idx: usize,
     thermal_aura_accum: f32,
     last_thermal_rgb: (u8, u8, u8),
@@ -474,6 +562,7 @@ impl App {
         app.mpris = DemoSim::seed_mpris();
         app.spectrum.step_demo(0.5, 0.72, false, 0.016, false);
         app.demo = Some(DemoSim::new());
+        app.record_telemetry_metrics();
         app.sync_springs();
         app.apply_config_and_overrides(&cfg, &overrides);
         app.init_ambient(120, 40);
@@ -515,9 +604,14 @@ impl App {
             spectrum: SpectrumState::default(),
             mpris: MprisState::default(),
             latest_fft_bands: [0.0; SPECTRUM_BANDS],
+            latest_fft_waveform: [0.0; WAVEFORM_SAMPLES],
+            latest_fft_rms: 0.0,
+            latest_fft_peak: 0.0,
             latest_fft_live: false,
             demo_track_idx: 0,
+            demo_player_idx: 0,
             demo_mpris_accum: 0.0,
+            mpris_seek_origin_secs: 0,
             active_tab: ActiveTab::Overview,
             panel_focus: [0; TAB_COUNT],
             selected_profile: 1,
@@ -529,6 +623,9 @@ impl App {
             tuned_idx: 0,
             sensor_scroll: 0,
             audio_idx: 0,
+            audio_viz_mode: AudioVizMode::HarmonicSpectrum,
+            audio_viz_alt: false,
+            audio_show_sources: false,
             wifi_idx: 0,
             bt_idx: 0,
             action_idx: 0,
@@ -573,6 +670,34 @@ impl App {
             diag_dismissed: false,
             which_key_open: false,
             scrub_offset: None,
+            mem_net_mode: MemNetGraphMode::NetMirror,
+            mem_net_log_scale: true,
+            selected_net_iface: None,
+            net_session_rx_bytes: 0,
+            net_session_tx_bytes: 0,
+            net_last_iface: String::new(),
+            net_last_rx_total: 0,
+            net_last_tx_total: 0,
+            net_session_peak_rx: 0.0,
+            net_session_peak_tx: 0.0,
+            wifi_scope_mode: WifiScopeMode::RfSpectrum,
+            wifi_rf_band: WifiRfBandView::All,
+            wifi_net_log_scale: true,
+            wifi_filter: WifiFilterMode::All,
+            wifi_sort: WifiSortMode::SignalDesc,
+            wifi_scan_age: 10.0,
+            wifi_pass_prompt: None,
+            storage_mode: StorageScopeMode::IoMirror,
+            storage_log_scale: true,
+            storage_sort: StorageSortMode::MountAsc,
+            selected_disk_dev: None,
+            storage_session_read_bytes: 0,
+            storage_session_write_bytes: 0,
+            storage_last_dev: String::new(),
+            storage_last_read_total: 0,
+            storage_last_write_total: 0,
+            storage_peak_read_kbs: 0.0,
+            storage_peak_write_kbs: 0.0,
             aura_color_idx: 0,
             thermal_aura_accum: 0.0,
             last_thermal_rgb: (0, 0, 0),
@@ -841,6 +966,7 @@ impl App {
             self.telemetry = snap;
             self.telemetry_pulse_age = 0.0;
             self.last_telemetry_seq = self.history.sample_seq;
+            self.record_telemetry_metrics();
             self.sync_springs();
         }
 
@@ -1010,6 +1136,9 @@ impl App {
         while let Some(snap) = self.audio_fft.try_recv() {
             changed = true;
             self.latest_fft_bands = snap.bands;
+            self.latest_fft_waveform = snap.waveform;
+            self.latest_fft_rms = snap.rms;
+            self.latest_fft_peak = snap.peak;
             self.latest_fft_live = snap.capture_live;
             if self.demo.is_none() {
                 self.mpris = snap.mpris;
@@ -1082,6 +1211,28 @@ impl App {
             .cpu_pct
             .set_target(self.telemetry.cpu_usage_pct);
         self.springs.mem_pct.set_target(self.telemetry.mem_pct);
+        self.springs.swap_pct.set_target(self.telemetry.swap_pct);
+        self.springs
+            .mem_cache_pct
+            .set_target(self.telemetry.mem_detail.cache_reclaimable_pct());
+        let eff_pwr = if self.telemetry.battery.power_watts > 0.05 {
+            self.telemetry.battery.power_watts
+        } else {
+            self.telemetry.cpu_pkg_power_watts.unwrap_or(0.0)
+        };
+        self.springs.power_watts.set_target(eff_pwr);
+        self.springs
+            .net_rx_kbs
+            .set_target(self.telemetry.net_rx_kbs);
+        self.springs
+            .net_tx_kbs
+            .set_target(self.telemetry.net_tx_kbs);
+        self.springs
+            .disk_read_kbs
+            .set_target(self.telemetry.disk_io.read_kbs);
+        self.springs
+            .disk_write_kbs
+            .set_target(self.telemetry.disk_io.write_kbs);
         self.springs
             .cpu_temp
             .set_target(self.telemetry.cpu_temp_c.unwrap_or(45.0));
@@ -1116,6 +1267,7 @@ impl App {
         let dt = delta.as_secs_f32().clamp(0.0, 0.05);
         self.phase_secs += dt;
         self.telemetry_pulse_age = (self.telemetry_pulse_age + dt).min(10.0);
+        self.wifi_scan_age = (self.wifi_scan_age + dt).min(10.0);
 
         if let Some(ref mut demo) = self.demo {
             if demo.step(
@@ -1134,6 +1286,7 @@ impl App {
                     self.proc_tab.sync_selection();
                     self.sync_process_detail_springs();
                 }
+                self.record_telemetry_metrics();
                 self.sync_springs();
             }
         }
@@ -1169,6 +1322,14 @@ impl App {
                 dt,
                 self.reduced_motion,
                 self.latest_fft_live,
+            );
+            self.spectrum.update_pcm_telemetry(
+                &self.latest_fft_waveform,
+                self.latest_fft_rms,
+                self.latest_fft_peak,
+                dt,
+                self.reduced_motion,
+                self.tools.audio.sink_muted,
             );
         }
         self.proc_tab
@@ -1218,7 +1379,9 @@ impl App {
             || !self.proc_tab.detail_mem_spring.is_settled();
         let media_fft_active = self.active_tab == ActiveTab::MediaNet
             && (self.latest_fft_live || self.spectrum.active_signal);
+        let media_net_scope_active = self.active_tab == ActiveTab::MediaNet && !self.no_color;
         let system_scope_active = self.active_tab == ActiveTab::System && !self.no_color;
+        let toolbox_scope_active = self.active_tab == ActiveTab::Toolbox && !self.no_color;
         let dragging = self.drag_target != DragTarget::None;
         let high_rate = !self.reduced_motion
             && (ambient_active
@@ -1227,7 +1390,9 @@ impl App {
                 || self.demo.is_some()
                 || self.toast.is_some()
                 || media_fft_active
+                || media_net_scope_active
                 || system_scope_active
+                || toolbox_scope_active
                 || dragging);
 
         if self.reduced_motion
@@ -1331,6 +1496,36 @@ impl App {
 
         if self.which_key_open {
             self.handle_which_key(key);
+            return;
+        }
+
+        if let Some((ssid, mut password)) = self.wifi_pass_prompt.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.set_toast(format!("Cancelled Wi-Fi auth for {}", ssid), false);
+                }
+                KeyCode::Enter => {
+                    if password.is_empty() {
+                        self.cli_tools.send(ToolIntent::WifiConnect(ssid));
+                    } else {
+                        self.cli_tools
+                            .send(ToolIntent::WifiConnectWithPassword { ssid, password });
+                    }
+                }
+                KeyCode::Backspace => {
+                    password.pop();
+                    self.wifi_pass_prompt = Some((ssid, password));
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if password.len() < 128 {
+                        password.push(c);
+                    }
+                    self.wifi_pass_prompt = Some((ssid, password));
+                }
+                _ => {
+                    self.wifi_pass_prompt = Some((ssid, password));
+                }
+            }
             return;
         }
 
@@ -1801,6 +1996,7 @@ impl App {
         self.zoomed_panel = None;
         self.which_key_open = false;
         self.scrub_offset = None;
+        self.wifi_pass_prompt = None;
         self.drag_target = DragTarget::None;
         self.processes.set_active(next == ActiveTab::Processes);
         self.toolbox_handle.set_active(next == ActiveTab::Toolbox);
@@ -2224,8 +2420,8 @@ impl App {
         let panel = self.current_panel();
         match panel {
             0 => {
-                let streams_len = self.tools.audio.streams.len();
-                let max_idx = 1 + streams_len + self.tools.audio.sinks.len();
+                self.clamp_audio_idx();
+                let max_idx = self.audio_max_idx();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.audio_idx = self.audio_idx.saturating_sub(1);
@@ -2233,8 +2429,14 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         self.audio_idx = (self.audio_idx + 1).min(max_idx);
                     }
+                    KeyCode::Char('v') => self.cycle_audio_viz_mode(),
+                    KeyCode::Char('b') => self.toggle_audio_viz_alt(),
+                    KeyCode::Char('i') => self.toggle_audio_device_view(),
                     KeyCode::Char('p') => {
                         self.trigger_mpris(MprisCommand::PlayPause);
+                    }
+                    KeyCode::Char('P') => {
+                        self.trigger_mpris(MprisCommand::CyclePlayer);
                     }
                     KeyCode::Char('<') | KeyCode::Char(',') => {
                         self.trigger_mpris(MprisCommand::Previous);
@@ -2242,103 +2444,43 @@ impl App {
                     KeyCode::Char('>') | KeyCode::Char('.') => {
                         self.trigger_mpris(MprisCommand::Next);
                     }
+                    KeyCode::Char('{') => {
+                        self.trigger_mpris(MprisCommand::SeekBySecs(-10));
+                    }
+                    KeyCode::Char('}') => {
+                        self.trigger_mpris(MprisCommand::SeekBySecs(10));
+                    }
                     KeyCode::Left | KeyCode::Char('h') => {
-                        if self.demo.is_some() {
-                            if self.audio_idx == 0 {
-                                self.tools.audio.sink_volume =
-                                    self.tools.audio.sink_volume.saturating_sub(5);
-                                self.sync_springs();
-                            } else if self.audio_idx == 1 {
-                                self.tools.audio.source_volume =
-                                    self.tools.audio.source_volume.saturating_sub(5);
-                                self.sync_springs();
-                            } else if let Some(s) =
-                                self.tools.audio.streams.get_mut(self.audio_idx - 2)
-                            {
-                                s.volume = s.volume.saturating_sub(5);
-                            }
-                        } else if self.audio_idx == 0 {
-                            self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
-                        } else if self.audio_idx == 1 {
-                            self.cli_tools.send(ToolIntent::AudioSourceVolumeDelta(-5));
-                        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
-                            self.cli_tools.send(ToolIntent::AudioStreamVolumeDelta {
-                                id: s.id,
-                                delta: -5,
-                            });
-                        }
+                        self.adjust_selected_audio_delta(-5);
                     }
                     KeyCode::Right | KeyCode::Char('l') => {
-                        if self.demo.is_some() {
-                            if self.audio_idx == 0 {
-                                self.tools.audio.sink_volume =
-                                    (self.tools.audio.sink_volume + 5).min(150);
-                                self.sync_springs();
-                            } else if self.audio_idx == 1 {
-                                self.tools.audio.source_volume =
-                                    (self.tools.audio.source_volume + 5).min(150);
-                                self.sync_springs();
-                            } else if let Some(s) =
-                                self.tools.audio.streams.get_mut(self.audio_idx - 2)
-                            {
-                                s.volume = (s.volume + 5).min(150);
-                            }
-                        } else if self.audio_idx == 0 {
-                            self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
-                        } else if self.audio_idx == 1 {
-                            self.cli_tools.send(ToolIntent::AudioSourceVolumeDelta(5));
-                        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
-                            self.cli_tools
-                                .send(ToolIntent::AudioStreamVolumeDelta { id: s.id, delta: 5 });
-                        }
+                        self.adjust_selected_audio_delta(5);
+                    }
+                    KeyCode::Char('-') => {
+                        self.adjust_selected_audio_delta(-1);
+                    }
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        self.adjust_selected_audio_delta(1);
+                    }
+                    KeyCode::Char('0') => {
+                        self.set_selected_audio_exact(100);
+                    }
+                    KeyCode::Char('M') => {
+                        self.toggle_sink_mute();
+                    }
+                    KeyCode::Char('u') => {
+                        self.toggle_source_mute();
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        if self.demo.is_some() {
-                            if self.audio_idx == 0 {
-                                self.tools.audio.sink_muted = !self.tools.audio.sink_muted;
-                            } else if self.audio_idx == 1 {
-                                self.tools.audio.source_muted = !self.tools.audio.source_muted;
-                            } else if self.audio_idx < 2 + streams_len {
-                                if let Some(s) =
-                                    self.tools.audio.streams.get_mut(self.audio_idx - 2)
-                                {
-                                    s.muted = !s.muted;
-                                }
-                            } else {
-                                let target_idx = self.audio_idx - 2 - streams_len;
-                                if target_idx < self.tools.audio.sinks.len() {
-                                    for (i, s) in self.tools.audio.sinks.iter_mut().enumerate() {
-                                        s.is_default = i == target_idx;
-                                        if s.is_default {
-                                            self.tools.audio.sink_name = s.name.clone();
-                                        }
-                                    }
-                                    self.set_toast(
-                                        format!("Demo Sink -> {}", self.tools.audio.sink_name),
-                                        false,
-                                    );
-                                }
-                            }
-                        } else if self.audio_idx == 0 {
-                            self.cli_tools.send(ToolIntent::AudioSinkToggleMute);
-                        } else if self.audio_idx == 1 {
-                            self.cli_tools.send(ToolIntent::AudioSourceToggleMute);
-                        } else if self.audio_idx < 2 + streams_len {
-                            if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
-                                self.cli_tools.send(ToolIntent::AudioStreamToggleMute(s.id));
-                            }
-                        } else if let Some(sink) =
-                            self.tools.audio.sinks.get(self.audio_idx - 2 - streams_len)
-                        {
-                            self.cli_tools
-                                .send(ToolIntent::AudioSetDefaultSink(sink.id));
-                        }
+                        self.toggle_selected_audio_or_activate();
                     }
                     _ => {}
                 }
             }
             1 => {
-                let max_idx = self.tools.wifi.networks.len();
+                let vis = filtered_wifi_indices(&self.tools.wifi, self.wifi_filter, self.wifi_sort);
+                let max_idx = vis.len();
+                self.wifi_idx = self.wifi_idx.min(max_idx);
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.wifi_idx = self.wifi_idx.saturating_sub(1);
@@ -2346,35 +2488,158 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         self.wifi_idx = (self.wifi_idx + 1).min(max_idx);
                     }
+                    KeyCode::Left | KeyCode::Char('h') => match self.wifi_scope_mode {
+                        WifiScopeMode::NetScope => {
+                            let max_back = self.history.cpu.len().saturating_sub(1);
+                            if max_back > 0 {
+                                let cur = self.scrub_offset.unwrap_or(0);
+                                self.scrub_offset = Some((cur + 1).min(max_back));
+                            }
+                        }
+                        WifiScopeMode::RfSpectrum => {
+                            self.wifi_rf_band = self.wifi_rf_band.prev();
+                            self.set_toast(
+                                format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                false,
+                            );
+                        }
+                        WifiScopeMode::SignalRadar => {
+                            self.wifi_filter = self.wifi_filter.next();
+                            let new_max = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            )
+                            .len();
+                            self.wifi_idx = self.wifi_idx.min(new_max);
+                            self.set_toast(
+                                format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                                false,
+                            );
+                        }
+                    },
+                    KeyCode::Right | KeyCode::Char('l') => match self.wifi_scope_mode {
+                        WifiScopeMode::NetScope => {
+                            if let Some(cur) = self.scrub_offset {
+                                self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
+                            }
+                        }
+                        WifiScopeMode::RfSpectrum => {
+                            self.wifi_rf_band = self.wifi_rf_band.next();
+                            self.set_toast(
+                                format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                false,
+                            );
+                        }
+                        WifiScopeMode::SignalRadar => {
+                            self.wifi_filter = self.wifi_filter.next();
+                            let new_max = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            )
+                            .len();
+                            self.wifi_idx = self.wifi_idx.min(new_max);
+                            self.set_toast(
+                                format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                                false,
+                            );
+                        }
+                    },
+                    KeyCode::Char('0') => {
+                        self.scrub_offset = None;
+                    }
+                    KeyCode::Char('v') => {
+                        self.wifi_scope_mode = self.wifi_scope_mode.next();
+                        if self.wifi_scope_mode != WifiScopeMode::NetScope {
+                            self.scrub_offset = None;
+                        }
+                        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                            self.effects.trigger_focus_glint(r, self.theme.primary);
+                        }
+                        self.set_toast(
+                            format!("Wi-Fi Scope -> {}", self.wifi_scope_mode.name()),
+                            false,
+                        );
+                    }
+                    KeyCode::Char('g') => match self.wifi_scope_mode {
+                        WifiScopeMode::NetScope => {
+                            self.wifi_net_log_scale = !self.wifi_net_log_scale;
+                            self.set_toast(
+                                format!(
+                                    "Net Scale -> {}",
+                                    if self.wifi_net_log_scale {
+                                        "Symlog"
+                                    } else {
+                                        "Linear"
+                                    }
+                                ),
+                                false,
+                            );
+                        }
+                        WifiScopeMode::RfSpectrum | WifiScopeMode::SignalRadar => {
+                            self.wifi_rf_band = self.wifi_rf_band.next();
+                            self.set_toast(
+                                format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                false,
+                            );
+                        }
+                    },
+                    KeyCode::Char('b') => {
+                        self.wifi_filter = self.wifi_filter.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                            false,
+                        );
+                    }
+                    KeyCode::Char('o') => {
+                        self.wifi_sort = self.wifi_sort.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Sort -> {}", self.wifi_sort.short_label()),
+                            false,
+                        );
+                    }
                     KeyCode::Char('R') => {
-                        self.cli_tools.send(ToolIntent::WifiRescan);
+                        self.trigger_wifi_rescan();
+                    }
+                    KeyCode::Char('x') => {
+                        self.disconnect_active_wifi();
+                    }
+                    KeyCode::Char('D') => {
+                        if let Some(&net_idx) =
+                            self.wifi_idx.checked_sub(1).and_then(|p| vis.get(p))
+                        {
+                            self.forget_wifi_profile(net_idx);
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        self.net_session_rx_bytes = 0;
+                        self.net_session_tx_bytes = 0;
+                        self.net_session_peak_rx = 0.0;
+                        self.net_session_peak_tx = 0.0;
+                        self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+                        self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+                        self.set_toast("Net session counters reset", false);
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        if self.demo.is_some() {
-                            if self.wifi_idx == 0 {
-                                self.tools.wifi.radio_enabled = !self.tools.wifi.radio_enabled;
-                            } else {
-                                let net_idx = self.wifi_idx - 1;
-                                if let Some(ssid) = self
-                                    .tools
-                                    .wifi
-                                    .networks
-                                    .get(net_idx)
-                                    .map(|n| n.ssid.clone())
-                                {
-                                    for (i, n) in self.tools.wifi.networks.iter_mut().enumerate() {
-                                        n.in_use = i == net_idx;
-                                    }
-                                    self.tools.wifi.active_ssid = Some(ssid.clone());
-                                    self.set_toast(format!("Demo Wi-Fi -> {}", ssid), false);
-                                }
-                            }
-                        } else if self.wifi_idx == 0 {
-                            let target = !self.tools.wifi.radio_enabled;
-                            self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
-                        } else if let Some(net) = self.tools.wifi.networks.get(self.wifi_idx - 1) {
-                            self.cli_tools
-                                .send(ToolIntent::WifiConnect(net.ssid.clone()));
+                        if self.scrub_offset.is_some() {
+                            self.scrub_offset = None;
+                        } else {
+                            self.activate_selected_wifi(&vis);
                         }
                     }
                     _ => {}
@@ -2426,6 +2691,316 @@ impl App {
         }
     }
 
+    fn trigger_wifi_rescan(&mut self) {
+        self.wifi_scan_age = 0.0;
+        if self.demo.is_some() {
+            self.set_toast("Demo Wi-Fi RF scan complete", false);
+        } else {
+            self.cli_tools.send(ToolIntent::WifiRescan);
+        }
+    }
+
+    fn disconnect_active_wifi(&mut self) {
+        if self.demo.is_some() {
+            for net in &mut self.tools.wifi.networks {
+                net.in_use = false;
+            }
+            for ap in &mut self.tools.wifi.aps {
+                ap.in_use = false;
+            }
+            self.tools.wifi.active_ssid = None;
+            self.tools.wifi.ip4_address = None;
+            self.tools.wifi.gateway = None;
+            self.set_toast("Demo Wi-Fi disconnected", false);
+        } else {
+            let ssid = self.tools.wifi.active_ssid.clone().unwrap_or_default();
+            self.cli_tools.send(ToolIntent::WifiDisconnect(ssid));
+        }
+    }
+
+    fn forget_wifi_profile(&mut self, net_idx: usize) {
+        let Some(net) = self.tools.wifi.networks.get(net_idx) else {
+            return;
+        };
+        let ssid = net.ssid.clone();
+        let is_saved = net.saved;
+        if self.demo.is_some() {
+            if let Some(n) = self.tools.wifi.networks.get_mut(net_idx) {
+                n.saved = false;
+            }
+            self.tools.wifi.saved_profiles.retain(|p| p != &ssid);
+            self.set_toast(format!("Forgot demo Wi-Fi profile: {}", ssid), false);
+        } else if is_saved {
+            self.cli_tools.send(ToolIntent::WifiForget(ssid));
+        } else {
+            self.set_toast(format!("{} is not a saved profile", ssid), false);
+        }
+    }
+
+    fn activate_selected_wifi(&mut self, vis: &[usize]) {
+        if self.wifi_idx == 0 {
+            if self.demo.is_some() {
+                self.tools.wifi.radio_enabled = !self.tools.wifi.radio_enabled;
+                if !self.tools.wifi.radio_enabled {
+                    for net in &mut self.tools.wifi.networks {
+                        net.in_use = false;
+                    }
+                    for ap in &mut self.tools.wifi.aps {
+                        ap.in_use = false;
+                    }
+                    self.tools.wifi.active_ssid = None;
+                }
+            } else {
+                let target = !self.tools.wifi.radio_enabled;
+                self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
+            }
+            return;
+        }
+
+        let Some(&net_idx) = vis.get(self.wifi_idx - 1) else {
+            return;
+        };
+        let Some(net) = self.tools.wifi.networks.get(net_idx).cloned() else {
+            return;
+        };
+
+        if self.demo.is_some() {
+            for (i, n) in self.tools.wifi.networks.iter_mut().enumerate() {
+                n.in_use = i == net_idx;
+                if i == net_idx {
+                    n.saved = true;
+                }
+            }
+            let mut marked = false;
+            for ap in &mut self.tools.wifi.aps {
+                if !marked && ap.ssid == net.ssid {
+                    ap.in_use = true;
+                    marked = true;
+                } else {
+                    ap.in_use = false;
+                }
+            }
+            self.tools.wifi.active_ssid = Some(net.ssid.clone());
+            self.tools.wifi.ip4_address = Some("192.168.1.42/24".into());
+            self.tools.wifi.gateway = Some("192.168.1.1".into());
+            if !self
+                .tools
+                .wifi
+                .saved_profiles
+                .iter()
+                .any(|p| p == &net.ssid)
+            {
+                self.tools.wifi.saved_profiles.push(net.ssid.clone());
+            }
+            self.set_toast(format!("Demo Wi-Fi -> {}", net.ssid), false);
+        } else if net.saved || net.security_short() == "OPEN" {
+            self.cli_tools.send(ToolIntent::WifiConnect(net.ssid));
+        } else {
+            self.wifi_pass_prompt = Some((net.ssid, String::new()));
+        }
+    }
+
+    fn record_telemetry_metrics(&mut self) {
+        let iface = &self.telemetry.net_iface;
+        if iface != &self.net_last_iface {
+            self.net_last_iface = iface.clone();
+            self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+            self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+        } else {
+            if self.telemetry.net_rx_bytes_total >= self.net_last_rx_total {
+                self.net_session_rx_bytes = self
+                    .net_session_rx_bytes
+                    .saturating_add(self.telemetry.net_rx_bytes_total - self.net_last_rx_total);
+            }
+            if self.telemetry.net_tx_bytes_total >= self.net_last_tx_total {
+                self.net_session_tx_bytes = self
+                    .net_session_tx_bytes
+                    .saturating_add(self.telemetry.net_tx_bytes_total - self.net_last_tx_total);
+            }
+            self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+            self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+        }
+        if self.telemetry.net_rx_kbs.is_finite() {
+            self.net_session_peak_rx = self.net_session_peak_rx.max(self.telemetry.net_rx_kbs);
+        }
+        if self.telemetry.net_tx_kbs.is_finite() {
+            self.net_session_peak_tx = self.net_session_peak_tx.max(self.telemetry.net_tx_kbs);
+        }
+        if self.telemetry.mem_pct.is_finite() {
+            self.springs.mem_peak_pct = self.springs.mem_peak_pct.max(self.telemetry.mem_pct);
+        }
+
+        let dev = &self.telemetry.disk_io.device;
+        if dev != &self.storage_last_dev {
+            self.storage_last_dev = dev.clone();
+            self.storage_last_read_total = self.telemetry.disk_io.read_bytes_total;
+            self.storage_last_write_total = self.telemetry.disk_io.write_bytes_total;
+        } else {
+            if self.telemetry.disk_io.read_bytes_total >= self.storage_last_read_total {
+                self.storage_session_read_bytes = self.storage_session_read_bytes.saturating_add(
+                    self.telemetry.disk_io.read_bytes_total - self.storage_last_read_total,
+                );
+            }
+            if self.telemetry.disk_io.write_bytes_total >= self.storage_last_write_total {
+                self.storage_session_write_bytes = self.storage_session_write_bytes.saturating_add(
+                    self.telemetry.disk_io.write_bytes_total - self.storage_last_write_total,
+                );
+            }
+            self.storage_last_read_total = self.telemetry.disk_io.read_bytes_total;
+            self.storage_last_write_total = self.telemetry.disk_io.write_bytes_total;
+        }
+        if self.telemetry.disk_io.read_kbs.is_finite() {
+            self.storage_peak_read_kbs = self
+                .storage_peak_read_kbs
+                .max(self.telemetry.disk_io.read_kbs);
+        }
+        if self.telemetry.disk_io.write_kbs.is_finite() {
+            self.storage_peak_write_kbs = self
+                .storage_peak_write_kbs
+                .max(self.telemetry.disk_io.write_kbs);
+        }
+    }
+
+    fn set_selected_disk_device(&mut self, dev: Option<String>) {
+        self.selected_disk_dev = dev.clone();
+        self.scrub_offset = None;
+        self.history.clear_disk();
+        self.storage_session_read_bytes = 0;
+        self.storage_session_write_bytes = 0;
+        self.storage_peak_read_kbs = 0.0;
+        self.storage_peak_write_kbs = 0.0;
+        self.storage_last_dev.clear();
+        self.springs.disk_read_kbs.snap(0.0);
+        self.springs.disk_write_kbs.snap(0.0);
+
+        if self.demo.is_some() {
+            self.telemetry.disk_io.device = dev.clone().unwrap_or_else(|| "ALL".into());
+            self.storage_last_dev = self.telemetry.disk_io.device.clone();
+            self.storage_last_read_total = self.telemetry.disk_io.read_bytes_total;
+            self.storage_last_write_total = self.telemetry.disk_io.write_bytes_total;
+        } else {
+            self.telemetry_handle.select_disk_device(dev.clone());
+        }
+
+        let label = dev.as_deref().unwrap_or("ALL");
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(format!("Block Device -> {}", label), false);
+    }
+
+    fn cycle_disk_device(&mut self) {
+        let devs = &self.telemetry.disk_io.devices;
+        let next: Option<String> = if devs.is_empty() {
+            None
+        } else if let Some(cur) = &self.selected_disk_dev {
+            if let Some(pos) = devs.iter().position(|d| d == cur) {
+                if pos + 1 < devs.len() {
+                    Some(devs[pos + 1].clone())
+                } else {
+                    None
+                }
+            } else {
+                Some(devs[0].clone())
+            }
+        } else {
+            Some(devs[0].clone())
+        };
+        self.set_selected_disk_device(next);
+    }
+
+    fn cycle_storage_mode(&mut self) {
+        self.storage_mode = self.storage_mode.next();
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(
+            format!("Storage Scope -> {}", self.storage_mode.name()),
+            false,
+        );
+    }
+
+    fn toggle_storage_scale(&mut self) {
+        self.storage_log_scale = !self.storage_log_scale;
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.accent);
+        }
+        self.set_toast(
+            format!(
+                "Storage Scale -> {}",
+                if self.storage_log_scale {
+                    "Symlog"
+                } else {
+                    "Linear"
+                }
+            ),
+            false,
+        );
+    }
+
+    fn cycle_storage_sort(&mut self) {
+        self.storage_sort = self.storage_sort.next();
+        self.tb_scroll[1] = 0;
+        self.set_toast(
+            format!("Mount Sort -> {}", self.storage_sort.short_label()),
+            false,
+        );
+    }
+
+    fn trigger_storage_refresh(&mut self) {
+        self.toolbox_handle.send(ToolboxIntent::RefreshDisks);
+        self.telemetry_handle.refresh();
+        self.set_toast("Refreshing storage mounts & diskstats...", false);
+    }
+
+    fn cycle_net_iface(&mut self) {
+        let ifaces = &self.telemetry.net_ifaces;
+        let next: Option<String> = if ifaces.is_empty() {
+            None
+        } else if let Some(cur) = &self.selected_net_iface {
+            if let Some(pos) = ifaces.iter().position(|n| n == cur) {
+                if pos + 1 < ifaces.len() {
+                    Some(ifaces[pos + 1].clone())
+                } else {
+                    None
+                }
+            } else {
+                Some(ifaces[0].clone())
+            }
+        } else {
+            Some(ifaces[0].clone())
+        };
+
+        self.selected_net_iface = next.clone();
+        self.history.clear_net();
+        self.net_session_rx_bytes = 0;
+        self.net_session_tx_bytes = 0;
+        self.net_session_peak_rx = 0.0;
+        self.net_session_peak_tx = 0.0;
+        self.net_last_iface.clear();
+        self.springs.net_rx_kbs.snap(0.0);
+        self.springs.net_tx_kbs.snap(0.0);
+
+        if self.demo.is_some() {
+            let target_iface = next
+                .clone()
+                .or_else(|| self.telemetry.net_ifaces.first().cloned())
+                .unwrap_or_else(|| "wlo1".into());
+            self.telemetry.net_iface = target_iface;
+            self.net_last_iface = self.telemetry.net_iface.clone();
+            self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+            self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+        } else {
+            self.telemetry_handle.select_net_iface(next.clone());
+        }
+
+        let label = next.as_deref().unwrap_or("Auto");
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(format!("Net Interface -> {}", label), false);
+    }
+
     fn handle_system_key(&mut self, key: KeyEvent) {
         match self.current_panel() {
             0 => match key.code {
@@ -2443,6 +3018,67 @@ impl App {
                 }
                 KeyCode::Enter | KeyCode::Char('0') => {
                     self.scrub_offset = None;
+                }
+                _ => {}
+            },
+            1 => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let max_back = self.history.cpu.len().saturating_sub(1);
+                    if max_back > 0 {
+                        let cur = self.scrub_offset.unwrap_or(0);
+                        self.scrub_offset = Some((cur + 1).min(max_back));
+                    }
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(cur) = self.scrub_offset {
+                        self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('0') => {
+                    self.scrub_offset = None;
+                }
+                KeyCode::Char('v') | KeyCode::Down | KeyCode::Char('j') => {
+                    self.mem_net_mode = self.mem_net_mode.next();
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.primary);
+                    }
+                    self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.mem_net_mode = self.mem_net_mode.prev();
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.primary);
+                    }
+                    self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+                }
+                KeyCode::Char('g') => {
+                    self.mem_net_log_scale = !self.mem_net_log_scale;
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.accent);
+                    }
+                    self.set_toast(
+                        format!(
+                            "Net Scale -> {}",
+                            if self.mem_net_log_scale {
+                                "Symlog"
+                            } else {
+                                "Linear"
+                            }
+                        ),
+                        false,
+                    );
+                }
+                KeyCode::Char('i') => {
+                    self.cycle_net_iface();
+                }
+                KeyCode::Char('c') => {
+                    self.net_session_rx_bytes = 0;
+                    self.net_session_tx_bytes = 0;
+                    self.net_session_peak_rx = 0.0;
+                    self.net_session_peak_tx = 0.0;
+                    self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+                    self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+                    self.set_toast("Net session counters reset", false);
                 }
                 _ => {}
             },
@@ -2625,6 +3261,103 @@ impl App {
             }
             KeyCode::Char('e') if p == 2 => {
                 self.execute_command("journal_toggle");
+            }
+            KeyCode::Char('v') if p == 1 => {
+                self.cycle_storage_mode();
+            }
+            KeyCode::Char('b') if p == 1 => {
+                if self.storage_mode == StorageScopeMode::CapacityMap {
+                    self.cycle_storage_sort();
+                } else {
+                    self.toggle_storage_scale();
+                }
+            }
+            KeyCode::Char('i') if p == 1 => {
+                self.cycle_disk_device();
+            }
+            KeyCode::Char('o') if p == 1 => {
+                self.cycle_storage_sort();
+            }
+            KeyCode::Char('R') if p == 1 => {
+                self.trigger_storage_refresh();
+            }
+            KeyCode::Char('c') if p == 1 => {
+                self.storage_session_read_bytes = 0;
+                self.storage_session_write_bytes = 0;
+                self.storage_peak_read_kbs = self.telemetry.disk_io.read_kbs;
+                self.storage_peak_write_kbs = self.telemetry.disk_io.write_kbs;
+                self.set_toast("Storage session counters reset", false);
+            }
+            KeyCode::Left | KeyCode::Char('h') if p == 1 => {
+                let max_back = self.history.disk_read.len().saturating_sub(1);
+                if max_back > 0 {
+                    let next = match self.scrub_offset {
+                        None => 1.min(max_back),
+                        Some(cur) => (cur + 2).min(max_back),
+                    };
+                    self.scrub_offset = Some(next);
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') if p == 1 => {
+                if let Some(cur) = self.scrub_offset {
+                    self.scrub_offset = if cur <= 2 { None } else { Some(cur - 2) };
+                }
+            }
+            KeyCode::Char('0') if p == 1 => {
+                self.scrub_offset = None;
+            }
+            KeyCode::Enter if p == 1 => {
+                if self.scrub_offset.is_some() {
+                    self.scrub_offset = None;
+                } else {
+                    let order = sorted_disk_indices(&self.toolbox.disks, self.storage_sort);
+                    if let Some(&orig_idx) = order.get(self.tb_scroll[1]) {
+                        if let Some(disk) = self.toolbox.disks.get(orig_idx) {
+                            if let Some(blk) = mount_source_to_block_dev(&disk.source) {
+                                if self.selected_disk_dev.as_deref() == Some(blk.as_str()) {
+                                    self.set_selected_disk_device(None);
+                                } else {
+                                    self.set_selected_disk_device(Some(blk));
+                                }
+                            } else {
+                                self.cycle_disk_device();
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('y') if p == 1 => {
+                let order = sorted_disk_indices(&self.toolbox.disks, self.storage_sort);
+                let mount_str = order
+                    .get(self.tb_scroll[1])
+                    .and_then(|&idx| self.toolbox.disks.get(idx))
+                    .map(|d| {
+                        let t = d.targets.join(",");
+                        let g = 1024.0 * 1024.0 * 1024.0;
+                        format!(
+                            "{} ({}) {:.1}/{:.1}G {}%",
+                            t,
+                            d.fstype,
+                            d.used as f64 / g,
+                            d.size as f64 / g,
+                            d.pct
+                        )
+                    })
+                    .unwrap_or_else(|| "no mounts".into());
+                let io = &self.telemetry.disk_io;
+                let summary = format!(
+                    "{} | {}: R:{} W:{} Busy:{:.0}%",
+                    mount_str,
+                    if io.device.is_empty() {
+                        "ALL"
+                    } else {
+                        &io.device
+                    },
+                    format_rate_compact(io.read_kbs),
+                    format_rate_compact(io.write_kbs),
+                    io.busy_pct
+                );
+                self.copy_to_clipboard(&summary, "storage");
             }
             KeyCode::Char('y') if p == 3 => {
                 if let Some(sock) = self.toolbox.net.sockets.get(self.tb_scroll[3]).cloned() {
@@ -3150,6 +3883,260 @@ impl App {
                     self.hardware_show_chassis = !self.hardware_show_chassis;
                     return;
                 }
+                if self.active_tab == ActiveTab::System
+                    && self.hitboxes.sys_mem_mode_chip_rect.contains(pos)
+                {
+                    self.panel_focus[ActiveTab::System.index()] = 1;
+                    self.mem_net_mode = self.mem_net_mode.next();
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.primary);
+                    }
+                    self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+                    return;
+                }
+                if self.active_tab == ActiveTab::System
+                    && self.hitboxes.sys_mem_scale_chip_rect.contains(pos)
+                {
+                    self.panel_focus[ActiveTab::System.index()] = 1;
+                    self.mem_net_log_scale = !self.mem_net_log_scale;
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.accent);
+                    }
+                    self.set_toast(
+                        format!(
+                            "Net Scale -> {}",
+                            if self.mem_net_log_scale {
+                                "Symlog"
+                            } else {
+                                "Linear"
+                            }
+                        ),
+                        false,
+                    );
+                    return;
+                }
+                if self.active_tab == ActiveTab::System
+                    && self.hitboxes.sys_net_iface_chip_rect.contains(pos)
+                {
+                    self.panel_focus[ActiveTab::System.index()] = 1;
+                    self.cycle_net_iface();
+                    return;
+                }
+                if self.active_tab == ActiveTab::MediaNet {
+                    if self.hitboxes.audio_mode_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.cycle_audio_viz_mode();
+                        return;
+                    }
+                    if self.hitboxes.audio_sub_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.toggle_audio_viz_alt();
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_prev_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::Previous);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_play_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::PlayPause);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_next_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::Next);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_player_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::CyclePlayer);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_bar_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.mpris_seek_origin_secs = self.mpris.position_secs;
+                        self.drag_target = DragTarget::MprisSeekBar;
+                        self.apply_active_drag(pos);
+                        return;
+                    }
+                    if self.hitboxes.audio_sink_mute_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 0;
+                        self.toggle_sink_mute();
+                        return;
+                    }
+                    if self.hitboxes.audio_sink_bar_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 0;
+                        self.drag_target = DragTarget::AudioSinkFader;
+                        self.apply_active_drag(pos);
+                        return;
+                    }
+                    if self.hitboxes.audio_source_mute_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 1;
+                        self.toggle_source_mute();
+                        return;
+                    }
+                    if self.hitboxes.audio_source_bar_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 1;
+                        self.drag_target = DragTarget::AudioSourceFader;
+                        self.apply_active_drag(pos);
+                        return;
+                    }
+                    if self.hitboxes.audio_dev_toggle_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.toggle_audio_device_view();
+                        return;
+                    }
+                    if let Some(&(_, bar_rect, s_idx)) = self
+                        .hitboxes
+                        .audio_stream_rects
+                        .iter()
+                        .find(|(row_rect, _, _)| row_rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 2 + s_idx;
+                        if bar_rect.width >= 4 && bar_rect.contains(pos) {
+                            self.drag_target = DragTarget::AudioStreamFader { index: s_idx };
+                            self.apply_active_drag(pos);
+                        } else {
+                            self.toggle_stream_mute(s_idx);
+                        }
+                        return;
+                    }
+                    if let Some(&(_, item_idx)) = self
+                        .hitboxes
+                        .audio_device_rects
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        if self.audio_idx == item_idx {
+                            self.toggle_selected_audio_or_activate();
+                        } else {
+                            self.audio_idx = item_idx;
+                        }
+                        return;
+                    }
+                    if self.hitboxes.wifi_mode_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.wifi_scope_mode = self.wifi_scope_mode.next();
+                        if self.wifi_scope_mode != WifiScopeMode::NetScope {
+                            self.scrub_offset = None;
+                        }
+                        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                            self.effects.trigger_focus_glint(r, self.theme.primary);
+                        }
+                        self.set_toast(
+                            format!("Wi-Fi Scope -> {}", self.wifi_scope_mode.name()),
+                            false,
+                        );
+                        return;
+                    }
+                    if self.hitboxes.wifi_sub_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        match self.wifi_scope_mode {
+                            WifiScopeMode::RfSpectrum => {
+                                self.wifi_rf_band = self.wifi_rf_band.next();
+                                self.set_toast(
+                                    format!("RF Band -> {}", self.wifi_rf_band.short_label()),
+                                    false,
+                                );
+                            }
+                            WifiScopeMode::NetScope => {
+                                self.wifi_net_log_scale = !self.wifi_net_log_scale;
+                                self.set_toast(
+                                    format!(
+                                        "Net Scale -> {}",
+                                        if self.wifi_net_log_scale {
+                                            "Symlog"
+                                        } else {
+                                            "Linear"
+                                        }
+                                    ),
+                                    false,
+                                );
+                            }
+                            WifiScopeMode::SignalRadar => {
+                                self.trigger_wifi_rescan();
+                            }
+                        }
+                        return;
+                    }
+                    if self.hitboxes.wifi_filter_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.wifi_filter = self.wifi_filter.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Filter -> {}", self.wifi_filter.short_label()),
+                            false,
+                        );
+                        return;
+                    }
+                    if self.hitboxes.wifi_sort_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.wifi_sort = self.wifi_sort.next();
+                        let new_max = filtered_wifi_indices(
+                            &self.tools.wifi,
+                            self.wifi_filter,
+                            self.wifi_sort,
+                        )
+                        .len();
+                        self.wifi_idx = self.wifi_idx.min(new_max);
+                        self.set_toast(
+                            format!("Wi-Fi Sort -> {}", self.wifi_sort.short_label()),
+                            false,
+                        );
+                        return;
+                    }
+                    if self.hitboxes.wifi_scan_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        self.trigger_wifi_rescan();
+                        return;
+                    }
+                    if self.hitboxes.wifi_radio_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        if self.wifi_idx == 0 {
+                            let vis = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            );
+                            self.activate_selected_wifi(&vis);
+                        } else {
+                            self.wifi_idx = 0;
+                        }
+                        return;
+                    }
+                    if let Some(&(_, item_idx)) = self
+                        .hitboxes
+                        .wifi_row_rects
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                        if self.wifi_idx == item_idx {
+                            let vis = filtered_wifi_indices(
+                                &self.tools.wifi,
+                                self.wifi_filter,
+                                self.wifi_sort,
+                            );
+                            self.activate_selected_wifi(&vis);
+                        } else {
+                            self.wifi_idx = item_idx;
+                        }
+                        return;
+                    }
+                }
                 if self.active_tab == ActiveTab::Overview
                     && !self.overview_show_chassis
                     && self.hitboxes.fan_graph_rect.contains(pos)
@@ -3206,6 +4193,47 @@ impl App {
                         return;
                     }
                 }
+                if self.active_tab == ActiveTab::Toolbox {
+                    if self.hitboxes.storage_mode_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.cycle_storage_mode();
+                        return;
+                    }
+                    if self.hitboxes.storage_sub_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        if self.storage_mode == StorageScopeMode::CapacityMap {
+                            self.cycle_storage_sort();
+                        } else {
+                            self.toggle_storage_scale();
+                        }
+                        return;
+                    }
+                    if self.hitboxes.storage_dev_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.cycle_disk_device();
+                        return;
+                    }
+                    if self.hitboxes.storage_sort_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.cycle_storage_sort();
+                        return;
+                    }
+                    if self.hitboxes.storage_refresh_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.trigger_storage_refresh();
+                        return;
+                    }
+                    if let Some(&(_, vis_idx)) = self
+                        .hitboxes
+                        .storage_row_rects
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                        self.tb_scroll[1] = vis_idx;
+                        return;
+                    }
+                }
                 for (i, rect) in self.hitboxes.panel_rects.iter().enumerate() {
                     if rect.contains(pos) {
                         let tab_idx = self.active_tab.index();
@@ -3248,7 +4276,21 @@ impl App {
                     }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
-                    self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
+                    if self.audio_idx <= 1 + self.tools.audio.streams.len() {
+                        self.adjust_selected_audio_delta(5);
+                    } else {
+                        self.audio_idx = self.audio_idx.saturating_sub(1);
+                    }
+                }
+                ActiveTab::MediaNet if self.current_panel() == 1 => {
+                    self.wifi_idx = self.wifi_idx.saturating_sub(1);
+                }
+                ActiveTab::System if self.current_panel() == 1 => {
+                    if let Some(cur) = self.scrub_offset {
+                        self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
+                    } else {
+                        self.mem_net_mode = self.mem_net_mode.prev();
+                    }
                 }
                 ActiveTab::Processes => {
                     self.proc_tab.selected_idx = self.proc_tab.selected_idx.saturating_sub(3);
@@ -3277,7 +4319,28 @@ impl App {
                     }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
-                    self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
+                    if self.audio_idx <= 1 + self.tools.audio.streams.len() {
+                        self.adjust_selected_audio_delta(-5);
+                    } else {
+                        let max_idx = self.audio_max_idx();
+                        self.audio_idx = (self.audio_idx + 1).min(max_idx);
+                    }
+                }
+                ActiveTab::MediaNet if self.current_panel() == 1 => {
+                    let max_idx =
+                        filtered_wifi_indices(&self.tools.wifi, self.wifi_filter, self.wifi_sort)
+                            .len();
+                    self.wifi_idx = (self.wifi_idx + 1).min(max_idx);
+                }
+                ActiveTab::System if self.current_panel() == 1 => {
+                    if let Some(cur) = self.scrub_offset {
+                        let max_back = self.history.cpu.len().saturating_sub(1);
+                        if max_back > 0 {
+                            self.scrub_offset = Some((cur + 1).min(max_back));
+                        }
+                    } else {
+                        self.mem_net_mode = self.mem_net_mode.next();
+                    }
                 }
                 ActiveTab::Processes => {
                     let max_idx = self.proc_tab.cached_visible_rows().len().saturating_sub(1);
@@ -3411,11 +4474,7 @@ impl App {
                 }
             }
             "wifi_rescan" => {
-                if self.demo.is_some() {
-                    self.set_toast("Demo Wi-Fi scan complete", false);
-                } else {
-                    self.cli_tools.send(ToolIntent::WifiRescan);
-                }
+                self.trigger_wifi_rescan();
             }
             "wifi_toggle" => {
                 if self.demo.is_some() {
@@ -3424,6 +4483,24 @@ impl App {
                     let target = !self.tools.wifi.radio_enabled;
                     self.cli_tools.send(ToolIntent::WifiToggleRadio(target));
                 }
+            }
+            "wifi_mode_cycle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 1;
+                self.wifi_scope_mode = self.wifi_scope_mode.next();
+                if self.wifi_scope_mode != WifiScopeMode::NetScope {
+                    self.scrub_offset = None;
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                    self.effects.trigger_focus_glint(r, self.theme.primary);
+                }
+                self.set_toast(
+                    format!("Wi-Fi Scope -> {}", self.wifi_scope_mode.name()),
+                    false,
+                );
+            }
+            "wifi_disconnect" => {
+                self.disconnect_active_wifi();
             }
             "bt_toggle" => {
                 if self.demo.is_some() {
@@ -3713,6 +4790,79 @@ impl App {
             "which_key_open" => {
                 self.which_key_open = true;
             }
+            "mem_net_mode_cycle" => {
+                self.switch_tab(ActiveTab::System);
+                self.panel_focus[ActiveTab::System.index()] = 1;
+                self.mem_net_mode = self.mem_net_mode.next();
+                if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                    self.effects.trigger_focus_glint(r, self.theme.primary);
+                }
+                self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+            }
+            "mem_net_scale_toggle" => {
+                self.switch_tab(ActiveTab::System);
+                self.panel_focus[ActiveTab::System.index()] = 1;
+                self.mem_net_log_scale = !self.mem_net_log_scale;
+                if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                    self.effects.trigger_focus_glint(r, self.theme.accent);
+                }
+                self.set_toast(
+                    format!(
+                        "Net Scale -> {}",
+                        if self.mem_net_log_scale {
+                            "Symlog"
+                        } else {
+                            "Linear"
+                        }
+                    ),
+                    false,
+                );
+            }
+            "net_iface_cycle" => {
+                self.switch_tab(ActiveTab::System);
+                self.panel_focus[ActiveTab::System.index()] = 1;
+                self.cycle_net_iface();
+            }
+            "audio_viz_mode_cycle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.cycle_audio_viz_mode();
+            }
+            "audio_viz_style_toggle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.toggle_audio_viz_alt();
+            }
+            "audio_devices_toggle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.toggle_audio_device_view();
+            }
+            "audio_unity_gain" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.set_selected_audio_exact(100);
+            }
+            "storage_mode_cycle" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.cycle_storage_mode();
+            }
+            "storage_scale_toggle" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.toggle_storage_scale();
+            }
+            "storage_dev_cycle" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.cycle_disk_device();
+            }
+            "storage_refresh" => {
+                self.switch_tab(ActiveTab::Toolbox);
+                self.panel_focus[ActiveTab::Toolbox.index()] = 1;
+                self.trigger_storage_refresh();
+            }
             _ => {}
         }
     }
@@ -3731,6 +4881,36 @@ impl App {
         self.hitboxes.battery_blade_rect = Rect::ZERO;
         self.hitboxes.overview_mode_chip_rect = Rect::ZERO;
         self.hitboxes.hw_sensor_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.sys_mem_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.sys_mem_scale_chip_rect = Rect::ZERO;
+        self.hitboxes.sys_net_iface_chip_rect = Rect::ZERO;
+        self.hitboxes.audio_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.audio_sub_chip_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_prev_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_play_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_next_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_player_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_bar_rect = Rect::ZERO;
+        self.hitboxes.audio_sink_mute_rect = Rect::ZERO;
+        self.hitboxes.audio_sink_bar_rect = Rect::ZERO;
+        self.hitboxes.audio_source_mute_rect = Rect::ZERO;
+        self.hitboxes.audio_source_bar_rect = Rect::ZERO;
+        self.hitboxes.audio_dev_toggle_rect = Rect::ZERO;
+        self.hitboxes.audio_stream_rects.clear();
+        self.hitboxes.audio_device_rects.clear();
+        self.hitboxes.wifi_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_sub_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_filter_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_sort_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_scan_chip_rect = Rect::ZERO;
+        self.hitboxes.wifi_radio_rect = Rect::ZERO;
+        self.hitboxes.wifi_row_rects.clear();
+        self.hitboxes.storage_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_sub_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_dev_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_sort_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_refresh_chip_rect = Rect::ZERO;
+        self.hitboxes.storage_row_rects.clear();
         self.hitboxes.diag_fix_rect = Rect::ZERO;
         self.hitboxes.diag_dismiss_rect = Rect::ZERO;
 
@@ -3880,59 +5060,134 @@ impl App {
                 },
                 &mut self.hitboxes.hw_sensor_mode_chip_rect,
             ),
-            ActiveTab::MediaNet => render_media_net_view(
-                content_inner,
-                buf,
-                &MediaNetViewProps {
-                    tools: &self.tools,
-                    telemetry: &self.telemetry,
-                    history: &self.history,
-                    spectrum: &self.spectrum,
-                    mpris: &self.mpris,
-                    focused_panel: self.current_panel(),
-                    audio_idx: self.audio_idx,
-                    wifi_idx: self.wifi_idx,
-                    bt_idx: self.bt_idx,
-                    zoomed_panel: self.zoomed_panel,
-                    sink_vol_anim: self.springs.audio_sink_vol.value(),
-                    source_vol_anim: self.springs.audio_source_vol.value(),
-                    phase_secs: self.phase_secs,
-                    reduced_motion: self.reduced_motion,
-                    palette: &self.theme,
-                    icons: &icons,
-                },
-            ),
-            ActiveTab::System => render_system_view(
-                content_inner,
-                buf,
-                &SystemViewProps {
-                    hardware: &self.state,
-                    telemetry: &self.telemetry,
-                    history: &self.history,
-                    tools: &self.tools,
-                    focused_panel: self.current_panel(),
-                    action_idx: self.action_idx,
-                    cpu_anim: self.springs.cpu_pct.value(),
-                    mem_anim: self.springs.mem_pct.value(),
-                    temp_anim: self.springs.cpu_temp.value(),
-                    telemetry_pulse_age: self.telemetry_pulse_age,
-                    per_core_anim: &self.springs.per_core_pct,
-                    per_core_peaks: &self.springs.per_core_peaks,
-                    phase_secs: self.phase_secs,
-                    reduced_motion: self.reduced_motion,
-                    palette: &self.theme,
-                    icons: &icons,
-                    active_font: &self.fonts.active_family,
-                    active_font_size: self.fonts.active_size,
-                    glyph_mode: self.glyph_mode,
-                    header_style: self.header_style,
-                    density: self.density,
-                    ambient_mode,
-                    theme_name: self.active_theme_name(),
-                    zoomed_panel: self.zoomed_panel,
-                    scrub_offset: self.scrub_offset,
-                },
-            ),
+            ActiveTab::MediaNet => {
+                let mut mn_hits = MediaNetHitboxes::default();
+                let prompt_view = self
+                    .wifi_pass_prompt
+                    .as_ref()
+                    .map(|(ssid, pass)| (ssid.as_str(), pass.chars().count()));
+                let rects = render_media_net_view(
+                    content_inner,
+                    buf,
+                    &MediaNetViewProps {
+                        tools: &self.tools,
+                        telemetry: &self.telemetry,
+                        history: &self.history,
+                        spectrum: &self.spectrum,
+                        mpris: &self.mpris,
+                        focused_panel: self.current_panel(),
+                        audio_idx: self.audio_idx,
+                        wifi_idx: self.wifi_idx,
+                        bt_idx: self.bt_idx,
+                        zoomed_panel: self.zoomed_panel,
+                        sink_vol_anim: self.springs.audio_sink_vol.value(),
+                        source_vol_anim: self.springs.audio_source_vol.value(),
+                        audio_viz_mode: self.audio_viz_mode,
+                        audio_viz_alt: self.audio_viz_alt,
+                        audio_show_sources: self.audio_show_sources,
+                        audio_dragging_sink: self.drag_target == DragTarget::AudioSinkFader,
+                        audio_dragging_source: self.drag_target == DragTarget::AudioSourceFader,
+                        audio_dragging_stream: match self.drag_target {
+                            DragTarget::AudioStreamFader { index } => Some(index),
+                            _ => None,
+                        },
+                        mpris_dragging_seek: self.drag_target == DragTarget::MprisSeekBar,
+                        net_rx_anim: self.springs.net_rx_kbs.value(),
+                        net_tx_anim: self.springs.net_tx_kbs.value(),
+                        telemetry_pulse_age: self.telemetry_pulse_age,
+                        wifi_scan_age: self.wifi_scan_age,
+                        scrub_offset: self.scrub_offset,
+                        wifi_scope_mode: self.wifi_scope_mode,
+                        wifi_rf_band: self.wifi_rf_band,
+                        wifi_net_log_scale: self.wifi_net_log_scale,
+                        wifi_filter: self.wifi_filter,
+                        wifi_sort: self.wifi_sort,
+                        wifi_pass_prompt: prompt_view,
+                        net_session_rx_bytes: self.net_session_rx_bytes,
+                        net_session_tx_bytes: self.net_session_tx_bytes,
+                        phase_secs: self.phase_secs,
+                        reduced_motion: self.reduced_motion,
+                        glyph_mode: self.glyph_mode,
+                        palette: &self.theme,
+                        icons: &icons,
+                    },
+                    &mut mn_hits,
+                );
+                self.hitboxes.audio_mode_chip_rect = mn_hits.audio_mode_chip_rect;
+                self.hitboxes.audio_sub_chip_rect = mn_hits.audio_sub_chip_rect;
+                self.hitboxes.audio_mpris_prev_rect = mn_hits.audio_mpris_prev_rect;
+                self.hitboxes.audio_mpris_play_rect = mn_hits.audio_mpris_play_rect;
+                self.hitboxes.audio_mpris_next_rect = mn_hits.audio_mpris_next_rect;
+                self.hitboxes.audio_mpris_player_rect = mn_hits.audio_mpris_player_rect;
+                self.hitboxes.audio_mpris_bar_rect = mn_hits.audio_mpris_bar_rect;
+                self.hitboxes.audio_sink_mute_rect = mn_hits.audio_sink_mute_rect;
+                self.hitboxes.audio_sink_bar_rect = mn_hits.audio_sink_bar_rect;
+                self.hitboxes.audio_source_mute_rect = mn_hits.audio_source_mute_rect;
+                self.hitboxes.audio_source_bar_rect = mn_hits.audio_source_bar_rect;
+                self.hitboxes.audio_dev_toggle_rect = mn_hits.audio_dev_toggle_rect;
+                self.hitboxes.audio_stream_rects = mn_hits.audio_stream_rects;
+                self.hitboxes.audio_device_rects = mn_hits.audio_device_rects;
+                self.hitboxes.wifi_mode_chip_rect = mn_hits.wifi_mode_chip_rect;
+                self.hitboxes.wifi_sub_chip_rect = mn_hits.wifi_sub_chip_rect;
+                self.hitboxes.wifi_filter_chip_rect = mn_hits.wifi_filter_chip_rect;
+                self.hitboxes.wifi_sort_chip_rect = mn_hits.wifi_sort_chip_rect;
+                self.hitboxes.wifi_scan_chip_rect = mn_hits.wifi_scan_chip_rect;
+                self.hitboxes.wifi_radio_rect = mn_hits.wifi_radio_rect;
+                self.hitboxes.wifi_row_rects = mn_hits.wifi_row_rects;
+                rects
+            }
+            ActiveTab::System => {
+                let mut sys_hits = SystemPanelHitboxes::default();
+                let rects = render_system_view(
+                    content_inner,
+                    buf,
+                    &SystemViewProps {
+                        hardware: &self.state,
+                        telemetry: &self.telemetry,
+                        history: &self.history,
+                        tools: &self.tools,
+                        focused_panel: self.current_panel(),
+                        action_idx: self.action_idx,
+                        cpu_anim: self.springs.cpu_pct.value(),
+                        mem_anim: self.springs.mem_pct.value(),
+                        swap_anim: self.springs.swap_pct.value(),
+                        mem_cache_anim: self.springs.mem_cache_pct.value(),
+                        mem_peak_pct: self.springs.mem_peak_pct,
+                        temp_anim: self.springs.cpu_temp.value(),
+                        power_anim: self.springs.power_watts.value(),
+                        net_rx_anim: self.springs.net_rx_kbs.value(),
+                        net_tx_anim: self.springs.net_tx_kbs.value(),
+                        telemetry_pulse_age: self.telemetry_pulse_age,
+                        per_core_anim: &self.springs.per_core_pct,
+                        per_core_peaks: &self.springs.per_core_peaks,
+                        phase_secs: self.phase_secs,
+                        reduced_motion: self.reduced_motion,
+                        palette: &self.theme,
+                        icons: &icons,
+                        active_font: &self.fonts.active_family,
+                        active_font_size: self.fonts.active_size,
+                        glyph_mode: self.glyph_mode,
+                        header_style: self.header_style,
+                        density: self.density,
+                        ambient_mode,
+                        theme_name: self.active_theme_name(),
+                        zoomed_panel: self.zoomed_panel,
+                        scrub_offset: self.scrub_offset,
+                        mem_net_mode: self.mem_net_mode,
+                        mem_net_log_scale: self.mem_net_log_scale,
+                        net_iface_pinned: self.selected_net_iface.is_some(),
+                        net_session_rx_bytes: self.net_session_rx_bytes,
+                        net_session_tx_bytes: self.net_session_tx_bytes,
+                        net_session_peak_rx: self.net_session_peak_rx,
+                        net_session_peak_tx: self.net_session_peak_tx,
+                    },
+                    &mut sys_hits,
+                );
+                self.hitboxes.sys_mem_mode_chip_rect = sys_hits.mem_mode_chip_rect;
+                self.hitboxes.sys_mem_scale_chip_rect = sys_hits.mem_scale_chip_rect;
+                self.hitboxes.sys_net_iface_chip_rect = sys_hits.net_iface_chip_rect;
+                rects
+            }
             ActiveTab::Processes => {
                 let _ = self.proc_tab.cached_visible_rows();
                 let snap = self.proc_tab.active_snapshot();
@@ -3965,22 +5220,47 @@ impl App {
                 self.proc_tab.hitboxes = p_hits;
                 panels
             }
-            ActiveTab::Toolbox => render_toolbox_view(
-                content_inner,
-                buf,
-                &ToolboxViewProps {
-                    state: &self.toolbox,
-                    focused_panel: self.current_panel(),
-                    scroll: self.tb_scroll,
-                    zoomed_panel: self.zoomed_panel,
-                    updates_checking: self.tb_updates_checking,
-                    ping_running: self.tb_ping_running,
-                    phase_secs: self.phase_secs,
-                    reduced_motion: self.reduced_motion,
-                    palette: &self.theme,
-                    icons: &icons,
-                },
-            ),
+            ActiveTab::Toolbox => {
+                let mut tb_hits = ToolboxHitboxes::default();
+                let rects = render_toolbox_view(
+                    content_inner,
+                    buf,
+                    &ToolboxViewProps {
+                        state: &self.toolbox,
+                        telemetry: &self.telemetry,
+                        history: &self.history,
+                        focused_panel: self.current_panel(),
+                        scroll: self.tb_scroll,
+                        zoomed_panel: self.zoomed_panel,
+                        updates_checking: self.tb_updates_checking,
+                        ping_running: self.tb_ping_running,
+                        disk_read_anim: self.springs.disk_read_kbs.value(),
+                        disk_write_anim: self.springs.disk_write_kbs.value(),
+                        telemetry_pulse_age: self.telemetry_pulse_age,
+                        scrub_offset: self.scrub_offset,
+                        storage_mode: self.storage_mode,
+                        storage_log_scale: self.storage_log_scale,
+                        storage_sort: self.storage_sort,
+                        storage_session_read_bytes: self.storage_session_read_bytes,
+                        storage_session_write_bytes: self.storage_session_write_bytes,
+                        storage_peak_read_kbs: self.storage_peak_read_kbs,
+                        storage_peak_write_kbs: self.storage_peak_write_kbs,
+                        phase_secs: self.phase_secs,
+                        reduced_motion: self.reduced_motion,
+                        glyph_mode: self.glyph_mode,
+                        palette: &self.theme,
+                        icons: &icons,
+                    },
+                    &mut tb_hits,
+                );
+                self.hitboxes.storage_mode_chip_rect = tb_hits.storage_mode_chip_rect;
+                self.hitboxes.storage_sub_chip_rect = tb_hits.storage_sub_chip_rect;
+                self.hitboxes.storage_dev_chip_rect = tb_hits.storage_dev_chip_rect;
+                self.hitboxes.storage_sort_chip_rect = tb_hits.storage_sort_chip_rect;
+                self.hitboxes.storage_refresh_chip_rect = tb_hits.storage_refresh_chip_rect;
+                self.hitboxes.storage_row_rects = tb_hits.storage_row_rects;
+                rects
+            }
         };
 
         // 5. Render Status Bar
@@ -4353,10 +5633,210 @@ impl App {
                     self.mpris.position_secs = 0;
                     self.mpris.status = "Playing".into();
                 }
+                MprisCommand::SeekBySecs(delta) => {
+                    let cur = self.mpris.position_secs as i64;
+                    let max_s = self.mpris.length_secs as i64;
+                    self.mpris.position_secs = (cur + delta).clamp(0, max_s) as u64;
+                }
+                MprisCommand::CyclePlayer => {
+                    let players = DemoSim::demo_players();
+                    self.demo_player_idx = (self.demo_player_idx + 1) % players.len();
+                    let name = players[self.demo_player_idx];
+                    self.mpris.player_name = name.into();
+                    self.mpris.bus_name = format!("org.mpris.MediaPlayer2.{}", name);
+                    self.set_toast(format!("MPRIS Player -> {}", name), false);
+                }
             }
             return;
         }
         self.audio_fft.send_mpris(cmd);
+    }
+
+    fn audio_max_idx(&self) -> usize {
+        let streams_len = self.tools.audio.streams.len();
+        let devs_len = if self.audio_show_sources {
+            self.tools.audio.sources.len()
+        } else {
+            self.tools.audio.sinks.len()
+        };
+        1 + streams_len + devs_len
+    }
+
+    fn clamp_audio_idx(&mut self) {
+        self.audio_idx = self.audio_idx.min(self.audio_max_idx());
+    }
+
+    fn cycle_audio_viz_mode(&mut self) {
+        self.audio_viz_mode = self.audio_viz_mode.next();
+        if let Some(&r) = self.hitboxes.panel_rects.first() {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(
+            format!("Audio Scope -> {}", self.audio_viz_mode.name()),
+            false,
+        );
+    }
+
+    fn toggle_audio_viz_alt(&mut self) {
+        self.audio_viz_alt = !self.audio_viz_alt;
+        self.set_toast(
+            format!(
+                "Audio Style -> {}",
+                self.audio_viz_mode.sub_label(self.audio_viz_alt)
+            ),
+            false,
+        );
+    }
+
+    fn toggle_audio_device_view(&mut self) {
+        self.audio_show_sources = !self.audio_show_sources;
+        self.clamp_audio_idx();
+        self.set_toast(
+            if self.audio_show_sources {
+                "Audio Devices -> Input Mics"
+            } else {
+                "Audio Devices -> Output Sinks"
+            },
+            false,
+        );
+    }
+
+    fn adjust_selected_audio_delta(&mut self, delta: i8) {
+        if self.demo.is_some() {
+            if self.audio_idx == 0 {
+                let next = (self.tools.audio.sink_volume as i16 + delta as i16).clamp(0, 150) as u8;
+                self.tools.audio.sink_volume = next;
+                self.sync_springs();
+            } else if self.audio_idx == 1 {
+                let next =
+                    (self.tools.audio.source_volume as i16 + delta as i16).clamp(0, 100) as u8;
+                self.tools.audio.source_volume = next;
+                self.sync_springs();
+            } else if let Some(s) = self.tools.audio.streams.get_mut(self.audio_idx - 2) {
+                s.volume = (s.volume as i16 + delta as i16).clamp(0, 150) as u8;
+            }
+        } else if self.audio_idx == 0 {
+            self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(delta));
+        } else if self.audio_idx == 1 {
+            self.cli_tools
+                .send(ToolIntent::AudioSourceVolumeDelta(delta));
+        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
+            self.cli_tools
+                .send(ToolIntent::AudioStreamVolumeDelta { id: s.id, delta });
+        }
+    }
+
+    fn set_selected_audio_exact(&mut self, volume: u8) {
+        let sink_vol = volume.min(150);
+        let src_vol = volume.min(100);
+        if self.demo.is_some() {
+            if self.audio_idx == 0 {
+                self.tools.audio.sink_volume = sink_vol;
+                self.sync_springs();
+            } else if self.audio_idx == 1 {
+                self.tools.audio.source_volume = src_vol;
+                self.sync_springs();
+            } else if let Some(s) = self.tools.audio.streams.get_mut(self.audio_idx - 2) {
+                s.volume = sink_vol;
+            }
+        } else if self.audio_idx == 0 {
+            self.cli_tools
+                .send(ToolIntent::AudioSinkSetVolume(sink_vol));
+        } else if self.audio_idx == 1 {
+            self.cli_tools
+                .send(ToolIntent::AudioSourceSetVolume(src_vol));
+        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
+            self.cli_tools.send(ToolIntent::AudioStreamSetVolume {
+                id: s.id,
+                volume: sink_vol,
+            });
+        }
+        self.set_toast(
+            format!(
+                "Gain -> {}%{}",
+                if self.audio_idx == 1 {
+                    src_vol
+                } else {
+                    sink_vol
+                },
+                if volume == 100 { " (Unity 0.0dB)" } else { "" }
+            ),
+            false,
+        );
+    }
+
+    fn toggle_sink_mute(&mut self) {
+        if self.demo.is_some() {
+            self.tools.audio.sink_muted = !self.tools.audio.sink_muted;
+        } else {
+            self.cli_tools.send(ToolIntent::AudioSinkToggleMute);
+        }
+    }
+
+    fn toggle_source_mute(&mut self) {
+        if self.demo.is_some() {
+            self.tools.audio.source_muted = !self.tools.audio.source_muted;
+        } else {
+            self.cli_tools.send(ToolIntent::AudioSourceToggleMute);
+        }
+    }
+
+    fn toggle_stream_mute(&mut self, stream_idx: usize) {
+        if self.demo.is_some() {
+            if let Some(s) = self.tools.audio.streams.get_mut(stream_idx) {
+                s.muted = !s.muted;
+            }
+        } else if let Some(s) = self.tools.audio.streams.get(stream_idx) {
+            self.cli_tools.send(ToolIntent::AudioStreamToggleMute(s.id));
+        }
+    }
+
+    fn toggle_selected_audio_or_activate(&mut self) {
+        let streams_len = self.tools.audio.streams.len();
+        if self.audio_idx == 0 {
+            self.toggle_sink_mute();
+        } else if self.audio_idx == 1 {
+            self.toggle_source_mute();
+        } else if self.audio_idx < 2 + streams_len {
+            self.toggle_stream_mute(self.audio_idx - 2);
+        } else {
+            let dev_idx = self.audio_idx - 2 - streams_len;
+            if self.audio_show_sources {
+                if self.demo.is_some() {
+                    if dev_idx < self.tools.audio.sources.len() {
+                        for (i, s) in self.tools.audio.sources.iter_mut().enumerate() {
+                            s.is_default = i == dev_idx;
+                            if s.is_default {
+                                self.tools.audio.source_name = s.name.clone();
+                            }
+                        }
+                        self.set_toast(
+                            format!("Demo Mic -> {}", self.tools.audio.source_name),
+                            false,
+                        );
+                    }
+                } else if let Some(src) = self.tools.audio.sources.get(dev_idx) {
+                    self.cli_tools
+                        .send(ToolIntent::AudioSetDefaultSource(src.id));
+                }
+            } else if self.demo.is_some() {
+                if dev_idx < self.tools.audio.sinks.len() {
+                    for (i, s) in self.tools.audio.sinks.iter_mut().enumerate() {
+                        s.is_default = i == dev_idx;
+                        if s.is_default {
+                            self.tools.audio.sink_name = s.name.clone();
+                        }
+                    }
+                    self.set_toast(
+                        format!("Demo Sink -> {}", self.tools.audio.sink_name),
+                        false,
+                    );
+                }
+            } else if let Some(sink) = self.tools.audio.sinks.get(dev_idx) {
+                self.cli_tools
+                    .send(ToolIntent::AudioSetDefaultSink(sink.id));
+            }
+        }
     }
 
     fn start_fan_curve_drag(&mut self, pos: ratatui::layout::Position) {
@@ -4419,6 +5899,37 @@ impl App {
                 self.state.charge_limit = limit;
                 self.springs.battery_limit.set_target(limit as f32);
             }
+            DragTarget::AudioSinkFader => {
+                let vol = map_pos_to_audio_volume(self.hitboxes.audio_sink_bar_rect, pos.x, 150);
+                self.tools.audio.sink_volume = vol;
+                self.springs.audio_sink_vol.snap(vol as f32);
+            }
+            DragTarget::AudioSourceFader => {
+                let vol = map_pos_to_audio_volume(self.hitboxes.audio_source_bar_rect, pos.x, 100);
+                self.tools.audio.source_volume = vol;
+                self.springs.audio_source_vol.snap(vol as f32);
+            }
+            DragTarget::AudioStreamFader { index } => {
+                if let Some(&(_, bar_rect, _)) = self
+                    .hitboxes
+                    .audio_stream_rects
+                    .iter()
+                    .find(|(_, _, idx)| *idx == index)
+                {
+                    let vol = map_pos_to_audio_volume(bar_rect, pos.x, 150);
+                    if let Some(stream) = self.tools.audio.streams.get_mut(index) {
+                        stream.volume = vol;
+                    }
+                }
+            }
+            DragTarget::MprisSeekBar => {
+                let target_secs = map_pos_to_mpris_secs(
+                    self.hitboxes.audio_mpris_bar_rect,
+                    pos.x,
+                    self.mpris.length_secs,
+                );
+                self.mpris.position_secs = target_secs;
+            }
         }
     }
 
@@ -4450,6 +5961,40 @@ impl App {
                 }
                 if let Some(&r) = self.hitboxes.panel_rects.get(1) {
                     self.effects.trigger_action_pulse(r, self.theme.success);
+                }
+            }
+            DragTarget::AudioSinkFader => {
+                let vol = self.tools.audio.sink_volume;
+                if self.demo.is_none() {
+                    self.cli_tools.send(ToolIntent::AudioSinkSetVolume(vol));
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.first() {
+                    self.effects.trigger_action_pulse(r, self.theme.primary);
+                }
+            }
+            DragTarget::AudioSourceFader => {
+                let vol = self.tools.audio.source_volume;
+                if self.demo.is_none() {
+                    self.cli_tools.send(ToolIntent::AudioSourceSetVolume(vol));
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.first() {
+                    self.effects.trigger_action_pulse(r, self.theme.success);
+                }
+            }
+            DragTarget::AudioStreamFader { index } => {
+                if let Some(stream) = self.tools.audio.streams.get(index) {
+                    let id = stream.id;
+                    let volume = stream.volume;
+                    if self.demo.is_none() {
+                        self.cli_tools
+                            .send(ToolIntent::AudioStreamSetVolume { id, volume });
+                    }
+                }
+            }
+            DragTarget::MprisSeekBar => {
+                let delta = self.mpris.position_secs as i64 - self.mpris_seek_origin_secs as i64;
+                if self.demo.is_none() && delta != 0 {
+                    self.audio_fft.send_mpris(MprisCommand::SeekBySecs(delta));
                 }
             }
         }

@@ -5,7 +5,8 @@ use ratatui::{backend::TestBackend, Terminal};
 
 use crate::app::{update_fan_point_monotonic, App, DragTarget, EditMode};
 use crate::audio_fft::{
-    compute_fft_bands, pcm_s16le_to_f32, SpectrumState, FFT_SIZE, SPECTRUM_BANDS,
+    compute_fft_bands, extract_triggered_waveform, pcm_s16le_to_f32, SpectrumState, FFT_SIZE,
+    SPECTRUM_BANDS, WATERFALL_HISTORY, WAVEFORM_SAMPLES,
 };
 use crate::cli::{
     format_status_json, format_status_plain, format_status_tmux, format_status_waybar,
@@ -14,9 +15,11 @@ use crate::cli::{
 };
 use crate::cli_tools::{
     parse_bluetoothctl_devices, parse_bluetoothctl_show, parse_lsof_gpu_users, parse_nmcli_active,
-    parse_nmcli_wifi_list, parse_nvidia_smi_apps, parse_nvidia_smi_query, parse_pactl_sink_inputs,
-    parse_rfkill_list, parse_supergfx_modes, parse_tuned_list, parse_upower_info,
-    parse_wpctl_sinks, parse_wpctl_volume, AudioSink, AudioStream, ToolAvailability,
+    parse_nmcli_dev_ip, parse_nmcli_saved_wifi, parse_nmcli_wifi_aps, parse_nmcli_wifi_list,
+    parse_nvidia_smi_apps, parse_nvidia_smi_query, parse_pactl_sink_inputs, parse_rfkill_list,
+    parse_supergfx_modes, parse_tuned_list, parse_upower_info, parse_wpctl_sinks,
+    parse_wpctl_sources, parse_wpctl_volume, split_nmcli_terse_fields, AudioSink, AudioSource,
+    AudioStream, ToolAvailability, WifiBand, WifiNetwork, WifiState,
 };
 use crate::config::{parse_config, serialize_config, HachiConfig};
 use crate::daemon::{
@@ -41,25 +44,44 @@ use crate::processes::{
     ProcessSummary, ProcessViewOptions,
 };
 use crate::telemetry::{
-    parse_proc_meminfo, parse_proc_net_dev, parse_proc_stat, BatteryTelemetry, TelemetryHistory,
-    TelemetrySnapshot,
+    is_whole_physical_disk, mount_source_to_block_dev, parse_active_scheduler,
+    parse_all_proc_net_dev, parse_proc_diskstats, parse_proc_meminfo, parse_proc_meminfo_detailed,
+    parse_proc_net_dev, parse_proc_pressure, parse_proc_stat, BatteryTelemetry, DiskIoTelemetry,
+    MemoryDetail, PowerSource, TelemetryHistory, TelemetrySnapshot,
 };
 use crate::toolbox::{
     fetch_disks, fetch_health, fetch_net, fetch_sysinfo, parse_apt_upgradable, parse_checkupdates,
     parse_df, parse_dnf_check_update, parse_failed_units, parse_fastfetch_logo,
     parse_fastfetch_pipe, parse_flatpak_updates, parse_ip_br_addr, parse_ip_route_default,
-    parse_journal, parse_ping, parse_ss_listen, ListenSocket,
+    parse_journal, parse_ping, parse_ss_listen, DiskUsage, ListenSocket,
 };
 use crate::ui::animation::{
-    format_rate_kbs, format_uptime, lerp_rgb, rotor_glyph, truncate_chars, SpringValue,
+    format_bytes_compact, format_rate_compact, format_rate_kbs, format_uptime, lerp_rgb,
+    rotor_glyph, truncate_chars, SpringValue,
+};
+use crate::ui::audio_viz::{
+    format_db_compact, infer_audio_device_glyph, map_pos_to_audio_volume, map_pos_to_mpris_secs,
+    track_waveform_envelope, volume_pct_to_db,
 };
 use crate::ui::chassis::{ChassisBlueprint, ChassisNode};
 use crate::ui::font_modal::{filter_font_entries, FontFilterTab};
+use crate::ui::mem_net_graph::{
+    invert_rate_norm, map_rate_norm, nice_power_ceiling, nice_rate_ceiling, MemNetGraphMode,
+};
+use crate::ui::storage_graph::{
+    format_iops_compact, nice_disk_rate_ceiling, nice_iops_ceiling, sorted_disk_indices,
+};
 use crate::ui::telemetry_graph::{compute_ema, MonotoneSpline};
 use crate::ui::theme::{parse_theme_toml, ThemePalette, ThemePreset};
 use crate::ui::views_processes::ProcessModal;
 use crate::ui::widgets::{filter_commands, ActiveTab};
-use crate::ui::{AmbientMode, GlyphMode, HeaderLogoStyle, IconSet, UiDensity};
+use crate::ui::wifi_graph::{
+    ap_azimuth_rad, filtered_wifi_indices, rf_channel_envelope, signal_to_dbm,
+};
+use crate::ui::{
+    AmbientMode, AudioVizMode, GlyphMode, HeaderLogoStyle, IconSet, StorageScopeMode,
+    StorageSortMode, UiDensity, WifiFilterMode, WifiRfBandView, WifiScopeMode, WifiSortMode,
+};
 
 #[test]
 fn test_power_profile_cycle() {
@@ -2571,4 +2593,1769 @@ fn test_telemetry_scope_spline_ema_and_render_modes() {
         buf[(cpu_swatch_x, bottom_y)].fg,
         buf[(temp_swatch_x, bottom_y)].fg
     );
+}
+
+#[test]
+fn test_meminfo_detailed_psi_and_all_net_parsers() {
+    let meminfo = "\
+MemTotal:       16384000 kB
+MemFree:         1024000 kB
+MemAvailable:    9216000 kB
+Buffers:          262144 kB
+Cached:          7168000 kB
+SwapCached:        16384 kB
+Active:          4096000 kB
+Shmem:            524288 kB
+Dirty:             32768 kB
+SReclaimable:    1048576 kB
+SwapTotal:       8388608 kB
+SwapFree:        6291456 kB
+";
+    let d = parse_proc_meminfo_detailed(meminfo);
+    assert_eq!(d.total_mb, 16000);
+    assert_eq!(d.available_mb, 9000);
+    assert_eq!(d.used_mb, 7000);
+    assert_eq!(d.free_mb, 1000);
+    assert_eq!(d.buffers_mb, 256);
+    assert_eq!(d.cached_mb, 7000);
+    assert_eq!(d.sreclaimable_mb, 1024);
+    assert_eq!(d.shmem_mb, 512);
+    assert_eq!(d.dirty_mb, 32);
+    assert_eq!(d.active_mb, 4000);
+    assert_eq!(d.swap_total_mb, 8192);
+    assert_eq!(d.swap_used_mb, 2048);
+    assert_eq!(d.swap_cached_mb, 16);
+    assert_eq!(d.cache_reclaimable_mb(), 8000);
+    assert!((d.cache_reclaimable_pct() - 50.0).abs() < 0.01);
+    assert!(d.used_mb + d.cache_reclaimable_mb() + d.free_mb <= d.total_mb);
+
+    // Fallback when MemAvailable is absent
+    let fallback_mem = "MemTotal: 4096000 kB\nMemFree: 1024000 kB\n";
+    let df = parse_proc_meminfo_detailed(fallback_mem);
+    assert_eq!(df.available_mb, 1000);
+    assert_eq!(df.used_mb, 3000);
+    assert_eq!(df.cache_reclaimable_mb(), 0);
+    assert_eq!(parse_proc_meminfo_detailed(""), MemoryDetail::default());
+
+    let psi = "\
+some avg10=0.07 avg60=0.04 avg300=0.00 total=11173393
+full avg10=0.03 avg60=0.02 avg300=0.00 total=10649740
+";
+    assert_eq!(parse_proc_pressure(psi), (Some(0.07), Some(0.03)));
+    assert_eq!(parse_proc_pressure("invalid\n"), (None, None));
+
+    let netdev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999 1000 0 0 0 0 0 0 99999999 1000 0 0 0 0 0 0
+docker0: 50000000 4000 1 2 0 0 0 0 40000000 3000 0 1 0 0 0 0
+  wlo1: 12000000 10000 2 5 0 0 0 0 3000000 4000 1 3 0 0 0 0
+enp3s0: 25000000 20000 0 0 0 0 0 0 8000000 6000 0 0 0 0 0 0
+";
+    let ifaces = parse_all_proc_net_dev(netdev);
+    assert_eq!(ifaces.len(), 3);
+    assert_eq!(ifaces[0].iface, "enp3s0");
+    assert_eq!(ifaces[1].iface, "wlo1");
+    assert_eq!(ifaces[1].rx_packets, 10000);
+    assert_eq!(ifaces[1].rx_errs, 2);
+    assert_eq!(ifaces[1].rx_drop, 5);
+    assert_eq!(ifaces[1].tx_packets, 4000);
+    assert_eq!(ifaces[1].tx_errs, 1);
+    assert_eq!(ifaces[1].tx_drop, 3);
+    assert_eq!(ifaces[2].iface, "docker0");
+}
+
+#[test]
+fn test_mem_net_scaling_math_compact_formatters_and_spline_bounds() {
+    assert_eq!(nice_rate_ceiling(0.0), 4.0);
+    assert_eq!(nice_rate_ceiling(f32::NAN), 4.0);
+    assert_eq!(nice_rate_ceiling(1.0), 4.0);
+    assert_eq!(nice_rate_ceiling(1000.0), 2048.0);
+    assert_eq!(nice_rate_ceiling(1840.0), 5120.0);
+
+    assert_eq!(nice_power_ceiling(0.0), 15.0);
+    assert_eq!(nice_power_ceiling(f32::INFINITY), 15.0);
+    assert_eq!(nice_power_ceiling(12.0), 15.0);
+    assert_eq!(nice_power_ceiling(18.4), 25.0);
+    assert_eq!(nice_power_ceiling(45.0), 65.0);
+
+    for log_scale in [true, false] {
+        for ceil in [64.0f32, 2048.0, 102400.0] {
+            assert_eq!(map_rate_norm(0.0, ceil, log_scale), 0.0);
+            assert!((map_rate_norm(ceil, ceil, log_scale) - 1.0).abs() < 1e-5);
+            let mut prev = -1.0f32;
+            for &v in &[0.5f32, 2.5, 16.0, 48.0, 512.0, 4096.0] {
+                if v <= ceil {
+                    let norm = map_rate_norm(v, ceil, log_scale);
+                    assert!(norm >= prev && norm <= 1.0);
+                    prev = norm;
+                    let back = invert_rate_norm(norm, ceil, log_scale);
+                    assert!(
+                        (back - v).abs() < 0.05,
+                        "round-trip mismatch log={log_scale} ceil={ceil} v={v} back={back}"
+                    );
+                }
+            }
+        }
+    }
+
+    for (kbs, expected) in [
+        (0.0, "0K"),
+        (0.8, "0.8K"),
+        (24.0, "24K"),
+        (1843.2, "1.8M"),
+        (122_880.0, "120M"),
+        (1_258_291.2, "1.2G"),
+    ] {
+        let s = format_rate_compact(kbs);
+        assert_eq!(s, expected);
+        assert!(s.chars().count() <= 5);
+    }
+
+    assert_eq!(format_bytes_compact(0), "0B");
+    assert_eq!(format_bytes_compact(512), "512B");
+    assert_eq!(format_bytes_compact(42 * 1024), "42K");
+    assert_eq!(format_bytes_compact(14_890_000), "14.2M");
+    assert_eq!(format_bytes_compact(1_932_735_283), "1.8G");
+
+    let neg_spline = MonotoneSpline::with_bounds(&[-5.0, 12.0, 2.5], -10.0, 20.0);
+    assert!((neg_spline.eval(0.0) - (-5.0)).abs() < 1e-4);
+    assert!((neg_spline.eval(1.0) - 12.0).abs() < 1e-4);
+    assert!((neg_spline.eval(2.0) - 2.5).abs() < 1e-4);
+    for step in 0..=20 {
+        let v = neg_spline.eval(step as f32 * 0.1);
+        assert!((-10.0..=20.0).contains(&v));
+    }
+}
+
+#[test]
+fn test_mem_net_panel_render_matrix_ac_guard_and_animation() {
+    let make_history = |count: usize, power_val: f32| -> TelemetryHistory {
+        let mut h = TelemetryHistory::new();
+        for i in 0..count {
+            let t = i as f32 * 0.25;
+            let mem = (36.0 + (t * 0.4).sin() * 6.0).clamp(10.0, 92.0);
+            let swap = (18.0 + (t * 0.25).cos() * 4.0).clamp(0.0, 80.0);
+            let rx = (400.0 + (t * 1.1).sin().abs() * 2400.0).max(10.0);
+            let tx = (60.0 + (t * 0.9).cos().abs() * 480.0).max(4.0);
+            let snap = TelemetrySnapshot {
+                cpu_usage_pct: 32.0,
+                mem_pct: mem,
+                swap_pct: swap,
+                cpu_temp_c: Some(55.0),
+                net_rx_kbs: rx,
+                net_tx_kbs: tx,
+                battery: BatteryTelemetry {
+                    power_watts: power_val,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            h.push_snapshot(&snap);
+        }
+        h
+    };
+
+    // 1. Verify AC Guard bug-fix: status="Not charging" & power=0 must show "Guard", never "Charging"
+    let mut app = App::new_detached();
+    app.active_tab = ActiveTab::System;
+    app.panel_focus[ActiveTab::System.index()] = 1;
+    app.telemetry.mem_used_mb = 6144;
+    app.telemetry.mem_total_mb = 16384;
+    app.telemetry.mem_pct = 37.5;
+    app.telemetry.mem_detail = MemoryDetail {
+        used_mb: 6144,
+        total_mb: 16384,
+        available_mb: 10240,
+        free_mb: 1024,
+        cached_mb: 8500,
+        sreclaimable_mb: 716,
+        buffers_mb: 128,
+        shmem_mb: 480,
+        dirty_mb: 16,
+        swap_used_mb: 2662,
+        swap_total_mb: 8192,
+        psi_some_avg10: Some(0.07),
+        psi_full_avg10: Some(0.03),
+        ..Default::default()
+    };
+    app.telemetry.swap_used_mb = 2662;
+    app.telemetry.swap_total_mb = 8192;
+    app.telemetry.swap_pct = 32.5;
+    app.telemetry.battery = BatteryTelemetry {
+        present: true,
+        capacity_pct: 79,
+        status: "Not charging".into(),
+        ac_online: true,
+        power_watts: 0.0,
+        voltage_v: 12.2,
+        energy_wh: 38.2,
+        energy_full_wh: 48.1,
+        energy_design_wh: 56.0,
+        health_pct: 85.9,
+        cycle_count: Some(64),
+        charge_limit_sysfs: Some(80),
+    };
+    app.telemetry.power_source = PowerSource::AcBypass;
+    app.telemetry.net_iface = "wlo1".into();
+    app.telemetry.net_ifaces = vec!["wlo1".into(), "enp3s0".into()];
+    app.history = make_history(45, 0.0);
+    app.springs.mem_pct.snap(37.5);
+    app.springs.swap_pct.snap(32.5);
+    app.springs.mem_cache_pct.snap(56.25);
+
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let mut p1_text = String::new();
+        for y in p1.y..p1.bottom() {
+            for x in p1.x..p1.right() {
+                p1_text.push_str(buf[(x, y)].symbol());
+            }
+            p1_text.push('\n');
+        }
+        assert!(
+            p1_text.contains("Guard"),
+            "Expected AC Guard label in Panel 2, got:\n{p1_text}"
+        );
+        assert!(
+            !p1_text.contains("Charging"),
+            "Did not expect false Charging status in AC Guard mode:\n{p1_text}"
+        );
+    }
+
+    // Check Discharging and Charging labels render accurately
+    app.telemetry.battery.ac_online = false;
+    app.telemetry.battery.status = "Discharging".into();
+    app.telemetry.battery.power_watts = 16.5;
+    app.telemetry.power_source = PowerSource::BatteryDischarge;
+    app.springs.power_watts.snap(16.5);
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let text: String = (p1.y..p1.bottom())
+            .flat_map(|y| (p1.x..p1.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(text.contains("-16.5W"), "Expected discharge wattage");
+    }
+
+    app.telemetry.battery.ac_online = true;
+    app.telemetry.battery.status = "Charging".into();
+    app.telemetry.battery.power_watts = 22.0;
+    app.telemetry.power_source = PowerSource::BatteryCharge;
+    app.springs.power_watts.snap(22.0);
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let text: String = (p1.y..p1.bottom())
+            .flat_map(|y| (p1.x..p1.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(text.contains("+22.0W"), "Expected charging wattage");
+    }
+
+    // 2. Full render matrix across modes, scales, sizes, themes, and scrub/zoom states
+    for count in [15usize, 90usize] {
+        app.history = make_history(count, 18.4);
+        for mode in [
+            MemNetGraphMode::NetMirror,
+            MemNetGraphMode::PowerRam,
+            MemNetGraphMode::TriSync,
+        ] {
+            app.mem_net_mode = mode;
+            for log_scale in [true, false] {
+                app.mem_net_log_scale = log_scale;
+                for (w, h) in [(140, 42), (82, 24), (40, 12)] {
+                    app.resize(w, h);
+                    for (preset, transparent, no_color, reduced, glyph) in [
+                        (ThemePreset::Ronin, false, false, false, GlyphMode::Nerd),
+                        (
+                            ThemePreset::NativeAnsi,
+                            true,
+                            false,
+                            false,
+                            GlyphMode::Unicode,
+                        ),
+                        (ThemePreset::Ronin, true, false, false, GlyphMode::Ascii),
+                        (ThemePreset::Ronin, false, true, true, GlyphMode::Ascii),
+                    ] {
+                        app.theme = if no_color {
+                            ThemePalette::from_preset(preset).into_monochrome()
+                        } else {
+                            ThemePalette::from_preset(preset).with_transparent(transparent)
+                        };
+                        app.transparent = transparent;
+                        app.no_color = no_color;
+                        app.reduced_motion = reduced;
+                        app.glyph_mode = glyph;
+
+                        let backend = TestBackend::new(w, h);
+                        let mut terminal = Terminal::new(backend).unwrap();
+                        app.zoomed_panel = None;
+                        app.scrub_offset = None;
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = Some(1);
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = None;
+                        app.scrub_offset = Some(4);
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Live animation evolution on Panel 2 + reduced_motion freezes animation
+    let mut anim_app = App::new_detached();
+    if let Some(ref mut amb) = anim_app.ambient {
+        amb.set_mode(AmbientMode::Off);
+    }
+    anim_app.effects.clear();
+    anim_app.theme = ThemePalette::from_preset(ThemePreset::Ronin);
+    anim_app.history = make_history(50, 21.0);
+    anim_app.telemetry.mem_pct = 48.0;
+    anim_app.telemetry.swap_pct = 15.0;
+    anim_app.telemetry.net_rx_kbs = 1800.0;
+    anim_app.telemetry.net_tx_kbs = 320.0;
+    anim_app.telemetry.battery.power_watts = 21.0;
+    anim_app.springs.mem_pct.snap(48.0);
+    anim_app.springs.swap_pct.snap(15.0);
+    anim_app.springs.net_rx_kbs.snap(1800.0);
+    anim_app.springs.net_tx_kbs.snap(320.0);
+    anim_app.springs.power_watts.snap(21.0);
+    anim_app.active_tab = ActiveTab::System;
+    anim_app.panel_focus[ActiveTab::System.index()] = 1;
+    anim_app.mem_net_mode = MemNetGraphMode::TriSync;
+
+    {
+        let backend = TestBackend::new(120, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| anim_app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        anim_app.effects.clear();
+    }
+
+    let capture_p1 = |a: &mut App, phase: f32| {
+        a.phase_secs = phase;
+        let backend = TestBackend::new(120, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| a.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = a.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let mut cells = Vec::new();
+        for y in p1.y..p1.bottom() {
+            for x in p1.x..p1.right() {
+                let c = &buf[(x, y)];
+                cells.push((c.symbol().to_string(), c.fg, c.bg));
+            }
+        }
+        cells
+    };
+
+    let f_a = capture_p1(&mut anim_app, 0.25);
+    let f_b = capture_p1(&mut anim_app, 1.35);
+    assert_ne!(f_a, f_b, "Expected Panel 2 animations to evolve over time");
+
+    anim_app.reduced_motion = true;
+    assert_eq!(anim_app.pacing_mode().0, "IDLE");
+    let r_a = capture_p1(&mut anim_app, 0.25);
+    let r_b = capture_p1(&mut anim_app, 1.35);
+    assert_eq!(
+        r_a, r_b,
+        "Expected reduced_motion to keep Panel 2 frames deterministic"
+    );
+}
+
+#[test]
+fn test_mem_net_panel_keys_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::System;
+    app.panel_focus[ActiveTab::System.index()] = 1;
+
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::NetMirror);
+    assert!(app.mem_net_log_scale);
+
+    let send_key = |a: &mut App, code: KeyCode| {
+        a.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::PowerRam);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::TriSync);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::NetMirror);
+
+    send_key(&mut app, KeyCode::Char('g'));
+    assert!(!app.mem_net_log_scale);
+
+    send_key(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.selected_net_iface.as_deref(), Some("wlo1"));
+    send_key(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.selected_net_iface.as_deref(), Some("enp3s0"));
+    assert_eq!(app.telemetry.net_iface, "enp3s0");
+    send_key(&mut app, KeyCode::Char('i'));
+    assert!(app.selected_net_iface.is_none());
+
+    app.net_session_rx_bytes = 50_000;
+    app.net_session_peak_rx = 900.0;
+    send_key(&mut app, KeyCode::Char('c'));
+    assert_eq!(app.net_session_rx_bytes, 0);
+    assert_eq!(app.net_session_peak_rx, 0.0);
+
+    send_key(&mut app, KeyCode::Left);
+    assert_eq!(app.scrub_offset, Some(1));
+    send_key(&mut app, KeyCode::Left);
+    assert_eq!(app.scrub_offset, Some(2));
+    send_key(&mut app, KeyCode::Right);
+    assert_eq!(app.scrub_offset, Some(1));
+    send_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.scrub_offset, None);
+
+    // Render to populate mouse hitboxes and verify click interaction
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_rect = app.hitboxes.sys_mem_mode_chip_rect;
+    let scale_rect = app.hitboxes.sys_mem_scale_chip_rect;
+    let iface_rect = app.hitboxes.sys_net_iface_chip_rect;
+    assert!(mode_rect.width >= 5 && scale_rect.width >= 5 && iface_rect.width >= 6);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_rect.x,
+        row: mode_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::PowerRam);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: scale_rect.x,
+        row: scale_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.mem_net_log_scale);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: iface_rect.x,
+        row: iface_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.selected_net_iface.as_deref(), Some("wlo1"));
+}
+
+#[test]
+fn test_nmcli_extended_parsers_and_terse_unescaping() {
+    let fields = split_nmcli_terse_fields(
+        r" *:My\:Wifi:72:WPA2:6:2437 MHz:270 Mbit/s:6C\:5A\:B0\:46\:28\:70",
+    );
+    assert_eq!(fields.len(), 8);
+    assert_eq!(fields[1], "My:Wifi");
+    assert_eq!(fields[7], "6C:5A:B0:46:28:70");
+
+    let list_ext = "\
+ :xero-2.4:72:WPA1 WPA2:2:2417 MHz:270 Mbit/s:6C\\:5A\\:B0\\:46\\:28\\:70
+*:xero-5:50:WPA1 WPA2:149:5745 MHz:1170 Mbit/s:6C\\:5A\\:B0\\:46\\:28\\:72
+ :xero-5:38:WPA2:153:5765 MHz:866 Mbit/s:6C\\:5A\\:B0\\:46\\:28\\:74
+ :Sumon_5G:37:WPA2:36:5180 MHz:1170 Mbit/s:3C\\:64\\:CF\\:21\\:A1\\:EB
+ ::40:WPA2:149:5745 MHz:1170 Mbit/s:3E\\:64\\:CF\\:71\\:A1\\:EB
+";
+    let nets = parse_nmcli_wifi_list(list_ext);
+    assert_eq!(nets.len(), 3);
+    assert!(nets[0].in_use);
+    assert_eq!(nets[0].ssid, "xero-5");
+    assert_eq!(nets[0].signal, 50);
+    assert_eq!(nets[0].channel, Some(149));
+    assert_eq!(nets[0].freq_mhz, Some(5745));
+    assert_eq!(nets[0].rate_mbps, Some(1170));
+    assert_eq!(nets[0].bssid, "6C:5A:B0:46:28:72");
+    assert_eq!(nets[0].ap_count, 2);
+    assert_eq!(nets[0].band(), WifiBand::Band5);
+    assert_eq!(nets[0].security_short(), "WPA2");
+    assert_eq!(nets[1].ssid, "xero-2.4");
+    assert_eq!(nets[1].band(), WifiBand::Band24);
+
+    let aps = parse_nmcli_wifi_aps(list_ext);
+    assert_eq!(aps.len(), 5);
+    assert_eq!(aps[4].ssid, "<hidden>");
+    assert_eq!(aps[4].freq_mhz, 5745);
+
+    let saved = parse_nmcli_saved_wifi(
+        "xero-5:802-11-wireless\nHomeNet:wifi\nlo:loopback\nWired 1:802-3-ethernet\n",
+    );
+    assert_eq!(saved, vec!["xero-5", "HomeNet"]);
+
+    let dev_ip = "GENERAL.DEVICE:wlo1\nIP4.ADDRESS[1]:192.168.0.104/24\nIP4.GATEWAY:192.168.0.1\n";
+    assert_eq!(
+        parse_nmcli_dev_ip(dev_ip),
+        (Some("192.168.0.104/24".into()), Some("192.168.0.1".into()))
+    );
+    assert_eq!(
+        parse_nmcli_dev_ip("IP4.ADDRESS:\nIP4.GATEWAY:--\n"),
+        (None, None)
+    );
+}
+
+#[test]
+fn test_wifi_rf_math_and_filter_sort() {
+    assert_eq!(signal_to_dbm(0), -100);
+    assert_eq!(signal_to_dbm(50), -70);
+    assert_eq!(signal_to_dbm(100), -40);
+
+    let peak = rf_channel_envelope(2437.0, 2437.0, 11.0, 0.8);
+    assert!((peak - 0.8).abs() < 1e-5);
+    assert_eq!(rf_channel_envelope(2448.0, 2437.0, 11.0, 0.8), 0.0);
+    assert_eq!(rf_channel_envelope(2462.0, 2437.0, 11.0, 0.8), 0.0);
+    let left = rf_channel_envelope(2432.0, 2437.0, 11.0, 0.8);
+    let right = rf_channel_envelope(2442.0, 2437.0, 11.0, 0.8);
+    assert!((left - right).abs() < 1e-5 && left > 0.0 && left < peak);
+
+    let a1 = ap_azimuth_rad("6C:5A:B0:46:28:72");
+    let a2 = ap_azimuth_rad("6C:5A:B0:46:28:72");
+    let b = ap_azimuth_rad("3C:64:CF:21:A1:EB");
+    assert_eq!(a1, a2);
+    assert_ne!(a1, b);
+    assert!((0.0..=std::f32::consts::TAU).contains(&a1));
+
+    let wifi = WifiState {
+        radio_enabled: true,
+        networks: vec![
+            WifiNetwork {
+                in_use: false,
+                ssid: "Alpha_2G".into(),
+                signal: 45,
+                channel: Some(11),
+                freq_mhz: Some(2462),
+                rate_mbps: Some(144),
+                saved: false,
+                ..Default::default()
+            },
+            WifiNetwork {
+                in_use: true,
+                ssid: "Zebra_5G".into(),
+                signal: 70,
+                channel: Some(149),
+                freq_mhz: Some(5745),
+                rate_mbps: Some(1200),
+                saved: true,
+                ..Default::default()
+            },
+            WifiNetwork {
+                in_use: false,
+                ssid: "Beta_6G".into(),
+                signal: 85,
+                channel: Some(37),
+                freq_mhz: Some(6135),
+                rate_mbps: Some(2400),
+                saved: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::SignalDesc),
+        vec![1, 2, 0]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::ChannelAsc),
+        vec![0, 2, 1]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::RateDesc),
+        vec![2, 1, 0]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::All, WifiSortMode::NameAsc),
+        vec![0, 2, 1]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::Band24, WifiSortMode::SignalDesc),
+        vec![0]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::Band56, WifiSortMode::SignalDesc),
+        vec![1, 2]
+    );
+    assert_eq!(
+        filtered_wifi_indices(&wifi, WifiFilterMode::Saved, WifiSortMode::SignalDesc),
+        vec![1, 2]
+    );
+}
+
+#[test]
+fn test_wifi_panel_render_matrix_and_animations() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 1;
+
+    // Prime once and clear boot cascade
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    // 1. Inline passphrase prompt must mask characters and NEVER reveal plaintext
+    app.wifi_pass_prompt = Some(("NeonLab_5G".into(), "supersecret".into()));
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let p1_text: String = (p1.y..p1.bottom())
+            .flat_map(|y| (p1.x..p1.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(
+            p1_text.contains("***********_"),
+            "Expected masked passphrase dots in Panel 2: {p1_text}"
+        );
+        assert!(
+            !p1_text.contains("supersecret"),
+            "Plaintext Wi-Fi passphrase leaked in buffer!"
+        );
+    }
+    app.wifi_pass_prompt = None;
+
+    // 2. Render matrix across scope modes, RF bands, filters, radio on/off, scan, sizes, themes, zoomed & scrub
+    for mode in [
+        WifiScopeMode::RfSpectrum,
+        WifiScopeMode::NetScope,
+        WifiScopeMode::SignalRadar,
+    ] {
+        app.wifi_scope_mode = mode;
+        for band in [
+            WifiRfBandView::All,
+            WifiRfBandView::Band24,
+            WifiRfBandView::Band56,
+        ] {
+            app.wifi_rf_band = band;
+            for radio_on in [true, false] {
+                app.tools.wifi.radio_enabled = radio_on;
+                app.wifi_scan_age = if radio_on { 0.4 } else { 10.0 };
+                for (w, h) in [(140, 42), (110, 34), (82, 24), (40, 12)] {
+                    app.resize(w, h);
+                    for (preset, transparent, no_color, reduced, glyph) in [
+                        (ThemePreset::Ronin, false, false, false, GlyphMode::Nerd),
+                        (
+                            ThemePreset::NativeAnsi,
+                            true,
+                            false,
+                            false,
+                            GlyphMode::Unicode,
+                        ),
+                        (ThemePreset::Ronin, true, false, false, GlyphMode::Ascii),
+                        (ThemePreset::Ronin, false, true, true, GlyphMode::Ascii),
+                    ] {
+                        app.theme = if no_color {
+                            ThemePalette::from_preset(preset).into_monochrome()
+                        } else {
+                            ThemePalette::from_preset(preset).with_transparent(transparent)
+                        };
+                        app.transparent = transparent;
+                        app.no_color = no_color;
+                        app.reduced_motion = reduced;
+                        app.glyph_mode = glyph;
+
+                        let backend = TestBackend::new(w, h);
+                        let mut terminal = Terminal::new(backend).unwrap();
+                        app.zoomed_panel = None;
+                        app.scrub_offset = None;
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = Some(1);
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = None;
+                        if mode == WifiScopeMode::NetScope {
+                            app.scrub_offset = Some(4);
+                            terminal
+                                .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Verify 60Hz animation evolution across all 3 scope modes & deterministic reduced_motion
+    let mut anim_app = App::new_detached();
+    DemoSim::seed_app(
+        &mut anim_app.state,
+        &mut anim_app.telemetry,
+        &mut anim_app.history,
+        &mut anim_app.tools,
+        &mut anim_app.proc_tab.snapshot,
+        &mut anim_app.toolbox,
+    );
+    if let Some(ref mut amb) = anim_app.ambient {
+        amb.set_mode(AmbientMode::Off);
+    }
+    anim_app.effects.clear();
+    anim_app.active_tab = ActiveTab::MediaNet;
+    anim_app.panel_focus[ActiveTab::MediaNet.index()] = 1;
+    anim_app.wifi_idx = 2;
+    anim_app.springs.net_rx_kbs.snap(1840.0);
+    anim_app.springs.net_tx_kbs.snap(245.0);
+
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| anim_app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        anim_app.effects.clear();
+    }
+
+    let capture_p1 = |a: &mut App, phase: f32| {
+        a.phase_secs = phase;
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| a.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = a.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let mut cells = Vec::new();
+        for y in p1.y..p1.bottom() {
+            for x in p1.x..p1.right() {
+                let c = &buf[(x, y)];
+                cells.push((c.symbol().to_string(), c.fg, c.bg));
+            }
+        }
+        cells
+    };
+
+    assert_eq!(anim_app.pacing_mode().0, "60Hz");
+    for mode in [
+        WifiScopeMode::RfSpectrum,
+        WifiScopeMode::NetScope,
+        WifiScopeMode::SignalRadar,
+    ] {
+        anim_app.wifi_scope_mode = mode;
+        let fa = capture_p1(&mut anim_app, 0.25);
+        let fb = capture_p1(&mut anim_app, 1.35);
+        assert_ne!(
+            fa, fb,
+            "Expected live animation evolution in Wi-Fi mode {:?}",
+            mode
+        );
+    }
+
+    anim_app.reduced_motion = true;
+    assert_eq!(anim_app.pacing_mode().0, "IDLE");
+    anim_app.wifi_scope_mode = WifiScopeMode::SignalRadar;
+    let ra = capture_p1(&mut anim_app, 0.25);
+    let rb = capture_p1(&mut anim_app, 1.35);
+    assert_eq!(ra, rb, "Expected reduced_motion to keep radar frame static");
+}
+
+#[test]
+fn test_wifi_panel_keys_passphrase_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 1;
+
+    let send_key = |a: &mut App, code: KeyCode| {
+        a.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::RfSpectrum);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::NetScope);
+    send_key(&mut app, KeyCode::Char('g'));
+    assert!(!app.wifi_net_log_scale);
+    send_key(&mut app, KeyCode::Left);
+    assert_eq!(app.scrub_offset, Some(1));
+    send_key(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.scrub_offset, None);
+
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::SignalRadar);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::RfSpectrum);
+
+    send_key(&mut app, KeyCode::Right);
+    assert_eq!(app.wifi_rf_band, WifiRfBandView::Band24);
+
+    send_key(&mut app, KeyCode::Char('b'));
+    assert_eq!(app.wifi_filter, WifiFilterMode::Band56);
+    send_key(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.wifi_sort, WifiSortMode::ChannelAsc);
+    send_key(&mut app, KeyCode::Char('b'));
+    send_key(&mut app, KeyCode::Char('b'));
+    send_key(&mut app, KeyCode::Char('b'));
+    assert_eq!(app.wifi_filter, WifiFilterMode::All);
+
+    app.wifi_scan_age = 9.0;
+    send_key(&mut app, KeyCode::Char('R'));
+    assert_eq!(app.wifi_scan_age, 0.0);
+
+    // Disconnect active Wi-Fi in demo
+    assert!(app.tools.wifi.active_ssid.is_some());
+    send_key(&mut app, KeyCode::Char('x'));
+    assert!(app.tools.wifi.active_ssid.is_none());
+
+    // Forget saved profile in demo
+    app.wifi_sort = WifiSortMode::SignalDesc;
+    app.wifi_idx = 2; // RoninMesh_6E (saved)
+    assert!(app.tools.wifi.networks[1].saved);
+    send_key(&mut app, KeyCode::Char('D'));
+    assert!(!app.tools.wifi.networks[1].saved);
+
+    // Live-mode inline passphrase prompt (on unsaved secured AP)
+    app.demo = None;
+    app.wifi_idx = 4; // NeonLab_5G (unsaved WPA2)
+    send_key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.wifi_pass_prompt,
+        Some(("NeonLab_5G".into(), String::new()))
+    );
+    send_key(&mut app, KeyCode::Char('q')); // must NOT quit app while prompt open!
+    send_key(&mut app, KeyCode::Char('9'));
+    assert!(!app.should_quit);
+    assert_eq!(
+        app.wifi_pass_prompt,
+        Some(("NeonLab_5G".into(), "q9".into()))
+    );
+    send_key(&mut app, KeyCode::Backspace);
+    assert_eq!(
+        app.wifi_pass_prompt,
+        Some(("NeonLab_5G".into(), "q".into()))
+    );
+    send_key(&mut app, KeyCode::Esc);
+    assert!(app.wifi_pass_prompt.is_none());
+
+    // Render and test mouse hitboxes
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_rect = app.hitboxes.wifi_mode_chip_rect;
+    let sub_rect = app.hitboxes.wifi_sub_chip_rect;
+    let flt_rect = app.hitboxes.wifi_filter_chip_rect;
+    let sort_rect = app.hitboxes.wifi_sort_chip_rect;
+    let scan_rect = app.hitboxes.wifi_scan_chip_rect;
+    assert!(
+        mode_rect.width >= 5
+            && sub_rect.width >= 4
+            && flt_rect.width >= 4
+            && sort_rect.width >= 4
+            && scan_rect.width >= 5
+    );
+    assert!(!app.hitboxes.wifi_row_rects.is_empty());
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sub_rect.x,
+        row: sub_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_rf_band, WifiRfBandView::Band56);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_rect.x,
+        row: mode_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_scope_mode, WifiScopeMode::NetScope);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: flt_rect.x,
+        row: flt_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_filter, WifiFilterMode::Band56);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sort_rect.x,
+        row: sort_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_sort, WifiSortMode::ChannelAsc);
+
+    app.wifi_scan_age = 8.0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: scan_rect.x,
+        row: scan_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_scan_age, 0.0);
+
+    let (row_rect, target_idx) = app.hitboxes.wifi_row_rects[0];
+    app.wifi_idx = 0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row_rect.x,
+        row: row_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.wifi_idx, target_idx);
+}
+
+#[test]
+fn test_wpctl_sources_and_audio_dsp_waveform() {
+    let wpctl_out = "\
+Audio
+ ├─ Sinks:
+ │  *   54. Built-in Audio Analog Stereo        [vol: 0.64]
+ │      62. Sony WH-1000XM5 (LDAC)              [vol: 0.80]
+ ├─ Sources:
+ │  *   55. Built-in Dual-Array Mic             [vol: 0.75]
+ │      71. Shure MV7 USB Podcast Mic           [vol: 0.90 MUTED]
+ └─ Streams:
+";
+    let sources = parse_wpctl_sources(wpctl_out);
+    assert_eq!(
+        sources,
+        vec![
+            AudioSource {
+                id: 55,
+                name: "Built-in Dual-Array Mic".into(),
+                is_default: true,
+            },
+            AudioSource {
+                id: 71,
+                name: "Shure MV7 USB Podcast Mic".into(),
+                is_default: false,
+            },
+        ]
+    );
+
+    // Rising zero-crossing triggered waveform extraction
+    let (empty_wf, empty_rms, empty_peak) = extract_triggered_waveform(&[]);
+    assert_eq!(empty_wf, [0.0; WAVEFORM_SAMPLES]);
+    assert_eq!(empty_rms, 0.0);
+    assert_eq!(empty_peak, 0.0);
+
+    let mut samples = vec![0.0f32; 256];
+    for (i, s) in samples.iter_mut().enumerate() {
+        *s = 0.8 * (i as f32 / 256.0 * std::f32::consts::TAU * 4.0).sin();
+    }
+    let (wf, rms, peak) = extract_triggered_waveform(&samples);
+    assert!(wf[0] >= 0.0);
+    assert!(wf.iter().all(|&v| (-1.0..=1.0).contains(&v)));
+    assert!(rms > 0.45 && rms < 0.70);
+    assert!(peak > 0.75);
+
+    // SpectrumState DSP beat_pulse, energy bands, VU & waterfall ring buffer
+    let mut spec = SpectrumState::default();
+    let mut low_heavy = [0.1f32; SPECTRUM_BANDS];
+    low_heavy[0..4].fill(0.85);
+    spec.update_from_target(&low_heavy, 0.05, false, true);
+    assert!(spec.bass_energy > spec.mid_energy);
+    assert!(spec.beat_pulse > 0.0);
+    assert!(!spec.waterfall.is_empty());
+
+    for _ in 0..(WATERFALL_HISTORY + 6) {
+        spec.update_from_target(&low_heavy, 0.05, false, true);
+    }
+    assert_eq!(spec.waterfall.len(), WATERFALL_HISTORY);
+
+    spec.update_pcm_telemetry(&wf, rms, peak, 0.02, false, false);
+    assert!(spec.rms_db > -20.0 && spec.rms_db <= 0.0);
+    assert!(spec.peak_db >= spec.rms_db);
+    assert!(spec.vu_level > 0.2);
+
+    spec.update_pcm_telemetry(&wf, rms, peak, 0.02, false, true);
+    assert_eq!(spec.rms_db, -60.0);
+    assert_eq!(spec.vu_level, 0.0);
+}
+
+#[test]
+fn test_audio_bar_math_and_db_conversions() {
+    assert_eq!(volume_pct_to_db(0), None);
+    assert_eq!(format_db_compact(volume_pct_to_db(0)), "-∞dB");
+
+    let unity = volume_pct_to_db(100).unwrap();
+    assert!(unity.abs() < 1e-4);
+    assert_eq!(format_db_compact(Some(unity)), "0.0dB");
+
+    let boost = volume_pct_to_db(150).unwrap();
+    assert!(boost > 10.0 && boost < 11.0);
+    assert!(format_db_compact(Some(boost)).starts_with('+'));
+
+    let bar = ratatui::layout::Rect::new(10, 4, 30, 1);
+    assert_eq!(map_pos_to_audio_volume(bar, 11, 150), 0);
+    assert_eq!(map_pos_to_audio_volume(bar, 38, 150), 150);
+    let mid_v = map_pos_to_audio_volume(bar, 24, 150);
+    assert!((65..=85).contains(&mid_v));
+
+    let tl = ratatui::layout::Rect::new(4, 2, 21, 1);
+    assert_eq!(map_pos_to_mpris_secs(tl, 4, 200), 0);
+    assert_eq!(map_pos_to_mpris_secs(tl, 14, 200), 100);
+    assert_eq!(map_pos_to_mpris_secs(tl, 24, 200), 200);
+
+    let e0 = track_waveform_envelope(12345, 7, 40);
+    let e1 = track_waveform_envelope(12345, 7, 40);
+    assert_eq!(e0, e1);
+    assert!((0.18..=1.0).contains(&e0));
+
+    assert_eq!(
+        infer_audio_device_glyph("Sony WH-1000XM5 (LDAC)", false, false),
+        "☊"
+    );
+    assert_eq!(
+        infer_audio_device_glyph("Sony WH-1000XM5 (LDAC)", false, true),
+        "[H]"
+    );
+    assert_eq!(
+        infer_audio_device_glyph("HDMI / DisplayPort 2 Audio", false, false),
+        "▣"
+    );
+    assert_eq!(
+        infer_audio_device_glyph("Shure MV7 USB Podcast Mic", true, false),
+        "◈"
+    );
+}
+
+#[test]
+fn test_audio_panel_render_matrix_and_animations() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 0;
+
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    let modes = [
+        AudioVizMode::HarmonicSpectrum,
+        AudioVizMode::Oscilloscope,
+        AudioVizMode::Waterfall,
+    ];
+    for &mode in &modes {
+        for &alt in &[false, true] {
+            for &zoom in &[None, Some(0)] {
+                app.audio_viz_mode = mode;
+                app.audio_viz_alt = alt;
+                app.zoomed_panel = zoom;
+                app.phase_secs = if alt { 2.4 } else { 1.1 };
+                app.spectrum
+                    .step_demo(app.phase_secs, 0.9, false, 0.05, false);
+
+                let backend = TestBackend::new(110, 34);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                    .unwrap();
+                let rendered: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(rendered.contains("PipeWire Audio & Media"));
+                assert!(rendered.contains(mode.short_label()));
+            }
+        }
+    }
+
+    // Muted + overdrive + ASCII + NativeAnsi + no_color + tiny terminal guard
+    app.zoomed_panel = None;
+    app.audio_viz_mode = AudioVizMode::HarmonicSpectrum;
+    app.audio_viz_alt = false;
+    app.tools.audio.sink_volume = 135;
+    app.tools.audio.sink_muted = false;
+    for &(no_color, transparent, glyph_mode, w, h) in &[
+        (false, false, GlyphMode::Ascii, 110u16, 34u16),
+        (true, true, GlyphMode::Unicode, 100, 30),
+        (false, false, GlyphMode::Nerd, 40, 12),
+    ] {
+        app.no_color = no_color;
+        app.transparent = transparent;
+        app.glyph_mode = glyph_mode;
+        let base_theme =
+            ThemePalette::from_preset(ThemePreset::NativeAnsi).with_transparent(transparent);
+        app.theme = if no_color {
+            base_theme.into_monochrome()
+        } else {
+            base_theme
+        };
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    // Animation advancement vs reduced_motion determinism
+    app.no_color = false;
+    app.transparent = false;
+    app.glyph_mode = GlyphMode::Nerd;
+    app.theme = ThemePalette::from_preset(ThemePreset::Ronin);
+    app.tools.audio.sink_muted = false;
+    app.reduced_motion = false;
+
+    let draw_panel_text = |app_ref: &mut App| -> String {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app_ref.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    };
+
+    app.phase_secs = 0.2;
+    app.spectrum.step_demo(0.2, 0.85, false, 0.05, false);
+    let f0 = draw_panel_text(&mut app);
+    app.phase_secs = 1.9;
+    app.spectrum.step_demo(1.9, 0.85, false, 0.05, false);
+    let f1 = draw_panel_text(&mut app);
+    assert_ne!(f0, f1);
+
+    app.reduced_motion = true;
+    app.effects.clear();
+    app.spectrum.step_demo(1.9, 0.85, false, 0.05, true);
+    let r0 = draw_panel_text(&mut app);
+    let r1 = draw_panel_text(&mut app);
+    assert_eq!(r0, r1);
+}
+
+#[test]
+fn test_audio_panel_keys_drag_seek_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 0;
+
+    let press = |app_ref: &mut App, code: KeyCode| {
+        app_ref.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    // Visualizer & device mode cycling keys
+    assert_eq!(app.audio_viz_mode, AudioVizMode::HarmonicSpectrum);
+    press(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.audio_viz_mode, AudioVizMode::Oscilloscope);
+    press(&mut app, KeyCode::Char('b'));
+    assert!(app.audio_viz_alt);
+    press(&mut app, KeyCode::Char('i'));
+    assert!(app.audio_show_sources);
+
+    // MPRIS controls: play/pause, cycle player, seek +/- 10s, track next
+    let orig_status = app.mpris.status.clone();
+    press(&mut app, KeyCode::Char('p'));
+    assert_ne!(app.mpris.status, orig_status);
+    let orig_player = app.mpris.player_name.clone();
+    press(&mut app, KeyCode::Char('P'));
+    assert_ne!(app.mpris.player_name, orig_player);
+
+    app.mpris.position_secs = 50;
+    press(&mut app, KeyCode::Char('}'));
+    assert_eq!(app.mpris.position_secs, 60);
+    press(&mut app, KeyCode::Char('{'));
+    assert_eq!(app.mpris.position_secs, 50);
+
+    // Volume fine/coarse/unity & quick mutes
+    app.audio_idx = 0;
+    app.tools.audio.sink_volume = 64;
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.tools.audio.sink_volume, 69);
+    press(&mut app, KeyCode::Char('-'));
+    assert_eq!(app.tools.audio.sink_volume, 68);
+    press(&mut app, KeyCode::Char('='));
+    assert_eq!(app.tools.audio.sink_volume, 69);
+    press(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.tools.audio.sink_volume, 100);
+    press(&mut app, KeyCode::Char('M'));
+    assert!(app.tools.audio.sink_muted);
+    press(&mut app, KeyCode::Char('M'));
+    assert!(!app.tools.audio.sink_muted);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.tools.audio.source_muted);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(!app.tools.audio.source_muted);
+
+    // Reset back for hitbox render check
+    app.audio_viz_mode = AudioVizMode::HarmonicSpectrum;
+    app.audio_viz_alt = false;
+    app.audio_show_sources = false;
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_r = app.hitboxes.audio_mode_chip_rect;
+    let sub_r = app.hitboxes.audio_sub_chip_rect;
+    let prev_r = app.hitboxes.audio_mpris_prev_rect;
+    let play_r = app.hitboxes.audio_mpris_play_rect;
+    let next_r = app.hitboxes.audio_mpris_next_rect;
+    let player_r = app.hitboxes.audio_mpris_player_rect;
+    let mpris_bar = app.hitboxes.audio_mpris_bar_rect;
+    let sink_mute = app.hitboxes.audio_sink_mute_rect;
+    let sink_bar = app.hitboxes.audio_sink_bar_rect;
+    let src_mute = app.hitboxes.audio_source_mute_rect;
+    let src_bar = app.hitboxes.audio_source_bar_rect;
+    let dev_toggle = app.hitboxes.audio_dev_toggle_rect;
+
+    assert!(mode_r.width >= 5 && sub_r.width >= 5);
+    assert!(prev_r.width >= 2 && play_r.width >= 2 && next_r.width >= 2 && player_r.width >= 4);
+    assert!(mpris_bar.width >= 6 && sink_bar.width >= 10 && src_bar.width >= 10);
+    assert!(sink_mute.width >= 2 && src_mute.width >= 2 && dev_toggle.width >= 5);
+    assert!(!app.hitboxes.audio_stream_rects.is_empty());
+    assert!(!app.hitboxes.audio_device_rects.is_empty());
+
+    // Click mode, sub, dev toggle, and mute hitboxes
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_r.x,
+        row: mode_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.audio_viz_mode, AudioVizMode::Oscilloscope);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sub_r.x,
+        row: sub_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.audio_viz_alt);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dev_toggle.x,
+        row: dev_toggle.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.audio_show_sources);
+
+    // Drag Master Output fader near right endcap -> near 150%
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sink_bar.x + 2,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::AudioSinkFader);
+    let low_vol = app.tools.audio.sink_volume;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: sink_bar.right() - 2,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.tools.audio.sink_volume > low_vol);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: sink_bar.right() - 2,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::None);
+
+    // Drag Mic fader & MPRIS waveform seek bar
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: src_bar.x + src_bar.width / 2,
+        row: src_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::AudioSourceFader);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: src_bar.x + 3,
+        row: src_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.tools.audio.source_volume < 50);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mpris_bar.x + mpris_bar.width / 2,
+        row: mpris_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::MprisSeekBar);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: mpris_bar.right() - 1,
+        row: mpris_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::None);
+    assert_eq!(app.mpris.position_secs, app.mpris.length_secs);
+
+    // Drag inline app stream micro-fader
+    let (_, sbar, sidx) = app.hitboxes.audio_stream_rects[0];
+    if sbar.width >= 4 {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sbar.x + 1,
+            row: sbar.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.drag_target,
+            DragTarget::AudioStreamFader { index: sidx }
+        );
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sbar.right() - 2,
+            row: sbar.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.drag_target, DragTarget::None);
+        assert!(app.tools.audio.streams[sidx].volume >= 100);
+    }
+
+    // Scroll wheel up/down adjusts selected channel in demo mode
+    app.audio_idx = 0;
+    app.tools.audio.sink_volume = 50;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: sink_bar.x + 4,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.tools.audio.sink_volume, 55);
+}
+
+#[test]
+fn test_diskstats_block_dev_and_scheduler_parsers() {
+    assert!(is_whole_physical_disk("nvme0n1"));
+    assert!(is_whole_physical_disk("nvme1n2"));
+    assert!(is_whole_physical_disk("sda"));
+    assert!(is_whole_physical_disk("vdb"));
+    assert!(is_whole_physical_disk("mmcblk0"));
+    assert!(!is_whole_physical_disk("nvme0n1p3"));
+    assert!(!is_whole_physical_disk("sda1"));
+    assert!(!is_whole_physical_disk("mmcblk0p2"));
+    assert!(!is_whole_physical_disk("loop0"));
+    assert!(!is_whole_physical_disk("zram0"));
+    assert!(!is_whole_physical_disk("dm-0"));
+
+    assert_eq!(
+        mount_source_to_block_dev("/dev/nvme0n1p3"),
+        Some("nvme0n1".into())
+    );
+    assert_eq!(mount_source_to_block_dev("/dev/sda2"), Some("sda".into()));
+    assert_eq!(
+        mount_source_to_block_dev("/dev/mmcblk0p1"),
+        Some("mmcblk0".into())
+    );
+    assert_eq!(
+        mount_source_to_block_dev("/dev/nvme1n1"),
+        Some("nvme1n1".into())
+    );
+    assert_eq!(mount_source_to_block_dev("/dev/mapper/vg-root"), None);
+    assert_eq!(mount_source_to_block_dev("tmpfs"), None);
+
+    assert_eq!(
+        parse_active_scheduler("mq-deadline [kyber] none\n"),
+        "kyber"
+    );
+    assert_eq!(parse_active_scheduler("[none]\n"), "none");
+
+    let diskstats_sample = "\
+ 259       0 nvme0n1 12400 180 842000 3200 9800 410 410000 1900 2 2450 5100 0 0 0 0
+ 259       1 nvme0n1p3 12000 180 800000 3000 9600 400 400000 1850 2 2300 4900
+ 253       0 zram0 500000 0 4000000 100 500000 0 4000000 100 0 200 200
+   8       0 sda 400 10 12000 150 120 5 4000 80 0 120 230 0 0 0 0
+";
+    let counters = parse_proc_diskstats(diskstats_sample);
+    assert_eq!(counters.len(), 2);
+    assert_eq!(counters[0].dev, "nvme0n1");
+    assert_eq!(counters[0].sectors_read, 842000);
+    assert_eq!(counters[0].sectors_written, 410000);
+    assert_eq!(counters[0].io_in_progress, 2);
+    assert_eq!(counters[1].dev, "sda");
+
+    let mut hist = TelemetryHistory::new();
+    let snap = TelemetrySnapshot {
+        cpu_usage_pct: 25.0,
+        disk_io: DiskIoTelemetry {
+            device: "nvme0n1".into(),
+            read_kbs: 51_200.0,
+            write_kbs: 12_800.0,
+            read_iops: 1100.0,
+            write_iops: 400.0,
+            busy_pct: 22.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    hist.push_snapshot(&snap);
+    assert_eq!(hist.disk_read.len(), 1);
+    let hf = hist.sample_from_end(0).unwrap();
+    assert_eq!(hf.disk_read, 51_200.0);
+    assert_eq!(hf.disk_write, 12_800.0);
+    assert_eq!(hf.disk_busy, 22.5);
+    assert_eq!(hf.disk_iops, 1500.0);
+
+    hist.clear_disk();
+    assert!(hist.disk_read.is_empty());
+    assert!(hist.disk_write.is_empty());
+}
+
+#[test]
+fn test_storage_graph_math_and_sorting() {
+    assert_eq!(nice_disk_rate_ceiling(0.0), 16.0);
+    assert_eq!(nice_disk_rate_ceiling(500_000.0), 1048576.0);
+    assert_eq!(nice_disk_rate_ceiling(3_500_000.0), 4194304.0);
+
+    assert_eq!(nice_iops_ceiling(0.0), 100.0);
+    assert_eq!(nice_iops_ceiling(900.0), 2_500.0);
+    assert_eq!(nice_iops_ceiling(40_000.0), 50_000.0);
+
+    assert_eq!(format_iops_compact(0.0), "0");
+    assert_eq!(format_iops_compact(420.0), "420");
+    assert_eq!(format_iops_compact(2450.0), "2.5k");
+    assert_eq!(format_iops_compact(142_000.0), "142k");
+
+    let disks = vec![
+        DiskUsage {
+            source: "/dev/nvme0n1p2".into(),
+            fstype: "ext4".into(),
+            size: 2_000,
+            used: 1_800,
+            avail: 200,
+            pct: 90,
+            targets: vec!["/boot".into()],
+        },
+        DiskUsage {
+            source: "/dev/nvme0n1p3".into(),
+            fstype: "btrfs".into(),
+            size: 1_000_000,
+            used: 450_000,
+            avail: 550_000,
+            pct: 45,
+            targets: vec!["/".into(), "/home".into()],
+        },
+        DiskUsage {
+            source: "/dev/nvme0n1p1".into(),
+            fstype: "vfat".into(),
+            size: 600,
+            used: 60,
+            avail: 540,
+            pct: 10,
+            targets: vec!["/boot/efi".into()],
+        },
+    ];
+
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::MountAsc),
+        vec![1, 0, 2]
+    );
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::UsedPctDesc),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::SizeDesc),
+        vec![1, 0, 2]
+    );
+    assert_eq!(
+        sorted_disk_indices(&disks, StorageSortMode::FreeDesc),
+        vec![1, 2, 0]
+    );
+}
+
+#[test]
+fn test_storage_panel_render_matrix_and_animations() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::Toolbox;
+    app.panel_focus[ActiveTab::Toolbox.index()] = 1;
+
+    {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    for &mode in &[
+        StorageScopeMode::IoMirror,
+        StorageScopeMode::IopsLatency,
+        StorageScopeMode::CapacityMap,
+    ] {
+        for &log_scale in &[true, false] {
+            for &zoom in &[None, Some(1)] {
+                app.storage_mode = mode;
+                app.storage_log_scale = log_scale;
+                app.zoomed_panel = zoom;
+                app.phase_secs = if log_scale { 1.4 } else { 2.8 };
+
+                let backend = TestBackend::new(120, 36);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                    .unwrap();
+                let rendered: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(rendered.contains("Storage"));
+                assert!(rendered.contains(mode.short_label()));
+            }
+        }
+    }
+
+    // Time-Machine scrub + empty disks fallback + NativeAnsi + no_color + ASCII + tiny 40x12
+    app.zoomed_panel = None;
+    app.storage_mode = StorageScopeMode::IoMirror;
+    app.scrub_offset = Some(4);
+    {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("SCRUB"));
+    }
+    app.scrub_offset = None;
+
+    let saved_disks = app.toolbox.disks.clone();
+    app.toolbox.disks.clear();
+    for &(no_color, transparent, glyph_mode, w, h) in &[
+        (false, false, GlyphMode::Ascii, 120u16, 36u16),
+        (true, true, GlyphMode::Unicode, 100, 30),
+        (false, false, GlyphMode::Nerd, 40, 12),
+    ] {
+        app.no_color = no_color;
+        app.transparent = transparent;
+        app.glyph_mode = glyph_mode;
+        let base = ThemePalette::from_preset(ThemePreset::NativeAnsi).with_transparent(transparent);
+        app.theme = if no_color {
+            base.into_monochrome()
+        } else {
+            base
+        };
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    // Animation advancement vs reduced_motion determinism
+    app.toolbox.disks = saved_disks;
+    app.no_color = false;
+    app.transparent = false;
+    app.glyph_mode = GlyphMode::Nerd;
+    app.theme = ThemePalette::from_preset(ThemePreset::Ronin);
+    app.reduced_motion = false;
+    app.effects.clear();
+
+    let draw_panel_text = |app_ref: &mut App| -> String {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app_ref.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    };
+
+    app.phase_secs = 0.2;
+    let f0 = draw_panel_text(&mut app);
+    app.phase_secs = 2.1;
+    let f1 = draw_panel_text(&mut app);
+    assert_ne!(f0, f1);
+
+    app.reduced_motion = true;
+    app.effects.clear();
+    let r0 = draw_panel_text(&mut app);
+    let r1 = draw_panel_text(&mut app);
+    assert_eq!(r0, r1);
+}
+
+#[test]
+fn test_storage_panel_keys_scrub_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::Toolbox;
+    app.panel_focus[ActiveTab::Toolbox.index()] = 1;
+
+    let press = |app_ref: &mut App, code: KeyCode| {
+        app_ref.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    assert_eq!(app.storage_mode, StorageScopeMode::IoMirror);
+    press(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.storage_mode, StorageScopeMode::IopsLatency);
+    press(&mut app, KeyCode::Char('b'));
+    assert!(!app.storage_log_scale);
+
+    // Time-Machine history scrub across seeded disk I/O history
+    assert_eq!(app.scrub_offset, None);
+    press(&mut app, KeyCode::Left);
+    assert!(app.scrub_offset.is_some());
+    press(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.scrub_offset, None);
+
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.telemetry.disk_io.device, "nvme0n1");
+    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.storage_sort, StorageSortMode::UsedPctDesc);
+
+    app.storage_session_read_bytes = 99_999;
+    press(&mut app, KeyCode::Char('c'));
+    assert_eq!(app.storage_session_read_bytes, 0);
+
+    // Mount selection & OSC 52 copy
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.tb_scroll[1], 1);
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app
+        .take_pending_osc()
+        .iter()
+        .any(|s| s.starts_with("\x1b]52;c;")));
+
+    // Reset mode & render at 120x36 to verify all 5 chips + mount row hitboxes
+    app.storage_mode = StorageScopeMode::IoMirror;
+    app.storage_log_scale = true;
+    app.selected_disk_dev = None;
+    app.telemetry.disk_io.device = "ALL".into();
+    app.tb_scroll[1] = 0;
+    {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_r = app.hitboxes.storage_mode_chip_rect;
+    let sub_r = app.hitboxes.storage_sub_chip_rect;
+    let dev_r = app.hitboxes.storage_dev_chip_rect;
+    let sort_r = app.hitboxes.storage_sort_chip_rect;
+    let ref_r = app.hitboxes.storage_refresh_chip_rect;
+
+    assert!(mode_r.width >= 4 && sub_r.width >= 4 && dev_r.width >= 4);
+    assert!(sort_r.width >= 4 && ref_r.width >= 4);
+    assert!(!app.hitboxes.storage_row_rects.is_empty());
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_r.x,
+        row: mode_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.storage_mode, StorageScopeMode::IopsLatency);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sub_r.x,
+        row: sub_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.storage_log_scale);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dev_r.x,
+        row: dev_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.telemetry.disk_io.device, "nvme0n1");
+
+    let prev_sort = app.storage_sort;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sort_r.x,
+        row: sort_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.storage_sort, prev_sort.next());
+
+    let (row_r, target_vis) = *app.hitboxes.storage_row_rects.last().unwrap();
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row_r.x,
+        row: row_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.tb_scroll[1], target_vis);
 }

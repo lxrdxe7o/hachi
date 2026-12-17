@@ -1,9 +1,12 @@
 pub mod animation;
+pub mod audio_viz;
 pub mod chassis;
 pub mod effects;
 pub mod font_modal;
 pub mod header_art;
 pub mod icons;
+pub mod mem_net_graph;
+pub mod storage_graph;
 pub mod telemetry_graph;
 pub mod theme;
 pub mod views_hardware;
@@ -12,10 +15,15 @@ pub mod views_processes;
 pub mod views_system;
 pub mod views_toolbox;
 pub mod widgets;
+pub mod wifi_graph;
 
+pub use audio_viz::AudioVizMode;
 pub use chassis::{ChassisBlueprint, ChassisNode};
 pub use effects::{AmbientEngine, AmbientMode, EffectManager};
 pub use font_modal::{FontFilterTab, FontModalState, FontStudioPopup};
 pub use header_art::HeaderLogoStyle;
 pub use icons::{GlyphMode, IconSet};
+pub use mem_net_graph::MemNetGraphMode;
+pub use storage_graph::{StorageScopeMode, StorageSortMode};
 pub use theme::UiDensity;
+pub use wifi_graph::{WifiFilterMode, WifiRfBandView, WifiScopeMode, WifiSortMode};

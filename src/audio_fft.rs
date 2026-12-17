@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::process::Stdio;
 use std::time::Duration;
@@ -15,6 +15,8 @@ use zbus::{
 
 pub const FFT_SIZE: usize = 256;
 pub const SPECTRUM_BANDS: usize = 20;
+pub const WAVEFORM_SAMPLES: usize = 64;
+pub const WATERFALL_HISTORY: usize = 32;
 
 /// Live MPRIS2 media player state queried directly over session D-Bus.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -23,9 +25,11 @@ pub struct MprisState {
     pub bus_name: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub status: String,
     pub position_secs: u64,
     pub length_secs: u64,
+    pub player_count: usize,
     pub active: bool,
 }
 
@@ -34,12 +38,17 @@ pub enum MprisCommand {
     PlayPause,
     Next,
     Previous,
+    SeekBySecs(i64),
+    CyclePlayer,
 }
 
 /// Latest live FFT spectrum and MPRIS snapshot produced by the audio background actor.
 #[derive(Debug, Clone)]
 pub struct AudioFftSnapshot {
     pub bands: [f32; SPECTRUM_BANDS],
+    pub waveform: [f32; WAVEFORM_SAMPLES],
+    pub rms: f32,
+    pub peak: f32,
     pub active_signal: bool,
     pub capture_live: bool,
     pub mpris: MprisState,
@@ -49,6 +58,9 @@ impl Default for AudioFftSnapshot {
     fn default() -> Self {
         Self {
             bands: [0.0; SPECTRUM_BANDS],
+            waveform: [0.0; WAVEFORM_SAMPLES],
+            rms: 0.0,
+            peak: 0.0,
             active_signal: false,
             capture_live: false,
             mpris: MprisState::default(),
@@ -56,12 +68,25 @@ impl Default for AudioFftSnapshot {
     }
 }
 
-/// Smoothed spectrum visualizer state with gravity-falling peak-hold caps.
+/// Smoothed spectrum, waveform, VU, and waterfall visualizer state.
 #[derive(Debug, Clone)]
 pub struct SpectrumState {
     pub bands: [f32; SPECTRUM_BANDS],
     pub peaks: [f32; SPECTRUM_BANDS],
     peak_hold: [f32; SPECTRUM_BANDS],
+    pub waveform: [f32; WAVEFORM_SAMPLES],
+    pub rms_db: f32,
+    pub peak_db: f32,
+    pub vu_level: f32,
+    pub vu_peak: f32,
+    vu_peak_hold: f32,
+    pub bass_energy: f32,
+    pub mid_energy: f32,
+    pub high_energy: f32,
+    pub beat_pulse: f32,
+    prev_bass: f32,
+    pub waterfall: VecDeque<[u8; SPECTRUM_BANDS]>,
+    waterfall_accum: f32,
     pub active_signal: bool,
     pub source_label: &'static str,
 }
@@ -72,6 +97,19 @@ impl Default for SpectrumState {
             bands: [0.0; SPECTRUM_BANDS],
             peaks: [0.0; SPECTRUM_BANDS],
             peak_hold: [0.0; SPECTRUM_BANDS],
+            waveform: [0.0; WAVEFORM_SAMPLES],
+            rms_db: -60.0,
+            peak_db: -60.0,
+            vu_level: 0.0,
+            vu_peak: 0.0,
+            vu_peak_hold: 0.0,
+            bass_energy: 0.0,
+            mid_energy: 0.0,
+            high_energy: 0.0,
+            beat_pulse: 0.0,
+            prev_bass: 0.0,
+            waterfall: VecDeque::with_capacity(WATERFALL_HISTORY),
+            waterfall_accum: 0.0,
             active_signal: false,
             source_label: "IDLE",
         }
@@ -122,6 +160,37 @@ impl SpectrumState {
             }
         }
 
+        self.bass_energy = self.bands[0..4].iter().sum::<f32>() / 4.0;
+        self.mid_energy = self.bands[4..12].iter().sum::<f32>() / 8.0;
+        self.high_energy =
+            self.bands[12..SPECTRUM_BANDS].iter().sum::<f32>() / (SPECTRUM_BANDS - 12) as f32;
+
+        if reduced_motion {
+            self.beat_pulse = 0.0;
+            self.prev_bass = self.bass_energy;
+        } else {
+            let flux = (self.bass_energy - self.prev_bass).max(0.0) * 3.4;
+            self.prev_bass = self.bass_energy;
+            self.beat_pulse = (self.beat_pulse - clamped_dt * 3.8)
+                .max(flux)
+                .clamp(0.0, 1.0);
+        }
+
+        self.waterfall_accum += clamped_dt;
+        if reduced_motion || self.waterfall_accum >= 0.045 || self.waterfall.is_empty() {
+            if !reduced_motion {
+                self.waterfall_accum = 0.0;
+            }
+            let mut row = [0u8; SPECTRUM_BANDS];
+            for (dst, &v) in row.iter_mut().zip(self.bands.iter()) {
+                *dst = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            if self.waterfall.len() >= WATERFALL_HISTORY {
+                self.waterfall.pop_front();
+            }
+            self.waterfall.push_back(row);
+        }
+
         self.active_signal = any_signal;
         self.source_label = if !capture_live {
             "IDLE"
@@ -130,6 +199,64 @@ impl SpectrumState {
         } else {
             "SILENT"
         };
+    }
+
+    pub fn update_pcm_telemetry(
+        &mut self,
+        waveform: &[f32; WAVEFORM_SAMPLES],
+        rms: f32,
+        peak: f32,
+        dt: f32,
+        reduced_motion: bool,
+        muted: bool,
+    ) {
+        let clamped_dt = dt.clamp(0.0, 0.05);
+        if muted {
+            self.waveform = [0.0; WAVEFORM_SAMPLES];
+            self.rms_db = -60.0;
+            self.peak_db = -60.0;
+            self.vu_level = 0.0;
+            self.vu_peak = 0.0;
+            self.vu_peak_hold = 0.0;
+            return;
+        }
+
+        for (dst, &src) in self.waveform.iter_mut().zip(waveform.iter()) {
+            let s = src.clamp(-1.0, 1.0);
+            if reduced_motion {
+                *dst = s;
+            } else {
+                let blend = (clamped_dt * 34.0).clamp(0.0, 1.0);
+                *dst += (s - *dst) * blend;
+            }
+        }
+
+        self.rms_db = (20.0 * rms.max(1e-3).log10()).clamp(-60.0, 0.0);
+        self.peak_db = (20.0 * peak.max(1e-3).log10()).clamp(-60.0, 0.0);
+        let target_vu = ((self.rms_db + 54.0) / 54.0).clamp(0.0, 1.0);
+        let target_pk = ((self.peak_db + 54.0) / 54.0).clamp(target_vu, 1.0);
+
+        if reduced_motion {
+            self.vu_level = target_vu;
+            self.vu_peak = target_pk;
+            self.vu_peak_hold = 0.0;
+        } else {
+            let atk = if target_vu > self.vu_level {
+                (clamped_dt * 26.0).clamp(0.0, 1.0)
+            } else {
+                (clamped_dt * 9.0).clamp(0.0, 1.0)
+            };
+            self.vu_level += (target_vu - self.vu_level) * atk;
+            let peak_cand = target_pk.max(self.vu_level);
+            if peak_cand >= self.vu_peak {
+                self.vu_peak = peak_cand;
+                self.vu_peak_hold = 0.24;
+            } else if self.vu_peak_hold > 0.0 {
+                self.vu_peak_hold = (self.vu_peak_hold - clamped_dt).max(0.0);
+            } else {
+                self.vu_peak = (self.vu_peak - clamped_dt * 0.65).max(self.vu_level);
+            }
+        }
     }
 
     pub fn step_demo(
@@ -141,6 +268,9 @@ impl SpectrumState {
         reduced_motion: bool,
     ) {
         let mut target = [0.0f32; SPECTRUM_BANDS];
+        let mut wf = [0.0f32; WAVEFORM_SAMPLES];
+        let mut sum_sq = 0.0f32;
+        let mut max_abs = 0.0f32;
         let amp = if muted {
             0.0
         } else {
@@ -156,10 +286,68 @@ impl SpectrumState {
                 let val = (0.14 + 0.48 * beat + 0.24 * harm + 0.14 * shimmer) * bass_env * amp;
                 *slot = val.clamp(0.04, 1.0);
             }
+            let beat_mod = 0.55 + 0.45 * ((phase_secs * 6.8).sin() * 0.5 + 0.5);
+            for (i, dst) in wf.iter_mut().enumerate() {
+                let u = i as f32 / WAVEFORM_SAMPLES as f32;
+                let fund = (u * TAU * 2.0 + phase_secs * 5.0).sin() * 0.52;
+                let fifth = (u * TAU * 3.0 - phase_secs * 8.2).sin() * 0.28;
+                let shim = (u * TAU * 7.0 + phase_secs * 14.0).cos() * 0.16;
+                let s = ((fund + fifth + shim) * amp * beat_mod).clamp(-1.0, 1.0);
+                *dst = s;
+                sum_sq += s * s;
+                max_abs = max_abs.max(s.abs());
+            }
         }
+        let rms = (sum_sq / WAVEFORM_SAMPLES as f32).sqrt();
         self.update_from_target(&target, dt, reduced_motion, true);
+        self.update_pcm_telemetry(&wf, rms, max_abs, dt, reduced_motion, muted);
         self.source_label = if muted { "MUTED" } else { "DEMO FFT" };
     }
+}
+
+/// Extract a zero-crossing-triggered downsampled waveform plus RMS and peak amplitudes.
+pub fn extract_triggered_waveform(samples: &[f32]) -> ([f32; WAVEFORM_SAMPLES], f32, f32) {
+    let mut out = [0.0f32; WAVEFORM_SAMPLES];
+    if samples.is_empty() {
+        return (out, 0.0, 0.0);
+    }
+
+    let mut sum_sq = 0.0f32;
+    let mut peak = 0.0f32;
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        sum_sq += clamped * clamped;
+        peak = peak.max(clamped.abs());
+    }
+    let rms = (sum_sq / samples.len() as f32).sqrt();
+
+    let search_end = (samples.len() / 2).max(1);
+    let mut trigger = 0usize;
+    for i in 1..search_end {
+        if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+            trigger = i;
+            break;
+        }
+    }
+
+    let window = &samples[trigger..];
+    if window.len() == 1 {
+        out.fill(window[0].clamp(-1.0, 1.0));
+        return (out, rms, peak);
+    }
+
+    let max_idx = (window.len() - 1) as f32;
+    let denom = (WAVEFORM_SAMPLES - 1).max(1) as f32;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let fidx = (i as f32 / denom) * max_idx;
+        let idx0 = fidx.floor() as usize;
+        let idx1 = (idx0 + 1).min(window.len() - 1);
+        let frac = fidx - idx0 as f32;
+        let sample = window[idx0] + (window[idx1] - window[idx0]) * frac;
+        *dst = sample.clamp(-1.0, 1.0);
+    }
+
+    (out, rms, peak)
 }
 
 /// Decode little-endian 16-bit signed PCM bytes into normalized `-1.0..=1.0` floats.
@@ -333,6 +521,7 @@ trait MprisPlayer {
     fn play_pause(&self) -> zbus::Result<()>;
     fn next(&self) -> zbus::Result<()>;
     fn previous(&self) -> zbus::Result<()>;
+    fn seek(&self, offset: i64) -> zbus::Result<()>;
 }
 
 async fn run_audio_fft_actor(
@@ -345,6 +534,7 @@ async fn run_audio_fft_actor(
     let mut ring_pos = 0usize;
     let mut read_buf = [0u8; 512];
     let mut session_conn: Option<Connection> = None;
+    let mut preferred_bus: Option<String> = None;
     let mut current = AudioFftSnapshot::default();
     let mut mpris_tick = tokio::time::interval(Duration::from_secs(1));
     mpris_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -363,6 +553,9 @@ async fn run_audio_fft_actor(
             current.capture_live = false;
             current.active_signal = false;
             current.bands = [0.0; SPECTRUM_BANDS];
+            current.waveform = [0.0; WAVEFORM_SAMPLES];
+            current.rms = 0.0;
+            current.peak = 0.0;
             let _ = tx.send(current.clone());
         }
 
@@ -376,7 +569,7 @@ async fn run_audio_fft_actor(
                                 session_conn = Connection::session().await.ok();
                             }
                             if let Some(ref conn) = session_conn {
-                                current.mpris = poll_mpris_state(conn).await;
+                                current.mpris = poll_mpris_state(conn, preferred_bus.as_deref()).await;
                                 let _ = tx.send(current.clone());
                             }
                         }
@@ -386,12 +579,25 @@ async fn run_audio_fft_actor(
                             session_conn = Connection::session().await.ok();
                         }
                         if let Some(ref conn) = session_conn {
-                            if !current.mpris.bus_name.is_empty() {
-                                let _ = send_mpris_command(conn, &current.mpris.bus_name, cmd).await;
+                            match cmd {
+                                MprisCommand::CyclePlayer => {
+                                    preferred_bus = next_mpris_bus_name(
+                                        conn,
+                                        preferred_bus.as_deref().or((!current.mpris.bus_name.is_empty()).then_some(current.mpris.bus_name.as_str())),
+                                    )
+                                    .await;
+                                    current.mpris = poll_mpris_state(conn, preferred_bus.as_deref()).await;
+                                    let _ = tx.send(current.clone());
+                                }
+                                _ => {
+                                    if !current.mpris.bus_name.is_empty() {
+                                        let _ = send_mpris_command(conn, &current.mpris.bus_name, cmd).await;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(80)).await;
+                                    current.mpris = poll_mpris_state(conn, preferred_bus.as_deref()).await;
+                                    let _ = tx.send(current.clone());
+                                }
                             }
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                            current.mpris = poll_mpris_state(conn).await;
-                            let _ = tx.send(current.clone());
                         }
                     }
                     AudioFftIntent::Shutdown => break,
@@ -412,6 +618,9 @@ async fn run_audio_fft_actor(
                         current.capture_live = false;
                         current.active_signal = false;
                         current.bands = [0.0; SPECTRUM_BANDS];
+                        current.waveform = [0.0; WAVEFORM_SAMPLES];
+                        current.rms = 0.0;
+                        current.peak = 0.0;
                         let _ = tx.send(current.clone());
                         tokio::time::sleep(Duration::from_millis(800)).await;
                     }
@@ -426,6 +635,7 @@ async fn run_audio_fft_actor(
                             *dst = ring[(ring_pos + i) % FFT_SIZE];
                         }
                         let computed = compute_fft_bands(&ordered, SPECTRUM_BANDS);
+                        let (wf, rms, peak) = extract_triggered_waveform(&ordered);
                         let mut any_sig = false;
                         for (i, v) in computed.iter().enumerate() {
                             current.bands[i] = *v;
@@ -433,6 +643,9 @@ async fn run_audio_fft_actor(
                                 any_sig = true;
                             }
                         }
+                        current.waveform = wf;
+                        current.rms = rms;
+                        current.peak = peak;
                         current.active_signal = any_sig;
                         current.capture_live = true;
                         let _ = tx.send(current.clone());
@@ -445,7 +658,7 @@ async fn run_audio_fft_actor(
                     session_conn = Connection::session().await.ok();
                 }
                 if let Some(ref conn) = session_conn {
-                    current.mpris = poll_mpris_state(conn).await;
+                    current.mpris = poll_mpris_state(conn, preferred_bus.as_deref()).await;
                     let _ = tx.send(current.clone());
                 }
             }
@@ -496,23 +709,47 @@ fn spawn_monitor_capture() -> Option<Child> {
         .ok()
 }
 
-async fn poll_mpris_state(conn: &Connection) -> MprisState {
+async fn list_mpris_candidates(conn: &Connection) -> Vec<String> {
     let Ok(dbus) = DBusProxy::new(conn).await else {
-        return MprisState::default();
+        return Vec::new();
     };
     let Ok(names) = dbus.list_names().await else {
-        return MprisState::default();
+        return Vec::new();
     };
-
     let mut candidates: Vec<String> = names
         .into_iter()
         .map(|n| n.as_str().to_string())
         .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
         .collect();
     candidates.sort();
+    candidates
+}
+
+async fn next_mpris_bus_name(conn: &Connection, current_bus: Option<&str>) -> Option<String> {
+    let candidates = list_mpris_candidates(conn).await;
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(cur) = current_bus {
+        if let Some(idx) = candidates.iter().position(|c| c == cur) {
+            return Some(candidates[(idx + 1) % candidates.len()].clone());
+        }
+    }
+    Some(candidates[0].clone())
+}
+
+async fn poll_mpris_state(conn: &Connection, preferred_bus: Option<&str>) -> MprisState {
+    let mut candidates = list_mpris_candidates(conn).await;
+    let player_count = candidates.len();
+    if let Some(pref) = preferred_bus {
+        if let Some(idx) = candidates.iter().position(|c| c == pref) {
+            let chosen = candidates.remove(idx);
+            candidates.insert(0, chosen);
+        }
+    }
 
     let mut best: Option<MprisState> = None;
-    for bus_name in candidates {
+    for (idx, bus_name) in candidates.into_iter().enumerate() {
         let Ok(builder) = MprisPlayerProxy::builder(conn).destination(bus_name.clone()) else {
             continue;
         };
@@ -534,6 +771,10 @@ async fn poll_mpris_state(conn: &Connection) -> MprisState {
             .get("xesam:artist")
             .and_then(|v| value_as_artist(v))
             .unwrap_or_default();
+        let album = meta
+            .get("xesam:album")
+            .and_then(|v| value_as_string(v))
+            .unwrap_or_default();
         let len_us = meta
             .get("mpris:length")
             .and_then(|v| value_as_u64(v))
@@ -550,12 +791,17 @@ async fn poll_mpris_state(conn: &Connection) -> MprisState {
             bus_name,
             title,
             artist,
+            album,
             status: status.clone(),
             position_secs: pos_us / 1_000_000,
             length_secs: len_us / 1_000_000,
+            player_count,
             active: true,
         };
 
+        if preferred_bus.is_some() && idx == 0 {
+            return state;
+        }
         if status.eq_ignore_ascii_case("Playing") {
             return state;
         }
@@ -582,6 +828,11 @@ async fn send_mpris_command(
         MprisCommand::PlayPause => proxy.play_pause().await.map_err(|_| ()),
         MprisCommand::Next => proxy.next().await.map_err(|_| ()),
         MprisCommand::Previous => proxy.previous().await.map_err(|_| ()),
+        MprisCommand::SeekBySecs(secs) => proxy
+            .seek(secs.saturating_mul(1_000_000))
+            .await
+            .map_err(|_| ()),
+        MprisCommand::CyclePlayer => Ok(()),
     }
 }
 

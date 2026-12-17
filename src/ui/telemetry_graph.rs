@@ -48,29 +48,41 @@ pub struct TelemetryGraphProps<'a> {
 pub(crate) struct MonotoneSpline {
     y: Vec<f32>,
     m: Vec<f32>,
+    min_val: f32,
+    max_val: f32,
 }
 
 impl MonotoneSpline {
     pub(crate) fn new(samples: &[f32]) -> Self {
+        Self::with_bounds(samples, 0.0, 100.0)
+    }
+
+    pub(crate) fn with_bounds(samples: &[f32], min_val: f32, max_val: f32) -> Self {
+        let (lo, hi) = if min_val <= max_val {
+            (min_val, max_val)
+        } else {
+            (max_val, min_val)
+        };
         let y: Vec<f32> = samples
             .iter()
-            .map(|&v| {
-                if v.is_finite() {
-                    v.clamp(0.0, 100.0)
-                } else {
-                    0.0
-                }
-            })
+            .map(|&v| if v.is_finite() { v.clamp(lo, hi) } else { lo })
             .collect();
         let n = y.len();
         if n == 0 {
             return Self {
                 y: Vec::new(),
                 m: Vec::new(),
+                min_val: lo,
+                max_val: hi,
             };
         }
         if n == 1 {
-            return Self { y, m: vec![0.0] };
+            return Self {
+                y,
+                m: vec![0.0],
+                min_val: lo,
+                max_val: hi,
+            };
         }
 
         let mut d = Vec::with_capacity(n - 1);
@@ -105,13 +117,18 @@ impl MonotoneSpline {
             }
         }
 
-        Self { y, m }
+        Self {
+            y,
+            m,
+            min_val: lo,
+            max_val: hi,
+        }
     }
 
     pub(crate) fn eval(&self, t: f32) -> f32 {
         let n = self.y.len();
         if n == 0 {
-            return 0.0;
+            return self.min_val;
         }
         if n == 1 {
             return self.y[0];
@@ -129,30 +146,41 @@ impl MonotoneSpline {
         let h11 = u3 - u2;
 
         let val = h00 * self.y[i] + h10 * self.m[i] + h01 * self.y[i + 1] + h11 * self.m[i + 1];
-        val.clamp(0.0, 100.0)
+        val.clamp(self.min_val, self.max_val)
     }
 }
 
 /// Compute exponential moving average over clamped `[0, 100]` samples.
 pub(crate) fn compute_ema(samples: &[f32], alpha: f32) -> Vec<f32> {
+    compute_ema_bounded(samples, alpha, 0.0, 100.0)
+}
+
+/// Compute exponential moving average over clamped `[min_val, max_val]` samples.
+pub(crate) fn compute_ema_bounded(
+    samples: &[f32],
+    alpha: f32,
+    min_val: f32,
+    max_val: f32,
+) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
+    let (lo, hi) = if min_val <= max_val {
+        (min_val, max_val)
+    } else {
+        (max_val, min_val)
+    };
     let a = alpha.clamp(0.01, 1.0);
     let mut out = Vec::with_capacity(samples.len());
     let first = if samples[0].is_finite() {
-        samples[0].clamp(0.0, 100.0)
+        samples[0].clamp(lo, hi)
     } else {
-        0.0
+        lo
     };
     let mut acc = first;
     out.push(acc);
     for &s in &samples[1..] {
-        let v = if s.is_finite() {
-            s.clamp(0.0, 100.0)
-        } else {
-            acc
-        };
+        let v = if s.is_finite() { s.clamp(lo, hi) } else { acc };
         acc = a * v + (1.0 - a) * acc;
         out.push(acc);
     }
@@ -1321,7 +1349,7 @@ fn render_bottom_ruler(
     }
 }
 
-fn can_rgb_blend(palette: &ThemePalette, panel_bg: Color) -> bool {
+pub(crate) fn can_rgb_blend(palette: &ThemePalette, panel_bg: Color) -> bool {
     !palette.no_color
         && !palette.transparent
         && matches!(panel_bg, Color::Rgb(..))

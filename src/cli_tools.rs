@@ -148,6 +148,13 @@ pub struct AudioSink {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSource {
+    pub id: u32,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStream {
     pub id: u32,
     pub app_name: String,
@@ -162,16 +169,104 @@ pub struct AudioState {
     pub sink_name: String,
     pub source_volume: u8,
     pub source_muted: bool,
+    pub source_name: String,
     pub sinks: Vec<AudioSink>,
+    pub sources: Vec<AudioSource>,
     pub streams: Vec<AudioStream>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiBand {
+    #[default]
+    Unknown,
+    Band24,
+    Band5,
+    Band6,
+}
+
+impl WifiBand {
+    pub fn from_freq_or_chan(freq_mhz: Option<u32>, chan: Option<u16>) -> Self {
+        if let Some(f) = freq_mhz {
+            if (2400..=2500).contains(&f) {
+                return Self::Band24;
+            }
+            if (5000..=5900).contains(&f) {
+                return Self::Band5;
+            }
+            if (5925..=7125).contains(&f) {
+                return Self::Band6;
+            }
+        }
+        if let Some(c) = chan {
+            if (1..=14).contains(&c) {
+                return Self::Band24;
+            }
+            if (32..=177).contains(&c) {
+                return Self::Band5;
+            }
+        }
+        Self::Unknown
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Band24 => "2.4G",
+            Self::Band5 => "5G",
+            Self::Band6 => "6G",
+            Self::Unknown => "--",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WifiNetwork {
     pub in_use: bool,
     pub ssid: String,
     pub signal: u8,
     pub security: String,
+    pub channel: Option<u16>,
+    pub freq_mhz: Option<u32>,
+    pub rate_mbps: Option<u32>,
+    pub bssid: String,
+    pub saved: bool,
+    pub ap_count: u8,
+}
+
+impl WifiNetwork {
+    pub fn band(&self) -> WifiBand {
+        WifiBand::from_freq_or_chan(self.freq_mhz, self.channel)
+    }
+
+    pub fn security_short(&self) -> &'static str {
+        let s = self.security.trim();
+        if s.is_empty() || s == "--" {
+            "OPEN"
+        } else if s.contains("802.1X") || s.contains("EAP") {
+            "ENT"
+        } else if s.contains("SAE") || s.contains("WPA3") {
+            "WPA3"
+        } else if s.contains("WPA2") {
+            "WPA2"
+        } else if s.contains("WPA") {
+            "WPA"
+        } else if s.contains("WEP") {
+            "WEP"
+        } else {
+            "SEC"
+        }
+    }
+}
+
+/// Individual AP/BSSID sample used by RF channel spectrum & polar radar visualizers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiApSample {
+    pub ssid: String,
+    pub in_use: bool,
+    pub signal: u8,
+    pub channel: u16,
+    pub freq_mhz: u32,
+    pub rate_mbps: u32,
+    pub bssid: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -179,7 +274,11 @@ pub struct WifiState {
     pub radio_enabled: bool,
     pub active_ssid: Option<String>,
     pub active_device: Option<String>,
+    pub ip4_address: Option<String>,
+    pub gateway: Option<String>,
+    pub saved_profiles: Vec<String>,
     pub networks: Vec<WifiNetwork>,
+    pub aps: Vec<WifiApSample>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,15 +351,22 @@ pub enum ToolIntent {
     RefreshTuned,
     RefreshServices,
     AudioSinkVolumeDelta(i8),
+    AudioSinkSetVolume(u8),
     AudioSinkToggleMute,
     AudioSourceVolumeDelta(i8),
+    AudioSourceSetVolume(u8),
     AudioSourceToggleMute,
     AudioSetDefaultSink(u32),
+    AudioSetDefaultSource(u32),
     AudioStreamVolumeDelta { id: u32, delta: i8 },
+    AudioStreamSetVolume { id: u32, volume: u8 },
     AudioStreamToggleMute(u32),
     WifiToggleRadio(bool),
     WifiRescan,
     WifiConnect(String),
+    WifiConnectWithPassword { ssid: String, password: String },
+    WifiDisconnect(String),
+    WifiForget(String),
     BtTogglePower(bool),
     BtToggleConnect { mac: String, connect: bool },
     GpuSetMode(String),
@@ -299,41 +405,41 @@ pub(crate) fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     Some((pct, muted))
 }
 
-/// Parse PipeWire sinks from `wpctl status` output.
-pub(crate) fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
-    let mut sinks = Vec::new();
+fn parse_wpctl_section(output: &str, section_header: &str) -> Vec<(u32, String, bool)> {
+    let mut items = Vec::new();
     let mut in_audio = false;
-    let mut in_sinks = false;
+    let mut in_section = false;
 
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed == "Audio" {
             in_audio = true;
-            in_sinks = false;
+            in_section = false;
             continue;
         }
         if trimmed == "Video" || trimmed == "Settings" {
             in_audio = false;
-            in_sinks = false;
+            in_section = false;
             continue;
         }
         if !in_audio {
             continue;
         }
 
-        if trimmed.contains("Sinks:") {
-            in_sinks = true;
+        if trimmed.contains(section_header) {
+            in_section = true;
             continue;
         }
-        if in_sinks
-            && (trimmed.contains("Sources:")
+        if in_section
+            && (trimmed.contains("Sinks:")
+                || trimmed.contains("Sources:")
                 || trimmed.contains("Filters:")
                 || trimmed.contains("Streams:")
                 || trimmed.contains("Devices:"))
         {
             break;
         }
-        if !in_sinks {
+        if !in_section {
             continue;
         }
 
@@ -357,15 +463,35 @@ pub(crate) fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
             .trim()
             .to_string();
         if !name.is_empty() {
-            sinks.push(AudioSink {
-                id,
-                name,
-                is_default,
-            });
+            items.push((id, name, is_default));
         }
     }
 
-    sinks
+    items
+}
+
+/// Parse PipeWire sinks from `wpctl status` output.
+pub(crate) fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
+    parse_wpctl_section(output, "Sinks:")
+        .into_iter()
+        .map(|(id, name, is_default)| AudioSink {
+            id,
+            name,
+            is_default,
+        })
+        .collect()
+}
+
+/// Parse PipeWire sources (microphones/inputs) from `wpctl status` output.
+pub(crate) fn parse_wpctl_sources(output: &str) -> Vec<AudioSource> {
+    parse_wpctl_section(output, "Sources:")
+        .into_iter()
+        .map(|(id, name, is_default)| AudioSource {
+            id,
+            name,
+            is_default,
+        })
+        .collect()
 }
 
 /// Parse `pactl list sink-inputs` output into per-application audio streams.
@@ -454,10 +580,54 @@ pub(crate) fn parse_pactl_sink_inputs(output: &str) -> Vec<AudioStream> {
     streams
 }
 
+/// Split a `nmcli -t` terse line on unescaped `:` while unescaping `\:` and `\\`.
+pub(crate) fn split_nmcli_terse_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some(':') => {
+                    cur.push(':');
+                    chars.next();
+                }
+                Some('\\') => {
+                    cur.push('\\');
+                    chars.next();
+                }
+                Some(other) => {
+                    cur.push(other);
+                    chars.next();
+                }
+                None => cur.push('\\'),
+            }
+        } else if c == ':' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+pub(crate) fn derive_freq_from_channel(ch: u16) -> Option<u32> {
+    if (1..=13).contains(&ch) {
+        Some(2407 + 5 * ch as u32)
+    } else if ch == 14 {
+        Some(2484)
+    } else if (32..=177).contains(&ch) {
+        Some(5000 + 5 * ch as u32)
+    } else {
+        None
+    }
+}
+
 /// Parse `nmcli -t -f NAME,TYPE,DEVICE,STATE con show --active` for active Wi-Fi connection.
 pub(crate) fn parse_nmcli_active(output: &str) -> (Option<String>, Option<String>) {
     for line in output.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
+        let parts = split_nmcli_terse_fields(line);
         if parts.len() >= 4 {
             let name = parts[0].trim();
             let kind = parts[1].trim();
@@ -474,14 +644,14 @@ pub(crate) fn parse_nmcli_active(output: &str) -> (Option<String>, Option<String
     (None, None)
 }
 
-/// Parse `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY dev wifi list`.
+/// Parse `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY[,CHAN,FREQ,RATE,BSSID] dev wifi list`.
 pub(crate) fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiNetwork> {
     let mut list: Vec<WifiNetwork> = Vec::new();
     for line in output.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split(':').collect();
+        let parts = split_nmcli_terse_fields(line);
         if parts.len() < 4 {
             continue;
         }
@@ -491,9 +661,31 @@ pub(crate) fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiNetwork> {
             continue;
         }
         let signal = parts[2].trim().parse::<u8>().unwrap_or(0).min(100);
-        let security = parts[3..].join(":").trim().to_string();
+        let security = parts[3].trim().to_string();
+        let channel = parts
+            .get(4)
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&c| c > 0);
+        let freq_mhz = parts
+            .get(5)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&f| f > 0)
+            .or_else(|| channel.and_then(derive_freq_from_channel));
+        let rate_mbps = parts
+            .get(6)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&r| r > 0);
+        let bssid = parts
+            .get(7)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
 
         if let Some(existing) = list.iter_mut().find(|n| n.ssid == ssid) {
+            existing.ap_count = existing.ap_count.saturating_add(1);
+            let prefer_new = (in_use && !existing.in_use)
+                || (in_use == existing.in_use && signal > existing.signal);
             existing.in_use |= in_use;
             if signal > existing.signal {
                 existing.signal = signal;
@@ -501,12 +693,45 @@ pub(crate) fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiNetwork> {
             if existing.security.is_empty() && !security.is_empty() {
                 existing.security = security;
             }
+            if prefer_new {
+                if channel.is_some() {
+                    existing.channel = channel;
+                }
+                if freq_mhz.is_some() {
+                    existing.freq_mhz = freq_mhz;
+                }
+                if rate_mbps.is_some() {
+                    existing.rate_mbps = rate_mbps;
+                }
+                if !bssid.is_empty() {
+                    existing.bssid = bssid;
+                }
+            } else {
+                if existing.channel.is_none() {
+                    existing.channel = channel;
+                }
+                if existing.freq_mhz.is_none() {
+                    existing.freq_mhz = freq_mhz;
+                }
+                if existing.rate_mbps.is_none() {
+                    existing.rate_mbps = rate_mbps;
+                }
+                if existing.bssid.is_empty() && !bssid.is_empty() {
+                    existing.bssid = bssid;
+                }
+            }
         } else {
             list.push(WifiNetwork {
                 in_use,
                 ssid,
                 signal,
                 security,
+                channel,
+                freq_mhz,
+                rate_mbps,
+                bssid,
+                saved: false,
+                ap_count: 1,
             });
         }
     }
@@ -517,6 +742,99 @@ pub(crate) fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiNetwork> {
             .then_with(|| b.signal.cmp(&a.signal))
     });
     list
+}
+
+/// Parse every visible AP/BSSID row (including hidden SSIDs) for RF spectrum density.
+pub(crate) fn parse_nmcli_wifi_aps(output: &str) -> Vec<WifiApSample> {
+    let mut aps = Vec::new();
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts = split_nmcli_terse_fields(line);
+        if parts.len() < 5 {
+            continue;
+        }
+        let in_use = parts[0].trim() == "*";
+        let raw_ssid = parts[1].trim();
+        let ssid = if raw_ssid.is_empty() {
+            "<hidden>".to_string()
+        } else {
+            raw_ssid.to_string()
+        };
+        let signal = parts[2].trim().parse::<u8>().unwrap_or(0).min(100);
+        let channel = parts[4].trim().parse::<u16>().unwrap_or(0);
+        let freq_mhz = parts
+            .get(5)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&f| f > 0)
+            .or_else(|| derive_freq_from_channel(channel))
+            .unwrap_or(0);
+        if freq_mhz == 0 {
+            continue;
+        }
+        let rate_mbps = parts
+            .get(6)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let bssid = parts
+            .get(7)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        aps.push(WifiApSample {
+            ssid,
+            in_use,
+            signal,
+            channel,
+            freq_mhz,
+            rate_mbps,
+            bssid,
+        });
+    }
+    aps
+}
+
+/// Parse `nmcli -t -f NAME,TYPE con show` for saved Wi-Fi connection profiles.
+pub(crate) fn parse_nmcli_saved_wifi(output: &str) -> Vec<String> {
+    let mut saved = Vec::new();
+    for line in output.lines() {
+        let parts = split_nmcli_terse_fields(line);
+        if parts.len() >= 2 {
+            let name = parts[0].trim();
+            let kind = parts[1].trim();
+            if !name.is_empty()
+                && (kind.contains("wireless") || kind == "wifi")
+                && !saved.iter().any(|s| s == name)
+            {
+                saved.push(name.to_string());
+            }
+        }
+    }
+    saved
+}
+
+/// Parse `nmcli -t -f IP4.ADDRESS,IP4.GATEWAY dev show <dev>` into `(ip4_address, gateway)`.
+pub(crate) fn parse_nmcli_dev_ip(output: &str) -> (Option<String>, Option<String>) {
+    let mut ip4 = None;
+    let mut gw = None;
+    for line in output.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let k = key.trim();
+        let v = val.trim();
+        if v.is_empty() || v == "--" {
+            continue;
+        }
+        if k.starts_with("IP4.ADDRESS") && ip4.is_none() {
+            ip4 = Some(v.to_string());
+        } else if k.starts_with("IP4.GATEWAY") && gw.is_none() {
+            gw = Some(v.to_string());
+        }
+    }
+    (ip4, gw)
 }
 
 /// Parse `bluetoothctl show` into `(controller_name, powered)`.
@@ -942,17 +1260,28 @@ impl CliToolsActor {
                             let _ = self.update_tx.send(ToolUpdate::ServicesUpdated(services));
                         }
                         ToolIntent::AudioSinkVolumeDelta(delta) => self.adjust_audio_volume("@DEFAULT_AUDIO_SINK@", delta, "1.5").await,
+                        ToolIntent::AudioSinkSetVolume(vol) => self.set_audio_volume("@DEFAULT_AUDIO_SINK@", vol, 150, "1.5").await,
                         ToolIntent::AudioSinkToggleMute => self.toggle_audio_mute("@DEFAULT_AUDIO_SINK@", "Speaker").await,
                         ToolIntent::AudioSourceVolumeDelta(delta) => self.adjust_audio_volume("@DEFAULT_AUDIO_SOURCE@", delta, "1.0").await,
+                        ToolIntent::AudioSourceSetVolume(vol) => self.set_audio_volume("@DEFAULT_AUDIO_SOURCE@", vol, 100, "1.0").await,
                         ToolIntent::AudioSourceToggleMute => self.toggle_audio_mute("@DEFAULT_AUDIO_SOURCE@", "Mic").await,
-                        ToolIntent::AudioSetDefaultSink(id) => self.set_default_sink(id).await,
+                        ToolIntent::AudioSetDefaultSink(id) => self.set_default_audio_device(id, false).await,
+                        ToolIntent::AudioSetDefaultSource(id) => self.set_default_audio_device(id, true).await,
                         ToolIntent::AudioStreamVolumeDelta { id, delta } => {
                             self.adjust_stream_volume(id, delta).await
+                        }
+                        ToolIntent::AudioStreamSetVolume { id, volume } => {
+                            self.set_stream_volume(id, volume).await
                         }
                         ToolIntent::AudioStreamToggleMute(id) => self.toggle_stream_mute(id).await,
                         ToolIntent::WifiToggleRadio(enable) => self.toggle_wifi_radio(enable).await,
                         ToolIntent::WifiRescan => self.rescan_wifi().await,
                         ToolIntent::WifiConnect(ssid) => self.connect_wifi(&ssid).await,
+                        ToolIntent::WifiConnectWithPassword { ssid, password } => {
+                            self.connect_wifi_with_password(&ssid, &password).await
+                        }
+                        ToolIntent::WifiDisconnect(ssid) => self.disconnect_wifi(&ssid).await,
+                        ToolIntent::WifiForget(ssid) => self.forget_wifi(&ssid).await,
                         ToolIntent::BtTogglePower(enable) => self.toggle_bt_power(enable).await,
                         ToolIntent::BtToggleConnect { mac, connect } => self.toggle_bt_connect(&mac, connect).await,
                         ToolIntent::GpuSetMode(mode) => self.set_gpu_mode(&mode).await,
@@ -1157,10 +1486,9 @@ impl CliToolsActor {
             .ok()
             .and_then(|s| parse_wpctl_volume(&s))
             .unwrap_or((0, true));
-        let sinks = status_res
-            .ok()
-            .map(|s| parse_wpctl_sinks(&s))
-            .unwrap_or_default();
+        let status_str = status_res.ok().unwrap_or_default();
+        let sinks = parse_wpctl_sinks(&status_str);
+        let sources = parse_wpctl_sources(&status_str);
         let streams = streams_res
             .ok()
             .map(|s| parse_pactl_sink_inputs(&s))
@@ -1171,6 +1499,11 @@ impl CliToolsActor {
             .find(|s| s.is_default)
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Default Sink".into());
+        let source_name = sources
+            .iter()
+            .find(|s| s.is_default)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Default Mic".into());
 
         AudioState {
             sink_volume,
@@ -1178,7 +1511,9 @@ impl CliToolsActor {
             sink_name,
             source_volume,
             source_muted,
+            source_name,
             sinks,
+            sources,
             streams,
         }
     }
@@ -1188,7 +1523,7 @@ impl CliToolsActor {
             return WifiState::default();
         }
 
-        let (radio_res, active_res, list_res) = tokio::join!(
+        let (radio_res, active_res, list_res, saved_res) = tokio::join!(
             run_tool("nmcli", &["radio", "wifi"], 3),
             run_tool(
                 "nmcli",
@@ -1207,13 +1542,14 @@ impl CliToolsActor {
                 &[
                     "-t",
                     "-f",
-                    "IN-USE,SSID,SIGNAL,SECURITY",
+                    "IN-USE,SSID,SIGNAL,SECURITY,CHAN,FREQ,RATE,BSSID",
                     "dev",
                     "wifi",
                     "list"
                 ],
                 4
             ),
+            run_tool("nmcli", &["-t", "-f", "NAME,TYPE", "con", "show"], 3),
         );
 
         let radio_enabled = radio_res
@@ -1222,15 +1558,37 @@ impl CliToolsActor {
         let (active_ssid, active_device) = active_res
             .map(|s| parse_nmcli_active(&s))
             .unwrap_or((None, None));
-        let networks = list_res
-            .map(|s| parse_nmcli_wifi_list(&s))
+        let (ip4_address, gateway) = if let Some(ref dev) = active_device {
+            run_tool(
+                "nmcli",
+                &["-t", "-f", "IP4.ADDRESS,IP4.GATEWAY", "dev", "show", dev],
+                3,
+            )
+            .await
+            .map(|s| parse_nmcli_dev_ip(&s))
+            .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let saved_profiles = saved_res
+            .map(|s| parse_nmcli_saved_wifi(&s))
             .unwrap_or_default();
+        let list_raw = list_res.unwrap_or_default();
+        let mut networks = parse_nmcli_wifi_list(&list_raw);
+        for net in &mut networks {
+            net.saved = saved_profiles.iter().any(|p| p == &net.ssid);
+        }
+        let aps = parse_nmcli_wifi_aps(&list_raw);
 
         WifiState {
             radio_enabled,
             active_ssid,
             active_device,
+            ip4_address,
+            gateway,
+            saved_profiles,
             networks,
+            aps,
         }
     }
 
@@ -1330,6 +1688,21 @@ impl CliToolsActor {
         }
     }
 
+    async fn set_audio_volume(&self, target: &str, volume: u8, max_pct: u8, max_limit: &str) {
+        if !self.avail.wpctl {
+            self.toast("wpctl not found", true);
+            return;
+        }
+        let arg = format!("{}%", volume.min(max_pct));
+        match run_tool("wpctl", &["set-volume", "-l", max_limit, target, &arg], 2).await {
+            Ok(_) => {
+                let audio = self.fetch_audio().await;
+                let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
+            }
+            Err(e) => self.toast(format!("Audio error: {}", e), true),
+        }
+    }
+
     async fn toggle_audio_mute(&self, target: &str, label: &str) {
         if !self.avail.wpctl {
             self.toast("wpctl not found", true);
@@ -1353,7 +1726,7 @@ impl CliToolsActor {
         }
     }
 
-    async fn set_default_sink(&self, id: u32) {
+    async fn set_default_audio_device(&self, id: u32, is_source: bool) {
         if !self.avail.wpctl {
             return;
         }
@@ -1361,11 +1734,22 @@ impl CliToolsActor {
         match run_tool("wpctl", &["set-default", &id_str], 2).await {
             Ok(_) => {
                 let audio = self.fetch_audio().await;
-                let sink_name = audio.sink_name.clone();
+                let dev_name = if is_source {
+                    audio.source_name.clone()
+                } else {
+                    audio.sink_name.clone()
+                };
                 let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
-                self.toast(format!("Default audio output: {}", sink_name), false);
+                self.toast(
+                    format!(
+                        "Default audio {}: {}",
+                        if is_source { "input" } else { "output" },
+                        dev_name
+                    ),
+                    false,
+                );
             }
-            Err(e) => self.toast(format!("Switch sink failed: {}", e), true),
+            Err(e) => self.toast(format!("Switch audio device failed: {}", e), true),
         }
     }
 
@@ -1379,6 +1763,20 @@ impl CliToolsActor {
         } else {
             format!("{}%", delta)
         };
+        if let Err(e) = run_tool("pactl", &["set-sink-input-volume", &id_str, &arg], 2).await {
+            self.toast(format!("Stream volume failed: {}", e), true);
+            return;
+        }
+        let audio = self.fetch_audio().await;
+        let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
+    }
+
+    async fn set_stream_volume(&self, id: u32, volume: u8) {
+        if !self.avail.pactl {
+            return;
+        }
+        let id_str = id.to_string();
+        let arg = format!("{}%", volume.min(150));
         if let Err(e) = run_tool("pactl", &["set-sink-input-volume", &id_str, &arg], 2).await {
             self.toast(format!("Stream volume failed: {}", e), true);
             return;
@@ -1444,6 +1842,74 @@ impl CliToolsActor {
                 self.toast(format!("Connected to {}", ssid), false);
             }
             Err(e) => self.toast(format!("Wi-Fi connect failed: {}", e), true),
+        }
+    }
+
+    async fn connect_wifi_with_password(&self, ssid: &str, password: &str) {
+        if !self.avail.nmcli {
+            return;
+        }
+        self.toast(format!("Connecting to {}...", ssid), false);
+        match run_tool(
+            "nmcli",
+            &["dev", "wifi", "connect", ssid, "password", password],
+            12,
+        )
+        .await
+        {
+            Ok(_) => {
+                let wifi = self.fetch_wifi().await;
+                let _ = self.update_tx.send(ToolUpdate::WifiUpdated(wifi));
+                self.toast(format!("Connected to {}", ssid), false);
+            }
+            Err(e) => self.toast(format!("Wi-Fi auth failed ({}): {}", ssid, e), true),
+        }
+    }
+
+    async fn disconnect_wifi(&self, ssid: &str) {
+        if !self.avail.nmcli {
+            return;
+        }
+        let res = if !ssid.is_empty() {
+            run_tool("nmcli", &["con", "down", "id", ssid], 6).await
+        } else {
+            Err("No active Wi-Fi connection".into())
+        };
+        match res {
+            Ok(_) => {
+                let wifi = self.fetch_wifi().await;
+                let _ = self.update_tx.send(ToolUpdate::WifiUpdated(wifi));
+                self.toast(format!("Disconnected {}", ssid), false);
+            }
+            Err(e) => {
+                let cur = self.fetch_wifi().await;
+                if let Some(ref dev) = cur.active_device {
+                    if run_tool("nmcli", &["dev", "disconnect", dev], 6)
+                        .await
+                        .is_ok()
+                    {
+                        let wifi = self.fetch_wifi().await;
+                        let _ = self.update_tx.send(ToolUpdate::WifiUpdated(wifi));
+                        self.toast(format!("Disconnected {}", dev), false);
+                        return;
+                    }
+                }
+                self.toast(format!("Disconnect failed: {}", e), true);
+            }
+        }
+    }
+
+    async fn forget_wifi(&self, ssid: &str) {
+        if !self.avail.nmcli {
+            return;
+        }
+        match run_tool("nmcli", &["con", "delete", "id", ssid], 6).await {
+            Ok(_) => {
+                let wifi = self.fetch_wifi().await;
+                let _ = self.update_tx.send(ToolUpdate::WifiUpdated(wifi));
+                self.toast(format!("Forgot saved Wi-Fi profile: {}", ssid), false);
+            }
+            Err(e) => self.toast(format!("Forget failed: {}", e), true),
         }
     }
 
