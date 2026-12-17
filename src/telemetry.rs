@@ -37,6 +37,53 @@ pub struct BatteryTelemetry {
     pub charge_limit_sysfs: Option<u8>,
 }
 
+/// Detailed Linux `/proc/meminfo` & `/proc/pressure/memory` breakdown in MiB.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemoryDetail {
+    pub used_mb: u64,
+    pub total_mb: u64,
+    pub available_mb: u64,
+    pub free_mb: u64,
+    pub buffers_mb: u64,
+    pub cached_mb: u64,
+    pub sreclaimable_mb: u64,
+    pub shmem_mb: u64,
+    pub dirty_mb: u64,
+    pub active_mb: u64,
+    pub swap_used_mb: u64,
+    pub swap_total_mb: u64,
+    pub swap_cached_mb: u64,
+    pub psi_some_avg10: Option<f32>,
+    pub psi_full_avg10: Option<f32>,
+}
+
+impl MemoryDetail {
+    /// Reclaimable page-cache & slab footprint non-overlapping with `used_mb` and `free_mb`.
+    /// Satisfies `used_mb + cache_reclaimable_mb + free_mb <= total_mb`.
+    pub fn cache_reclaimable_mb(&self) -> u64 {
+        self.available_mb.saturating_sub(self.free_mb)
+    }
+
+    /// Reclaimable page-cache & slab percentage of total physical RAM `[0, 100]`.
+    pub fn cache_reclaimable_pct(&self) -> f32 {
+        if self.total_mb == 0 {
+            0.0
+        } else {
+            ((self.cache_reclaimable_mb() as f32 / self.total_mb as f32) * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+/// Active power telemetry source for the Power Flight Recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowerSource {
+    #[default]
+    AcBypass,
+    BatteryDischarge,
+    BatteryCharge,
+    CpuRapl,
+}
+
 /// Live hardware & OS telemetry snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct TelemetrySnapshot {
@@ -50,8 +97,10 @@ pub struct TelemetrySnapshot {
     pub mem_used_mb: u64,
     pub mem_total_mb: u64,
     pub mem_pct: f32,
+    pub mem_detail: MemoryDetail,
     pub swap_used_mb: u64,
     pub swap_total_mb: u64,
+    pub swap_pct: f32,
     pub temps: Vec<TempSensor>,
     pub cpu_temp_c: Option<f32>,
     pub nvme_temp_c: Option<f32>,
@@ -59,12 +108,22 @@ pub struct TelemetrySnapshot {
     pub fans: Vec<FanSensor>,
     pub primary_fan_rpm: u32,
     pub battery: BatteryTelemetry,
+    pub cpu_pkg_power_watts: Option<f32>,
+    pub power_source: PowerSource,
     pub backlight_pct: Option<u8>,
     pub kbd_backlight_level: Option<u8>,
     pub kbd_backlight_max: u8,
     pub net_iface: String,
+    pub net_ifaces: Vec<String>,
     pub net_rx_kbs: f32,
     pub net_tx_kbs: f32,
+    pub net_rx_bytes_total: u64,
+    pub net_tx_bytes_total: u64,
+    pub net_rx_pps: f32,
+    pub net_tx_pps: f32,
+    pub net_rx_errors: u64,
+    pub net_tx_errors: u64,
+    pub net_link_speed_mbps: Option<u32>,
     pub load_avg: (f32, f32, f32),
     pub uptime_secs: u64,
     pub kernel: String,
@@ -82,6 +141,7 @@ pub struct HistoryFrame {
     pub secs_ago: usize,
     pub cpu: f32,
     pub mem: f32,
+    pub swap: f32,
     pub temp: f32,
     pub fan_rpm: f32,
     pub power_w: f32,
@@ -94,6 +154,7 @@ pub struct HistoryFrame {
 pub struct TelemetryHistory {
     pub cpu: VecDeque<f32>,
     pub mem: VecDeque<f32>,
+    pub swap: VecDeque<f32>,
     pub temp: VecDeque<f32>,
     pub fan_rpm: VecDeque<f32>,
     pub power_w: VecDeque<f32>,
@@ -113,6 +174,7 @@ impl TelemetryHistory {
         Self {
             cpu: VecDeque::with_capacity(HISTORY_CAPACITY),
             mem: VecDeque::with_capacity(HISTORY_CAPACITY),
+            swap: VecDeque::with_capacity(HISTORY_CAPACITY),
             temp: VecDeque::with_capacity(HISTORY_CAPACITY),
             fan_rpm: VecDeque::with_capacity(HISTORY_CAPACITY),
             power_w: VecDeque::with_capacity(HISTORY_CAPACITY),
@@ -126,15 +188,26 @@ impl TelemetryHistory {
         self.sample_seq = self.sample_seq.wrapping_add(1);
         push_ring(&mut self.cpu, snap.cpu_usage_pct);
         push_ring(&mut self.mem, snap.mem_pct);
+        push_ring(&mut self.swap, snap.swap_pct);
         if let Some(t) = snap.cpu_temp_c {
             push_ring(&mut self.temp, t);
         } else if let Some(first) = snap.temps.first() {
             push_ring(&mut self.temp, first.celsius);
         }
         push_ring(&mut self.fan_rpm, snap.primary_fan_rpm as f32);
-        push_ring(&mut self.power_w, snap.battery.power_watts);
+        let eff_power = if snap.battery.power_watts > 0.05 {
+            snap.battery.power_watts
+        } else {
+            snap.cpu_pkg_power_watts.unwrap_or(0.0)
+        };
+        push_ring(&mut self.power_w, eff_power);
         push_ring(&mut self.net_rx, snap.net_rx_kbs);
         push_ring(&mut self.net_tx, snap.net_tx_kbs);
+    }
+
+    pub fn clear_net(&mut self) {
+        self.net_rx.clear();
+        self.net_tx.clear();
     }
 
     pub fn as_u64_sparkline(buf: &VecDeque<f32>, scale: f32) -> Vec<u64> {
@@ -163,6 +236,7 @@ impl TelemetryHistory {
             secs_ago: clamped,
             cpu: at(&self.cpu),
             mem: at(&self.mem),
+            swap: at(&self.swap),
             temp: at(&self.temp),
             fan_rpm: at(&self.fan_rpm),
             power_w: at(&self.power_w),
@@ -182,6 +256,15 @@ impl TelemetryHistory {
             }
         }
         (cnt > 0).then(|| sum / cnt as f32)
+    }
+
+    /// Peak positive wattage over the recorded window.
+    pub fn peak_power_watts(&self) -> f32 {
+        self.power_w
+            .iter()
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .fold(0.0f32, f32::max)
     }
 }
 
@@ -243,13 +326,20 @@ pub(crate) fn parse_proc_stat(contents: &str) -> (CpuSample, Vec<CpuSample>) {
     (aggregate, cores)
 }
 
-/// Parsed memory & swap stats in MiB: `(mem_used_mb, mem_total_mb, mem_pct, swap_used_mb, swap_total_mb)`.
-pub(crate) fn parse_proc_meminfo(contents: &str) -> (u64, u64, f32, u64, u64) {
+/// Parsed detailed memory & swap breakdown in MiB from `/proc/meminfo`.
+pub(crate) fn parse_proc_meminfo_detailed(contents: &str) -> MemoryDetail {
     let mut mem_total_kb = 0u64;
     let mut mem_avail_kb = None;
     let mut mem_free_kb = 0u64;
+    let mut buffers_kb = 0u64;
+    let mut cached_kb = 0u64;
+    let mut sreclaimable_kb = 0u64;
+    let mut shmem_kb = 0u64;
+    let mut dirty_kb = 0u64;
+    let mut active_kb = 0u64;
     let mut swap_total_kb = 0u64;
     let mut swap_free_kb = 0u64;
+    let mut swap_cached_kb = 0u64;
 
     for line in contents.lines() {
         let mut parts = line.split_whitespace();
@@ -266,32 +356,85 @@ pub(crate) fn parse_proc_meminfo(contents: &str) -> (u64, u64, f32, u64, u64) {
             "MemTotal:" => mem_total_kb = val,
             "MemAvailable:" => mem_avail_kb = Some(val),
             "MemFree:" => mem_free_kb = val,
+            "Buffers:" => buffers_kb = val,
+            "Cached:" => cached_kb = val,
+            "SReclaimable:" => sreclaimable_kb = val,
+            "Shmem:" => shmem_kb = val,
+            "Dirty:" => dirty_kb = val,
+            "Active:" => active_kb = val,
             "SwapTotal:" => swap_total_kb = val,
             "SwapFree:" => swap_free_kb = val,
+            "SwapCached:" => swap_cached_kb = val,
             _ => {}
         }
     }
 
     let avail_kb = mem_avail_kb.unwrap_or(mem_free_kb).min(mem_total_kb);
     let mem_used_kb = mem_total_kb.saturating_sub(avail_kb);
-    let mem_total_mb = mem_total_kb / 1024;
-    let mem_used_mb = mem_used_kb / 1024;
-    let mem_pct = if mem_total_kb > 0 {
-        (mem_used_kb as f32 / mem_total_kb as f32) * 100.0
+    let total_mb = mem_total_kb / 1024;
+    let available_mb = avail_kb / 1024;
+    let free_mb = mem_free_kb.min(mem_total_kb) / 1024;
+
+    MemoryDetail {
+        used_mb: mem_used_kb / 1024,
+        total_mb,
+        available_mb,
+        free_mb,
+        buffers_mb: buffers_kb / 1024,
+        cached_mb: cached_kb / 1024,
+        sreclaimable_mb: sreclaimable_kb / 1024,
+        shmem_mb: shmem_kb / 1024,
+        dirty_mb: dirty_kb / 1024,
+        active_mb: active_kb / 1024,
+        swap_used_mb: swap_total_kb.saturating_sub(swap_free_kb) / 1024,
+        swap_total_mb: swap_total_kb / 1024,
+        swap_cached_mb: swap_cached_kb / 1024,
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+    }
+}
+
+/// Parsed memory & swap stats in MiB: `(mem_used_mb, mem_total_mb, mem_pct, swap_used_mb, swap_total_mb)`.
+pub(crate) fn parse_proc_meminfo(contents: &str) -> (u64, u64, f32, u64, u64) {
+    let detail = parse_proc_meminfo_detailed(contents);
+    let mem_pct = if detail.total_mb > 0 {
+        ((detail.used_mb as f32 / detail.total_mb as f32) * 100.0).clamp(0.0, 100.0)
     } else {
         0.0
     };
-
-    let swap_total_mb = swap_total_kb / 1024;
-    let swap_used_mb = swap_total_kb.saturating_sub(swap_free_kb) / 1024;
-
     (
-        mem_used_mb,
-        mem_total_mb,
+        detail.used_mb,
+        detail.total_mb,
         mem_pct,
-        swap_used_mb,
-        swap_total_mb,
+        detail.swap_used_mb,
+        detail.swap_total_mb,
     )
+}
+
+/// Parse `/proc/pressure/memory` lines extracting `(some_avg10, full_avg10)`.
+pub(crate) fn parse_proc_pressure(contents: &str) -> (Option<f32>, Option<f32>) {
+    let mut some_avg10 = None;
+    let mut full_avg10 = None;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        let target = if trimmed.starts_with("some ") {
+            &mut some_avg10
+        } else if trimmed.starts_with("full ") {
+            &mut full_avg10
+        } else {
+            continue;
+        };
+        for tok in trimmed.split_whitespace() {
+            if let Some(val_str) = tok.strip_prefix("avg10=") {
+                if let Ok(v) = val_str.parse::<f32>() {
+                    if v.is_finite() && v >= 0.0 {
+                        *target = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    (some_avg10, full_avg10)
 }
 
 /// Network byte counters parsed from `/proc/net/dev`.
@@ -302,9 +445,23 @@ pub(crate) struct NetCounters {
     pub tx_bytes: u64,
 }
 
-/// Parse primary non-loopback interface RX/TX bytes from `/proc/net/dev`.
-pub(crate) fn parse_proc_net_dev(contents: &str) -> Option<NetCounters> {
-    let mut candidates = Vec::new();
+/// Extended per-interface network counters parsed from `/proc/net/dev`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NetIfaceCounters {
+    pub iface: String,
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_errs: u64,
+    pub rx_drop: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_errs: u64,
+    pub tx_drop: u64,
+}
+
+/// Parse all non-loopback interfaces from `/proc/net/dev`, sorted by physical priority then traffic.
+pub(crate) fn parse_all_proc_net_dev(contents: &str) -> Vec<NetIfaceCounters> {
+    let mut out = Vec::new();
     for line in contents.lines().skip(2) {
         let Some((iface_part, stats_part)) = line.split_once(':') else {
             continue;
@@ -318,24 +475,51 @@ pub(crate) fn parse_proc_net_dev(contents: &str) -> Option<NetCounters> {
             .filter_map(|p| p.parse::<u64>().ok())
             .collect();
         if nums.len() >= 9 {
-            candidates.push(NetCounters {
+            out.push(NetIfaceCounters {
                 iface: iface.to_string(),
                 rx_bytes: nums[0],
+                rx_packets: nums[1],
+                rx_errs: nums[2],
+                rx_drop: nums[3],
                 tx_bytes: nums[8],
+                tx_packets: *nums.get(9).unwrap_or(&0),
+                tx_errs: *nums.get(10).unwrap_or(&0),
+                tx_drop: *nums.get(11).unwrap_or(&0),
             });
         }
     }
 
-    // Prefer active traffic interface (e.g. wlo1/eth0/enp*) over idle virtual bridges
-    candidates.into_iter().max_by_key(|c| {
-        let is_physical =
-            c.iface.starts_with("wl") || c.iface.starts_with("en") || c.iface.starts_with("eth");
-        (is_physical as u64, c.rx_bytes.saturating_add(c.tx_bytes))
-    })
+    out.sort_by(|a, b| {
+        let is_physical = |iface: &str| {
+            iface.starts_with("wl") || iface.starts_with("en") || iface.starts_with("eth")
+        };
+        let a_phys = is_physical(&a.iface);
+        let b_phys = is_physical(&b.iface);
+        let a_tot = a.rx_bytes.saturating_add(a.tx_bytes);
+        let b_tot = b.rx_bytes.saturating_add(b.tx_bytes);
+        b_phys
+            .cmp(&a_phys)
+            .then_with(|| b_tot.cmp(&a_tot))
+            .then_with(|| a.iface.cmp(&b.iface))
+    });
+    out
+}
+
+/// Parse primary non-loopback interface RX/TX bytes from `/proc/net/dev`.
+pub(crate) fn parse_proc_net_dev(contents: &str) -> Option<NetCounters> {
+    parse_all_proc_net_dev(contents)
+        .into_iter()
+        .next()
+        .map(|c| NetCounters {
+            iface: c.iface,
+            rx_bytes: c.rx_bytes,
+            tx_bytes: c.tx_bytes,
+        })
 }
 
 enum TelemetryIntent {
     Refresh,
+    SelectNetIface(Option<String>),
     Shutdown,
 }
 
@@ -376,6 +560,12 @@ impl TelemetryHandle {
 
     pub fn refresh(&self) {
         let _ = self.intent_tx.try_send(TelemetryIntent::Refresh);
+    }
+
+    pub fn select_net_iface(&self, iface: Option<String>) {
+        let _ = self
+            .intent_tx
+            .try_send(TelemetryIntent::SelectNetIface(iface));
     }
 
     pub fn try_recv(&mut self) -> Option<TelemetrySnapshot> {
@@ -451,7 +641,9 @@ async fn detect_gpu_name() -> String {
 struct PollerState {
     prev_cpu_agg: Option<CpuSample>,
     prev_cpu_cores: Vec<CpuSample>,
-    prev_net: Option<NetCounters>,
+    prev_net_full: Option<NetIfaceCounters>,
+    pinned_net_iface: Option<String>,
+    prev_rapl: Option<(u64, u64)>,
     prev_time: Option<Instant>,
     static_info: StaticSystemInfo,
 }
@@ -467,7 +659,9 @@ impl LiveSampler {
         let mut poller = PollerState {
             prev_cpu_agg: None,
             prev_cpu_cores: Vec::new(),
-            prev_net: None,
+            prev_net_full: None,
+            pinned_net_iface: None,
+            prev_rapl: None,
             prev_time: None,
             static_info,
         };
@@ -495,7 +689,9 @@ async fn run_telemetry_actor(
     let mut poller = PollerState {
         prev_cpu_agg: None,
         prev_cpu_cores: Vec::new(),
-        prev_net: None,
+        prev_net_full: None,
+        pinned_net_iface: None,
+        prev_rapl: None,
         prev_time: None,
         static_info,
     };
@@ -518,6 +714,12 @@ async fn run_telemetry_actor(
             Some(intent) = intent_rx.recv() => {
                 match intent {
                     TelemetryIntent::Refresh => {
+                        let snap = collect_snapshot(&mut poller);
+                        let _ = tx.send(snap);
+                    }
+                    TelemetryIntent::SelectNetIface(choice) => {
+                        poller.pinned_net_iface = choice;
+                        poller.prev_net_full = None;
                         let snap = collect_snapshot(&mut poller);
                         let _ = tx.send(snap);
                     }
@@ -584,14 +786,29 @@ fn collect_snapshot(poller: &mut PollerState) -> TelemetrySnapshot {
         snap.available_governors = govs.split_whitespace().map(|s| s.to_string()).collect();
     }
 
-    // Memory
+    // Memory & Swap & PSI pressure
     if let Ok(mem_str) = fs::read_to_string("/proc/meminfo") {
-        let (used, total, pct, swap_used, swap_total) = parse_proc_meminfo(&mem_str);
-        snap.mem_used_mb = used;
-        snap.mem_total_mb = total;
-        snap.mem_pct = pct;
-        snap.swap_used_mb = swap_used;
-        snap.swap_total_mb = swap_total;
+        let mut detail = parse_proc_meminfo_detailed(&mem_str);
+        if let Ok(psi_str) = fs::read_to_string("/proc/pressure/memory") {
+            let (some_avg10, full_avg10) = parse_proc_pressure(&psi_str);
+            detail.psi_some_avg10 = some_avg10;
+            detail.psi_full_avg10 = full_avg10;
+        }
+        snap.mem_used_mb = detail.used_mb;
+        snap.mem_total_mb = detail.total_mb;
+        snap.mem_pct = if detail.total_mb > 0 {
+            ((detail.used_mb as f32 / detail.total_mb as f32) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        snap.swap_used_mb = detail.swap_used_mb;
+        snap.swap_total_mb = detail.swap_total_mb;
+        snap.swap_pct = if detail.swap_total_mb > 0 {
+            ((detail.swap_used_mb as f32 / detail.swap_total_mb as f32) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        snap.mem_detail = detail;
     }
 
     // Load average & uptime
@@ -608,27 +825,78 @@ fn collect_snapshot(poller: &mut PollerState) -> TelemetrySnapshot {
         }
     }
 
-    // Network throughput
+    // Network throughput, PPS, errors & link speed
     if let Ok(net_str) = fs::read_to_string("/proc/net/dev") {
-        if let Some(cur) = parse_proc_net_dev(&net_str) {
+        let all_ifaces = parse_all_proc_net_dev(&net_str);
+        snap.net_ifaces = all_ifaces.iter().map(|c| c.iface.clone()).collect();
+        let chosen = poller
+            .pinned_net_iface
+            .as_deref()
+            .and_then(|pin| all_ifaces.iter().find(|c| c.iface == pin))
+            .or_else(|| all_ifaces.first())
+            .cloned();
+        if let Some(cur) = chosen {
             snap.net_iface = cur.iface.clone();
-            if let Some(prev) = &poller.prev_net {
+            snap.net_rx_bytes_total = cur.rx_bytes;
+            snap.net_tx_bytes_total = cur.tx_bytes;
+            snap.net_rx_errors = cur.rx_errs.saturating_add(cur.rx_drop);
+            snap.net_tx_errors = cur.tx_errs.saturating_add(cur.tx_drop);
+            snap.net_link_speed_mbps = read_net_link_speed_mbps(&cur.iface);
+            if let Some(prev) = &poller.prev_net_full {
                 if prev.iface == cur.iface {
                     let drx = cur.rx_bytes.saturating_sub(prev.rx_bytes) as f32;
                     let dtx = cur.tx_bytes.saturating_sub(prev.tx_bytes) as f32;
+                    let drx_p = cur.rx_packets.saturating_sub(prev.rx_packets) as f32;
+                    let dtx_p = cur.tx_packets.saturating_sub(prev.tx_packets) as f32;
                     snap.net_rx_kbs = (drx / 1024.0) / elapsed_secs;
                     snap.net_tx_kbs = (dtx / 1024.0) / elapsed_secs;
+                    snap.net_rx_pps = drx_p / elapsed_secs;
+                    snap.net_tx_pps = dtx_p / elapsed_secs;
                 }
             }
-            poller.prev_net = Some(cur);
+            poller.prev_net_full = Some(cur);
         }
     }
 
     // Hwmon sensors (temps & fans)
     read_hwmon_sensors(&mut snap);
 
-    // Battery & AC
+    // Battery, AC & optional readable RAPL fallback
     snap.battery = read_battery_telemetry();
+    if let Some((cur_uj, max_uj)) = read_rapl_energy_uj() {
+        if let Some((prev_uj, prev_max)) = poller.prev_rapl {
+            let range = if max_uj > 0 { max_uj } else { prev_max };
+            let delta_uj = if cur_uj >= prev_uj {
+                cur_uj - prev_uj
+            } else if range > prev_uj {
+                (range - prev_uj).saturating_add(cur_uj)
+            } else {
+                0
+            };
+            if delta_uj > 0 {
+                let watts = (delta_uj as f32 / 1_000_000.0) / elapsed_secs;
+                if watts.is_finite() && watts <= 300.0 {
+                    snap.cpu_pkg_power_watts = Some(watts);
+                }
+            }
+        }
+        poller.prev_rapl = Some((cur_uj, max_uj));
+    }
+
+    snap.power_source =
+        if snap.battery.present && !snap.battery.ac_online && snap.battery.power_watts > 0.05 {
+            PowerSource::BatteryDischarge
+        } else if snap.battery.present
+            && snap.battery.ac_online
+            && snap.battery.status.eq_ignore_ascii_case("Charging")
+            && snap.battery.power_watts > 0.05
+        {
+            PowerSource::BatteryCharge
+        } else if snap.cpu_pkg_power_watts.is_some() {
+            PowerSource::CpuRapl
+        } else {
+            PowerSource::AcBypass
+        };
 
     // Backlight & keyboard backlight
     snap.backlight_pct = read_backlight_pct();
@@ -786,9 +1054,24 @@ fn read_battery_telemetry() -> BatteryTelemetry {
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(0.0);
 
-            info.energy_wh = energy_uwh / 1_000_000.0;
-            info.energy_full_wh = energy_full_uwh / 1_000_000.0;
-            info.energy_design_wh = energy_design_uwh / 1_000_000.0;
+            if energy_full_uwh > 0.0 {
+                info.energy_wh = energy_uwh / 1_000_000.0;
+                info.energy_full_wh = energy_full_uwh / 1_000_000.0;
+                info.energy_design_wh = energy_design_uwh / 1_000_000.0;
+            } else if voltage_uv > 0.0 {
+                let charge_uah = read_trimmed_path(&path.join("charge_now"))
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let charge_full_uah = read_trimmed_path(&path.join("charge_full"))
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let charge_design_uah = read_trimmed_path(&path.join("charge_full_design"))
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                info.energy_wh = (charge_uah * voltage_uv) / 1_000_000_000_000.0;
+                info.energy_full_wh = (charge_full_uah * voltage_uv) / 1_000_000_000_000.0;
+                info.energy_design_wh = (charge_design_uah * voltage_uv) / 1_000_000_000_000.0;
+            }
             info.health_pct = if info.energy_design_wh > 0.0 {
                 ((info.energy_full_wh / info.energy_design_wh) * 100.0).clamp(0.0, 100.0)
             } else {
@@ -838,6 +1121,25 @@ fn read_kbd_backlight() -> (Option<u8>, u8) {
         }
     }
     (None, 3)
+}
+
+fn read_net_link_speed_mbps(iface: &str) -> Option<u32> {
+    if iface.is_empty() {
+        return None;
+    }
+    let path = Path::new("/sys/class/net").join(iface).join("speed");
+    let raw = read_trimmed_path(&path)?.parse::<i32>().ok()?;
+    (raw > 0).then_some(raw as u32)
+}
+
+fn read_rapl_energy_uj() -> Option<(u64, u64)> {
+    let energy = read_trimmed("/sys/class/powercap/intel-rapl:0/energy_uj")?
+        .parse::<u64>()
+        .ok()?;
+    let max_range = read_trimmed("/sys/class/powercap/intel-rapl:0/max_energy_range_uj")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((energy, max_range))
 }
 
 fn read_trimmed(path: &str) -> Option<String> {

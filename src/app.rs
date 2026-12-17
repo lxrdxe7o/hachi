@@ -38,7 +38,9 @@ use crate::ui::views_media_net::{render_media_net_view, MediaNetViewProps};
 use crate::ui::views_processes::{
     render_processes_view, ProcessHitboxes, ProcessModal, ProcessesViewProps,
 };
-use crate::ui::views_system::{render_system_view, SystemViewProps, SYSTEM_ACTIONS};
+use crate::ui::views_system::{
+    render_system_view, SystemPanelHitboxes, SystemViewProps, SYSTEM_ACTIONS,
+};
 use crate::ui::views_toolbox::{render_toolbox_view, ToolboxViewProps};
 use crate::ui::widgets::{
     filter_commands, render_diagnostics_banner, render_toast_banner, ActiveTab, BatteryKatana,
@@ -47,7 +49,8 @@ use crate::ui::widgets::{
 };
 use crate::ui::{
     AmbientEngine, AmbientMode, ChassisBlueprint, ChassisNode, EffectManager, FontFilterTab,
-    FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet, UiDensity,
+    FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet, MemNetGraphMode,
+    UiDensity,
 };
 
 /// Legacy focus enum kept for compatibility
@@ -95,9 +98,15 @@ pub struct UiSprings {
     pub audio_source_vol: SpringValue,
     pub cpu_pct: SpringValue,
     pub mem_pct: SpringValue,
+    pub swap_pct: SpringValue,
+    pub mem_cache_pct: SpringValue,
+    pub mem_peak_pct: f32,
     pub cpu_temp: SpringValue,
     pub cpu_freq: SpringValue,
     pub fan_rpm: SpringValue,
+    pub power_watts: SpringValue,
+    pub net_rx_kbs: SpringValue,
+    pub net_tx_kbs: SpringValue,
     pub per_core_pct: Vec<SpringValue>,
     pub per_core_peaks: Vec<f32>,
 }
@@ -113,9 +122,15 @@ impl Default for UiSprings {
             audio_source_vol: SpringValue::standard(50.0),
             cpu_pct: SpringValue::standard(0.0),
             mem_pct: SpringValue::standard(0.0),
+            swap_pct: SpringValue::standard(0.0),
+            mem_cache_pct: SpringValue::standard(0.0),
+            mem_peak_pct: 0.0,
             cpu_temp: SpringValue::standard(45.0),
             cpu_freq: SpringValue::standard(1500.0),
             fan_rpm: SpringValue::standard(0.0),
+            power_watts: SpringValue::standard(0.0),
+            net_rx_kbs: SpringValue::standard(0.0),
+            net_tx_kbs: SpringValue::standard(0.0),
             per_core_pct: Vec::new(),
             per_core_peaks: Vec::new(),
         }
@@ -132,9 +147,19 @@ impl UiSprings {
         self.audio_source_vol.update_or_snap(dt, reduced_motion);
         self.cpu_pct.update_or_snap(dt, reduced_motion);
         self.mem_pct.update_or_snap(dt, reduced_motion);
+        self.swap_pct.update_or_snap(dt, reduced_motion);
+        self.mem_cache_pct.update_or_snap(dt, reduced_motion);
+        if reduced_motion {
+            self.mem_peak_pct = self.mem_pct.value();
+        } else {
+            self.mem_peak_pct = (self.mem_peak_pct - dt * 0.25).max(self.mem_pct.value());
+        }
         self.cpu_temp.update_or_snap(dt, reduced_motion);
         self.cpu_freq.update_or_snap(dt, reduced_motion);
         self.fan_rpm.update_or_snap(dt, reduced_motion);
+        self.power_watts.update_or_snap(dt, reduced_motion);
+        self.net_rx_kbs.update_or_snap(dt, reduced_motion);
+        self.net_tx_kbs.update_or_snap(dt, reduced_motion);
         for (i, spring) in self.per_core_pct.iter_mut().enumerate() {
             spring.update_or_snap(dt, reduced_motion);
             if let Some(peak) = self.per_core_peaks.get_mut(i) {
@@ -156,9 +181,14 @@ impl UiSprings {
             && self.audio_source_vol.is_settled()
             && self.cpu_pct.is_settled()
             && self.mem_pct.is_settled()
+            && self.swap_pct.is_settled()
+            && self.mem_cache_pct.is_settled()
             && self.cpu_temp.is_settled()
             && self.cpu_freq.is_settled()
             && self.fan_rpm.is_settled()
+            && self.power_watts.is_settled()
+            && self.net_rx_kbs.is_settled()
+            && self.net_tx_kbs.is_settled()
             && self.per_core_pct.iter().all(|s| s.is_settled()))
     }
 }
@@ -376,6 +406,16 @@ pub struct App {
     pub diag_dismissed: bool,
     pub which_key_open: bool,
     pub scrub_offset: Option<usize>,
+    pub mem_net_mode: MemNetGraphMode,
+    pub mem_net_log_scale: bool,
+    pub selected_net_iface: Option<String>,
+    pub net_session_rx_bytes: u64,
+    pub net_session_tx_bytes: u64,
+    net_last_iface: String,
+    net_last_rx_total: u64,
+    net_last_tx_total: u64,
+    pub net_session_peak_rx: f32,
+    pub net_session_peak_tx: f32,
     aura_color_idx: usize,
     thermal_aura_accum: f32,
     last_thermal_rgb: (u8, u8, u8),
@@ -474,6 +514,7 @@ impl App {
         app.mpris = DemoSim::seed_mpris();
         app.spectrum.step_demo(0.5, 0.72, false, 0.016, false);
         app.demo = Some(DemoSim::new());
+        app.record_telemetry_metrics();
         app.sync_springs();
         app.apply_config_and_overrides(&cfg, &overrides);
         app.init_ambient(120, 40);
@@ -573,6 +614,16 @@ impl App {
             diag_dismissed: false,
             which_key_open: false,
             scrub_offset: None,
+            mem_net_mode: MemNetGraphMode::NetMirror,
+            mem_net_log_scale: true,
+            selected_net_iface: None,
+            net_session_rx_bytes: 0,
+            net_session_tx_bytes: 0,
+            net_last_iface: String::new(),
+            net_last_rx_total: 0,
+            net_last_tx_total: 0,
+            net_session_peak_rx: 0.0,
+            net_session_peak_tx: 0.0,
             aura_color_idx: 0,
             thermal_aura_accum: 0.0,
             last_thermal_rgb: (0, 0, 0),
@@ -841,6 +892,7 @@ impl App {
             self.telemetry = snap;
             self.telemetry_pulse_age = 0.0;
             self.last_telemetry_seq = self.history.sample_seq;
+            self.record_telemetry_metrics();
             self.sync_springs();
         }
 
@@ -1082,6 +1134,22 @@ impl App {
             .cpu_pct
             .set_target(self.telemetry.cpu_usage_pct);
         self.springs.mem_pct.set_target(self.telemetry.mem_pct);
+        self.springs.swap_pct.set_target(self.telemetry.swap_pct);
+        self.springs
+            .mem_cache_pct
+            .set_target(self.telemetry.mem_detail.cache_reclaimable_pct());
+        let eff_pwr = if self.telemetry.battery.power_watts > 0.05 {
+            self.telemetry.battery.power_watts
+        } else {
+            self.telemetry.cpu_pkg_power_watts.unwrap_or(0.0)
+        };
+        self.springs.power_watts.set_target(eff_pwr);
+        self.springs
+            .net_rx_kbs
+            .set_target(self.telemetry.net_rx_kbs);
+        self.springs
+            .net_tx_kbs
+            .set_target(self.telemetry.net_tx_kbs);
         self.springs
             .cpu_temp
             .set_target(self.telemetry.cpu_temp_c.unwrap_or(45.0));
@@ -1134,6 +1202,7 @@ impl App {
                     self.proc_tab.sync_selection();
                     self.sync_process_detail_springs();
                 }
+                self.record_telemetry_metrics();
                 self.sync_springs();
             }
         }
@@ -2426,6 +2495,85 @@ impl App {
         }
     }
 
+    fn record_telemetry_metrics(&mut self) {
+        let iface = &self.telemetry.net_iface;
+        if iface != &self.net_last_iface {
+            self.net_last_iface = iface.clone();
+            self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+            self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+        } else {
+            if self.telemetry.net_rx_bytes_total >= self.net_last_rx_total {
+                self.net_session_rx_bytes = self
+                    .net_session_rx_bytes
+                    .saturating_add(self.telemetry.net_rx_bytes_total - self.net_last_rx_total);
+            }
+            if self.telemetry.net_tx_bytes_total >= self.net_last_tx_total {
+                self.net_session_tx_bytes = self
+                    .net_session_tx_bytes
+                    .saturating_add(self.telemetry.net_tx_bytes_total - self.net_last_tx_total);
+            }
+            self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+            self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+        }
+        if self.telemetry.net_rx_kbs.is_finite() {
+            self.net_session_peak_rx = self.net_session_peak_rx.max(self.telemetry.net_rx_kbs);
+        }
+        if self.telemetry.net_tx_kbs.is_finite() {
+            self.net_session_peak_tx = self.net_session_peak_tx.max(self.telemetry.net_tx_kbs);
+        }
+        if self.telemetry.mem_pct.is_finite() {
+            self.springs.mem_peak_pct = self.springs.mem_peak_pct.max(self.telemetry.mem_pct);
+        }
+    }
+
+    fn cycle_net_iface(&mut self) {
+        let ifaces = &self.telemetry.net_ifaces;
+        let next: Option<String> = if ifaces.is_empty() {
+            None
+        } else if let Some(cur) = &self.selected_net_iface {
+            if let Some(pos) = ifaces.iter().position(|n| n == cur) {
+                if pos + 1 < ifaces.len() {
+                    Some(ifaces[pos + 1].clone())
+                } else {
+                    None
+                }
+            } else {
+                Some(ifaces[0].clone())
+            }
+        } else {
+            Some(ifaces[0].clone())
+        };
+
+        self.selected_net_iface = next.clone();
+        self.history.clear_net();
+        self.net_session_rx_bytes = 0;
+        self.net_session_tx_bytes = 0;
+        self.net_session_peak_rx = 0.0;
+        self.net_session_peak_tx = 0.0;
+        self.net_last_iface.clear();
+        self.springs.net_rx_kbs.snap(0.0);
+        self.springs.net_tx_kbs.snap(0.0);
+
+        if self.demo.is_some() {
+            let target_iface = next
+                .clone()
+                .or_else(|| self.telemetry.net_ifaces.first().cloned())
+                .unwrap_or_else(|| "wlo1".into());
+            self.telemetry.net_iface = target_iface;
+            self.net_last_iface = self.telemetry.net_iface.clone();
+            self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+            self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+        } else {
+            self.telemetry_handle.select_net_iface(next.clone());
+        }
+
+        let label = next.as_deref().unwrap_or("Auto");
+        if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(format!("Net Interface -> {}", label), false);
+    }
+
     fn handle_system_key(&mut self, key: KeyEvent) {
         match self.current_panel() {
             0 => match key.code {
@@ -2443,6 +2591,67 @@ impl App {
                 }
                 KeyCode::Enter | KeyCode::Char('0') => {
                     self.scrub_offset = None;
+                }
+                _ => {}
+            },
+            1 => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let max_back = self.history.cpu.len().saturating_sub(1);
+                    if max_back > 0 {
+                        let cur = self.scrub_offset.unwrap_or(0);
+                        self.scrub_offset = Some((cur + 1).min(max_back));
+                    }
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(cur) = self.scrub_offset {
+                        self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('0') => {
+                    self.scrub_offset = None;
+                }
+                KeyCode::Char('v') | KeyCode::Down | KeyCode::Char('j') => {
+                    self.mem_net_mode = self.mem_net_mode.next();
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.primary);
+                    }
+                    self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.mem_net_mode = self.mem_net_mode.prev();
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.primary);
+                    }
+                    self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+                }
+                KeyCode::Char('g') => {
+                    self.mem_net_log_scale = !self.mem_net_log_scale;
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.accent);
+                    }
+                    self.set_toast(
+                        format!(
+                            "Net Scale -> {}",
+                            if self.mem_net_log_scale {
+                                "Symlog"
+                            } else {
+                                "Linear"
+                            }
+                        ),
+                        false,
+                    );
+                }
+                KeyCode::Char('i') => {
+                    self.cycle_net_iface();
+                }
+                KeyCode::Char('c') => {
+                    self.net_session_rx_bytes = 0;
+                    self.net_session_tx_bytes = 0;
+                    self.net_session_peak_rx = 0.0;
+                    self.net_session_peak_tx = 0.0;
+                    self.net_last_rx_total = self.telemetry.net_rx_bytes_total;
+                    self.net_last_tx_total = self.telemetry.net_tx_bytes_total;
+                    self.set_toast("Net session counters reset", false);
                 }
                 _ => {}
             },
@@ -3150,6 +3359,45 @@ impl App {
                     self.hardware_show_chassis = !self.hardware_show_chassis;
                     return;
                 }
+                if self.active_tab == ActiveTab::System
+                    && self.hitboxes.sys_mem_mode_chip_rect.contains(pos)
+                {
+                    self.panel_focus[ActiveTab::System.index()] = 1;
+                    self.mem_net_mode = self.mem_net_mode.next();
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.primary);
+                    }
+                    self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+                    return;
+                }
+                if self.active_tab == ActiveTab::System
+                    && self.hitboxes.sys_mem_scale_chip_rect.contains(pos)
+                {
+                    self.panel_focus[ActiveTab::System.index()] = 1;
+                    self.mem_net_log_scale = !self.mem_net_log_scale;
+                    if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                        self.effects.trigger_focus_glint(r, self.theme.accent);
+                    }
+                    self.set_toast(
+                        format!(
+                            "Net Scale -> {}",
+                            if self.mem_net_log_scale {
+                                "Symlog"
+                            } else {
+                                "Linear"
+                            }
+                        ),
+                        false,
+                    );
+                    return;
+                }
+                if self.active_tab == ActiveTab::System
+                    && self.hitboxes.sys_net_iface_chip_rect.contains(pos)
+                {
+                    self.panel_focus[ActiveTab::System.index()] = 1;
+                    self.cycle_net_iface();
+                    return;
+                }
                 if self.active_tab == ActiveTab::Overview
                     && !self.overview_show_chassis
                     && self.hitboxes.fan_graph_rect.contains(pos)
@@ -3250,6 +3498,13 @@ impl App {
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
                 }
+                ActiveTab::System if self.current_panel() == 1 => {
+                    if let Some(cur) = self.scrub_offset {
+                        self.scrub_offset = if cur <= 1 { None } else { Some(cur - 1) };
+                    } else {
+                        self.mem_net_mode = self.mem_net_mode.prev();
+                    }
+                }
                 ActiveTab::Processes => {
                     self.proc_tab.selected_idx = self.proc_tab.selected_idx.saturating_sub(3);
                     self.proc_tab.sync_selection();
@@ -3278,6 +3533,16 @@ impl App {
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
                     self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
+                }
+                ActiveTab::System if self.current_panel() == 1 => {
+                    if let Some(cur) = self.scrub_offset {
+                        let max_back = self.history.cpu.len().saturating_sub(1);
+                        if max_back > 0 {
+                            self.scrub_offset = Some((cur + 1).min(max_back));
+                        }
+                    } else {
+                        self.mem_net_mode = self.mem_net_mode.next();
+                    }
                 }
                 ActiveTab::Processes => {
                     let max_idx = self.proc_tab.cached_visible_rows().len().saturating_sub(1);
@@ -3713,6 +3978,39 @@ impl App {
             "which_key_open" => {
                 self.which_key_open = true;
             }
+            "mem_net_mode_cycle" => {
+                self.switch_tab(ActiveTab::System);
+                self.panel_focus[ActiveTab::System.index()] = 1;
+                self.mem_net_mode = self.mem_net_mode.next();
+                if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                    self.effects.trigger_focus_glint(r, self.theme.primary);
+                }
+                self.set_toast(format!("Scope Mode -> {}", self.mem_net_mode.name()), false);
+            }
+            "mem_net_scale_toggle" => {
+                self.switch_tab(ActiveTab::System);
+                self.panel_focus[ActiveTab::System.index()] = 1;
+                self.mem_net_log_scale = !self.mem_net_log_scale;
+                if let Some(&r) = self.hitboxes.panel_rects.get(1) {
+                    self.effects.trigger_focus_glint(r, self.theme.accent);
+                }
+                self.set_toast(
+                    format!(
+                        "Net Scale -> {}",
+                        if self.mem_net_log_scale {
+                            "Symlog"
+                        } else {
+                            "Linear"
+                        }
+                    ),
+                    false,
+                );
+            }
+            "net_iface_cycle" => {
+                self.switch_tab(ActiveTab::System);
+                self.panel_focus[ActiveTab::System.index()] = 1;
+                self.cycle_net_iface();
+            }
             _ => {}
         }
     }
@@ -3731,6 +4029,9 @@ impl App {
         self.hitboxes.battery_blade_rect = Rect::ZERO;
         self.hitboxes.overview_mode_chip_rect = Rect::ZERO;
         self.hitboxes.hw_sensor_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.sys_mem_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.sys_mem_scale_chip_rect = Rect::ZERO;
+        self.hitboxes.sys_net_iface_chip_rect = Rect::ZERO;
         self.hitboxes.diag_fix_rect = Rect::ZERO;
         self.hitboxes.diag_dismiss_rect = Rect::ZERO;
 
@@ -3902,37 +4203,58 @@ impl App {
                     icons: &icons,
                 },
             ),
-            ActiveTab::System => render_system_view(
-                content_inner,
-                buf,
-                &SystemViewProps {
-                    hardware: &self.state,
-                    telemetry: &self.telemetry,
-                    history: &self.history,
-                    tools: &self.tools,
-                    focused_panel: self.current_panel(),
-                    action_idx: self.action_idx,
-                    cpu_anim: self.springs.cpu_pct.value(),
-                    mem_anim: self.springs.mem_pct.value(),
-                    temp_anim: self.springs.cpu_temp.value(),
-                    telemetry_pulse_age: self.telemetry_pulse_age,
-                    per_core_anim: &self.springs.per_core_pct,
-                    per_core_peaks: &self.springs.per_core_peaks,
-                    phase_secs: self.phase_secs,
-                    reduced_motion: self.reduced_motion,
-                    palette: &self.theme,
-                    icons: &icons,
-                    active_font: &self.fonts.active_family,
-                    active_font_size: self.fonts.active_size,
-                    glyph_mode: self.glyph_mode,
-                    header_style: self.header_style,
-                    density: self.density,
-                    ambient_mode,
-                    theme_name: self.active_theme_name(),
-                    zoomed_panel: self.zoomed_panel,
-                    scrub_offset: self.scrub_offset,
-                },
-            ),
+            ActiveTab::System => {
+                let mut sys_hits = SystemPanelHitboxes::default();
+                let rects = render_system_view(
+                    content_inner,
+                    buf,
+                    &SystemViewProps {
+                        hardware: &self.state,
+                        telemetry: &self.telemetry,
+                        history: &self.history,
+                        tools: &self.tools,
+                        focused_panel: self.current_panel(),
+                        action_idx: self.action_idx,
+                        cpu_anim: self.springs.cpu_pct.value(),
+                        mem_anim: self.springs.mem_pct.value(),
+                        swap_anim: self.springs.swap_pct.value(),
+                        mem_cache_anim: self.springs.mem_cache_pct.value(),
+                        mem_peak_pct: self.springs.mem_peak_pct,
+                        temp_anim: self.springs.cpu_temp.value(),
+                        power_anim: self.springs.power_watts.value(),
+                        net_rx_anim: self.springs.net_rx_kbs.value(),
+                        net_tx_anim: self.springs.net_tx_kbs.value(),
+                        telemetry_pulse_age: self.telemetry_pulse_age,
+                        per_core_anim: &self.springs.per_core_pct,
+                        per_core_peaks: &self.springs.per_core_peaks,
+                        phase_secs: self.phase_secs,
+                        reduced_motion: self.reduced_motion,
+                        palette: &self.theme,
+                        icons: &icons,
+                        active_font: &self.fonts.active_family,
+                        active_font_size: self.fonts.active_size,
+                        glyph_mode: self.glyph_mode,
+                        header_style: self.header_style,
+                        density: self.density,
+                        ambient_mode,
+                        theme_name: self.active_theme_name(),
+                        zoomed_panel: self.zoomed_panel,
+                        scrub_offset: self.scrub_offset,
+                        mem_net_mode: self.mem_net_mode,
+                        mem_net_log_scale: self.mem_net_log_scale,
+                        net_iface_pinned: self.selected_net_iface.is_some(),
+                        net_session_rx_bytes: self.net_session_rx_bytes,
+                        net_session_tx_bytes: self.net_session_tx_bytes,
+                        net_session_peak_rx: self.net_session_peak_rx,
+                        net_session_peak_tx: self.net_session_peak_tx,
+                    },
+                    &mut sys_hits,
+                );
+                self.hitboxes.sys_mem_mode_chip_rect = sys_hits.mem_mode_chip_rect;
+                self.hitboxes.sys_mem_scale_chip_rect = sys_hits.mem_scale_chip_rect;
+                self.hitboxes.sys_net_iface_chip_rect = sys_hits.net_iface_chip_rect;
+                rects
+            }
             ActiveTab::Processes => {
                 let _ = self.proc_tab.cached_visible_rows();
                 let snap = self.proc_tab.active_snapshot();

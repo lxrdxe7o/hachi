@@ -3,23 +3,33 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Sparkline, Widget},
 };
 
 use crate::cli_tools::ToolsState;
 use crate::daemon::HardwareState;
 use crate::fonts::format_pt_size;
-use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
+use crate::telemetry::{PowerSource, TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
-    draw_divider, draw_scrollbar, draw_smooth_bar, format_rate_kbs, format_uptime, pulse_color,
-    truncate_chars, SpringValue,
+    draw_divider, draw_scrollbar, draw_smooth_bar, format_bytes_compact, format_rate_compact,
+    format_rate_kbs, format_uptime, pulse_color, truncate_chars, SpringValue,
 };
 use crate::ui::effects::AmbientMode;
 use crate::ui::header_art::HeaderLogoStyle;
 use crate::ui::icons::{GlyphMode, IconSet};
+use crate::ui::mem_net_graph::{
+    draw_segmented_memory_bar, render_mem_net_scope, MemNetGraphMode, MemNetGraphProps,
+};
 use crate::ui::telemetry_graph::{render_telemetry_scope, TelemetryGraphProps};
 use crate::ui::theme::{ThemePalette, UiDensity};
 use crate::ui::widgets::{hint_spans, render_panel_block};
+
+/// Interactive clickable regions exposed by System Tab panels.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemPanelHitboxes {
+    pub mem_mode_chip_rect: Rect,
+    pub mem_scale_chip_rect: Rect,
+    pub net_iface_chip_rect: Rect,
+}
 
 pub struct SystemViewProps<'a> {
     pub hardware: &'a HardwareState,
@@ -30,7 +40,13 @@ pub struct SystemViewProps<'a> {
     pub action_idx: usize,
     pub cpu_anim: f32,
     pub mem_anim: f32,
+    pub swap_anim: f32,
+    pub mem_cache_anim: f32,
+    pub mem_peak_pct: f32,
     pub temp_anim: f32,
+    pub power_anim: f32,
+    pub net_rx_anim: f32,
+    pub net_tx_anim: f32,
     pub telemetry_pulse_age: f32,
     pub per_core_anim: &'a [SpringValue],
     pub per_core_peaks: &'a [f32],
@@ -47,6 +63,13 @@ pub struct SystemViewProps<'a> {
     pub theme_name: &'a str,
     pub zoomed_panel: Option<usize>,
     pub scrub_offset: Option<usize>,
+    pub mem_net_mode: MemNetGraphMode,
+    pub mem_net_log_scale: bool,
+    pub net_iface_pinned: bool,
+    pub net_session_rx_bytes: u64,
+    pub net_session_tx_bytes: u64,
+    pub net_session_peak_rx: f32,
+    pub net_session_peak_tx: f32,
 }
 
 pub const SYSTEM_ACTIONS: [(&str, &str); 11] = [
@@ -64,7 +87,12 @@ pub const SYSTEM_ACTIONS: [(&str, &str); 11] = [
 ];
 
 /// Render Tab 4 (System & Telemetry) as a 2x2 grid (or zoomed panel) and return panel Rects.
-pub fn render_system_view(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_>) -> Vec<Rect> {
+pub fn render_system_view(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &SystemViewProps<'_>,
+    hitboxes: &mut SystemPanelHitboxes,
+) -> Vec<Rect> {
     if area.width < 16 || area.height < 6 {
         return Vec::new();
     }
@@ -76,7 +104,7 @@ pub fn render_system_view(area: Rect, buf: &mut Buffer, props: &SystemViewProps<
         }
         match zoomed {
             0 => render_cpu_canvas_panel(area, buf, props, true),
-            1 => render_mem_net_panel(area, buf, props, true),
+            1 => render_mem_net_panel(area, buf, props, true, hitboxes),
             2 => render_daemons_panel(area, buf, props, true),
             3 => render_actions_matrix_panel(area, buf, props, true),
             _ => {}
@@ -103,7 +131,7 @@ pub fn render_system_view(area: Rect, buf: &mut Buffer, props: &SystemViewProps<
         .split(rows[1]);
 
     render_cpu_canvas_panel(top_cols[0], buf, props, props.focused_panel == 0);
-    render_mem_net_panel(top_cols[1], buf, props, props.focused_panel == 1);
+    render_mem_net_panel(top_cols[1], buf, props, props.focused_panel == 1, hitboxes);
     render_daemons_panel(bot_cols[0], buf, props, props.focused_panel == 2);
     render_actions_matrix_panel(bot_cols[1], buf, props, props.focused_panel == 3);
 
@@ -489,13 +517,145 @@ fn min_avg_max(iter: impl Iterator<Item = f32>) -> Option<(f32, f32, f32)> {
     }
 }
 
-fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_>, focused: bool) {
+fn format_eta_hm(hours: f32) -> String {
+    if !hours.is_finite() || hours <= 0.0 || hours > 99.0 {
+        return "--".into();
+    }
+    let total_mins = (hours * 60.0).round() as u32;
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h > 0 {
+        format!("~{}h{:02}m", h, m)
+    } else {
+        format!("~{}m", m.max(1))
+    }
+}
+
+fn render_mem_net_panel(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &SystemViewProps<'_>,
+    focused: bool,
+    hitboxes: &mut SystemPanelHitboxes,
+) {
+    let ascii = props.glyph_mode == GlyphMode::Ascii;
+    let swatch_line = if ascii { "-" } else { "━" };
+    let swatch_dash = if ascii { "~" } else { "┄" };
+
+    let mut bottom_spans = vec![Span::raw(" ")];
+    if focused {
+        if props.scrub_offset.is_some() {
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scrub ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("Enter/0", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Live ", props.palette.dim_style()));
+        } else if area.width >= 58 {
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Mode ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("g", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scale ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("i", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Net ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scrub ", props.palette.dim_style()));
+        } else if area.width >= 46 {
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Mode ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("g", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scale ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scrub ", props.palette.dim_style()));
+        } else {
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scrub ", props.palette.dim_style()));
+        }
+    }
+
+    match props.mem_net_mode {
+        MemNetGraphMode::NetMirror => {
+            bottom_spans.push(Span::styled(
+                format!("{swatch_line} "),
+                Style::default()
+                    .fg(props.palette.primary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bottom_spans.push(Span::styled(
+                if ascii { "vRX" } else { "↓RX" },
+                props.palette.dim_style(),
+            ));
+            bottom_spans.push(Span::styled(
+                format!(" {swatch_line} "),
+                Style::default()
+                    .fg(props.palette.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bottom_spans.push(Span::styled(
+                if ascii { "^TX" } else { "↑TX" },
+                props.palette.dim_style(),
+            ));
+            if area.width >= 44 && !focused {
+                bottom_spans.push(Span::styled(
+                    format!(" {swatch_dash} "),
+                    Style::default().fg(props.palette.accent),
+                ));
+                bottom_spans.push(Span::styled("EMA", props.palette.dim_style()));
+            }
+        }
+        MemNetGraphMode::PowerRam => {
+            bottom_spans.push(Span::styled(
+                format!("{swatch_line} "),
+                Style::default()
+                    .fg(props.palette.primary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bottom_spans.push(Span::styled("RAM%", props.palette.dim_style()));
+            bottom_spans.push(Span::styled(
+                format!(" {swatch_line} "),
+                Style::default()
+                    .fg(props.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bottom_spans.push(Span::styled("PWR", props.palette.dim_style()));
+            if area.width >= 44 && !focused {
+                bottom_spans.push(Span::styled(
+                    format!(" {swatch_dash} "),
+                    Style::default().fg(props.palette.balanced),
+                ));
+                bottom_spans.push(Span::styled("Swap", props.palette.dim_style()));
+            }
+        }
+        MemNetGraphMode::TriSync => {
+            bottom_spans.push(Span::styled(
+                format!("{swatch_line} "),
+                Style::default()
+                    .fg(props.palette.primary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bottom_spans.push(Span::styled("RX/RAM", props.palette.dim_style()));
+            bottom_spans.push(Span::styled(
+                format!(" {swatch_line} "),
+                Style::default()
+                    .fg(props.palette.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bottom_spans.push(Span::styled("TX", props.palette.dim_style()));
+            bottom_spans.push(Span::styled(
+                format!(" {swatch_line} "),
+                Style::default()
+                    .fg(props.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bottom_spans.push(Span::styled("PWR", props.palette.dim_style()));
+        }
+    }
+    bottom_spans.push(Span::raw(" "));
+
     let title = format!("² {} Memory, Power Recorder & Net", props.icons.storage);
     let inner = render_panel_block(
         buf,
         area,
         &title,
-        None,
+        Some(Line::from(bottom_spans)),
         focused,
         false,
         props.phase_secs,
@@ -506,40 +666,137 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
         return;
     }
 
-    let show_swap_bar = inner.height >= 10;
+    let zoomed = props.zoomed_panel == Some(1);
+    let show_comp_row = zoomed && inner.height >= 14;
+    let show_swap_bar_row = inner.height >= 18;
     let show_power_row = inner.height >= 8;
+    let show_analytics_row = zoomed && inner.height >= 16;
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),                                  // RAM text
-            Constraint::Length(1),                                  // RAM bar
-            Constraint::Length(1),                                  // Swap + Uptime
-            Constraint::Length(if show_swap_bar { 1 } else { 0 }),  // Swap bar
-            Constraint::Length(if show_power_row { 1 } else { 0 }), // Power Flight Recorder
-            Constraint::Length(1),                                  // Net stats
-            Constraint::Min(2),                                     // Power + Net RX/TX sparklines
+            Constraint::Length(1), // 0: RAM KPI or Scrub header
+            Constraint::Length(1), // 1: Segmented RAM bar
+            Constraint::Length(if show_comp_row { 1 } else { 0 }), // 2: Zoomed mem comp & PSI
+            Constraint::Length(1), // 3: Swap + Uptime
+            Constraint::Length(if show_swap_bar_row { 1 } else { 0 }), // 4: Dedicated Swap bar
+            Constraint::Length(if show_power_row { 1 } else { 0 }), // 5: Power Flight Recorder
+            Constraint::Length(1), // 6: Net KPI + Mode/Scale
+            Constraint::Length(if show_analytics_row { 1 } else { 0 }), // 7: Zoomed analytics
+            Constraint::Min(2),    // 8: Braille Oscilloscope
         ])
         .split(inner);
 
-    let ram_line = Line::from(vec![
-        Span::styled(" RAM  ", props.palette.dim_style()),
-        Span::styled(
-            format!(
-                "{:.1} / {:.1} GiB ({:.0}%)",
-                props.telemetry.mem_used_mb as f32 / 1024.0,
-                props.telemetry.mem_total_mb as f32 / 1024.0,
-                props.mem_anim
-            ),
-            Style::default()
-                .fg(props.palette.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    buf.set_line(chunks[0].x, chunks[0].y, &ram_line, chunks[0].width);
-
     let panel_bg = props.palette.panel_bg(focused, false);
+    let scrub_frame = props
+        .scrub_offset
+        .and_then(|k| props.history.sample_from_end(k));
+
+    // Row 0: Synchronized Scrub Header OR Live RAM KPI Strip
+    let ram_hdr = if let Some(frame) = scrub_frame {
+        let rew = if ascii { "<<" } else { "⏮" };
+        let (rx_sym, tx_sym) = if ascii { ("v", "^") } else { ("↓", "↑") };
+        Line::from(vec![
+            Span::styled(
+                format!(" {rew} T-{}s ", frame.secs_ago),
+                props.palette.badge_style(props.palette.accent),
+            ),
+            Span::styled(
+                format!(
+                    " RAM {:.0}% · SWP {:.0}% · {:.1}W · {}{} {}{}",
+                    frame.mem,
+                    frame.swap,
+                    frame.power_w,
+                    rx_sym,
+                    format_rate_compact(frame.net_rx),
+                    tx_sym,
+                    format_rate_compact(frame.net_tx)
+                ),
+                props.palette.text_style().add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        let mem_col = if props.mem_anim >= 85.0 {
+            props.palette.danger
+        } else if props.mem_anim >= 65.0 {
+            props.palette.warning
+        } else {
+            props.palette.primary
+        };
+        let orb_sym = if ascii { "*" } else { "◉" };
+        let orb_col = if props.reduced_motion || props.palette.no_color {
+            mem_col
+        } else {
+            pulse_color(mem_col, props.palette.accent, props.phase_secs, 0.85)
+        };
+        let delta = cpu_trend_delta(&props.history.mem, props.mem_anim);
+        let (trend_sym, trend_style) = if delta > 1.2 {
+            (
+                if ascii { "^" } else { "↗" },
+                Style::default()
+                    .fg(props.palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if delta < -1.2 {
+            (
+                if ascii { "v" } else { "↘" },
+                Style::default()
+                    .fg(props.palette.success)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (if ascii { "-" } else { "·" }, props.palette.dim_style())
+        };
+
+        let mut spans = vec![
+            Span::styled(format!(" {orb_sym} "), Style::default().fg(orb_col)),
+            Span::styled("RAM ", props.palette.dim_style()),
+            Span::styled(
+                format!(
+                    "{:.1} / {:.1} GiB ({:.1}%)",
+                    props.telemetry.mem_used_mb as f32 / 1024.0,
+                    props.telemetry.mem_total_mb as f32 / 1024.0,
+                    props.mem_anim
+                ),
+                Style::default().fg(mem_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(trend_sym, trend_style),
+        ];
+
+        if chunks[0].width >= 48 {
+            if let Some(psi) = props
+                .telemetry
+                .mem_detail
+                .psi_some_avg10
+                .filter(|&p| p >= 1.0)
+            {
+                spans.push(Span::styled(
+                    format!(" · PSI {:.1}%", psi),
+                    Style::default()
+                        .fg(if psi >= 5.0 {
+                            props.palette.danger
+                        } else {
+                            props.palette.warning
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let cache_mb = props.telemetry.mem_detail.cache_reclaimable_mb();
+                if cache_mb > 0 {
+                    spans.push(Span::styled(
+                        format!(" · Cache {:.1}G", cache_mb as f32 / 1024.0),
+                        props.palette.dim_style(),
+                    ));
+                }
+            }
+        }
+        Line::from(spans)
+    };
+    buf.set_line(chunks[0].x, chunks[0].y, &ram_hdr, chunks[0].width);
+
+    // Row 1: Multi-Segment Animated Memory Gauge
     if chunks[1].width > 4 {
-        draw_smooth_bar(
+        draw_segmented_memory_bar(
             buf,
             Rect::new(
                 chunks[1].x + 1,
@@ -548,195 +805,581 @@ fn render_mem_net_panel(area: Rect, buf: &mut Buffer, props: &SystemViewProps<'_
                 1,
             ),
             (props.mem_anim / 100.0).clamp(0.0, 1.0),
-            props.palette.primary,
-            props.palette.warning,
-            props.palette.text_dim,
+            (props.mem_cache_anim / 100.0).clamp(0.0, 1.0),
+            (props.mem_peak_pct / 100.0).clamp(0.0, 1.0),
             panel_bg,
-            None,
+            props.phase_secs,
+            props.reduced_motion,
+            ascii,
+            props.palette,
         );
     }
 
-    let swap_line = Line::from(vec![
-        Span::styled(" Swap ", props.palette.dim_style()),
-        Span::styled(
-            format!(
-                "{:.1}/{:.1} GiB",
-                props.telemetry.swap_used_mb as f32 / 1024.0,
-                props.telemetry.swap_total_mb as f32 / 1024.0
-            ),
-            props.palette.text_style(),
-        ),
-        Span::styled("  Up ", props.palette.dim_style()),
-        Span::styled(
-            format_uptime(props.telemetry.uptime_secs),
-            Style::default().fg(props.palette.accent),
-        ),
-    ]);
-    buf.set_line(chunks[2].x, chunks[2].y, &swap_line, chunks[2].width);
-
-    if show_swap_bar && chunks[3].width > 4 {
-        let swap_ratio = if props.telemetry.swap_total_mb > 0 {
-            (props.telemetry.swap_used_mb as f32 / props.telemetry.swap_total_mb as f32)
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
+    // Row 2 (Zoomed): Memory Composition & PSI Strip
+    if show_comp_row {
+        let d = &props.telemetry.mem_detail;
+        let psi_txt = match (d.psi_some_avg10, d.psi_full_avg10) {
+            (Some(s), Some(f)) => format!(" │ PSI {:.2}/{:.2}", s, f),
+            (Some(s), None) => format!(" │ PSI {:.2}", s),
+            _ => String::new(),
         };
-        draw_smooth_bar(
-            buf,
-            Rect::new(
-                chunks[3].x + 1,
-                chunks[3].y,
-                chunks[3].width.saturating_sub(2),
-                1,
-            ),
-            swap_ratio,
-            props.palette.balanced,
-            props.palette.accent,
-            props.palette.text_dim,
-            panel_bg,
-            None,
-        );
-    }
-
-    if show_power_row {
-        let now_w = props.telemetry.battery.power_watts;
-        let avg_w = props.history.avg_power_watts().unwrap_or(now_w);
-        let eta = if !props.telemetry.battery.present {
-            "AC".into()
-        } else if props.telemetry.battery.ac_online {
-            "Charging".into()
-        } else if avg_w > 0.5 && props.telemetry.battery.energy_wh > 0.1 {
-            let hrs = props.telemetry.battery.energy_wh / avg_w;
-            let h = hrs.floor() as u32;
-            let m = ((hrs - h as f32) * 60.0).round() as u32;
-            format!("~{}h{:02}m", h, m)
-        } else {
-            "--".into()
-        };
-        let pwr_line = Line::from(vec![
-            Span::styled(" PWR  ", props.palette.dim_style()),
+        let app_sym = if ascii { "#" } else { "█" };
+        let cache_sym = if ascii { "=" } else { "▒" };
+        let comp_line = Line::from(vec![
             Span::styled(
-                format!("{:.1}W", now_w),
-                Style::default()
-                    .fg(props.palette.accent)
-                    .add_modifier(Modifier::BOLD),
+                format!(" {app_sym} App {:.1}G", d.used_mb as f32 / 1024.0),
+                Style::default().fg(props.palette.primary),
+            ),
+            Span::styled(" · ", props.palette.dim_style()),
+            Span::styled(
+                format!(
+                    "{cache_sym} Cache {:.1}G",
+                    d.cache_reclaimable_mb() as f32 / 1024.0
+                ),
+                Style::default().fg(props.palette.balanced),
             ),
             Span::styled(
-                format!(" · avg {:.1}W · est {}", avg_w, eta),
+                format!(
+                    " · Buf {}M · Slab {:.1}G · Shm {}M · Dirty {}M{}",
+                    d.buffers_mb,
+                    d.sreclaimable_mb as f32 / 1024.0,
+                    d.shmem_mb,
+                    d.dirty_mb,
+                    psi_txt
+                ),
                 props.palette.dim_style(),
             ),
         ]);
-        buf.set_line(chunks[4].x, chunks[4].y, &pwr_line, chunks[4].width);
+        buf.set_line(chunks[2].x, chunks[2].y, &comp_line, chunks[2].width);
     }
 
-    let net_line = Line::from(vec![
-        Span::styled(
-            format!(
-                " Net({}) ",
-                if props.telemetry.net_iface.is_empty() {
-                    "-"
-                } else {
-                    &props.telemetry.net_iface
-                }
-            ),
-            props.palette.dim_style(),
-        ),
-        Span::styled("↓ ", Style::default().fg(props.palette.primary)),
-        Span::styled(
-            format_rate_kbs(props.telemetry.net_rx_kbs),
-            props.palette.text_style(),
-        ),
-        Span::styled("  ↑ ", Style::default().fg(props.palette.secondary)),
-        Span::styled(
-            format_rate_kbs(props.telemetry.net_tx_kbs),
-            props.palette.text_style(),
-        ),
-    ]);
-    buf.set_line(chunks[5].x, chunks[5].y, &net_line, chunks[5].width);
+    // Row 3 & Row 4: Swap & Uptime
+    let swap_used_g = props.telemetry.swap_used_mb as f32 / 1024.0;
+    let swap_total_g = props.telemetry.swap_total_mb as f32 / 1024.0;
+    let swap_ratio = (props.swap_anim / 100.0).clamp(0.0, 1.0);
+    let uptime_str = format_uptime(props.telemetry.uptime_secs);
+    let swap_shimmer = (!props.reduced_motion && swap_ratio > 0.01).then_some(props.phase_secs);
 
-    if chunks[6].height >= 2 {
-        let pwr_data = TelemetryHistory::as_u64_sparkline(&props.history.power_w, 10.0);
-        let rx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_rx, 1.0);
-        let tx_data = TelemetryHistory::as_u64_sparkline(&props.history.net_tx, 1.0);
-        if chunks[6].height >= 6 && pwr_data.iter().any(|&v| v > 0) {
-            let spark_rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(33),
-                    Constraint::Percentage(33),
-                ])
-                .split(chunks[6]);
-            Sparkline::default()
-                .block(
-                    Block::default()
-                        .title(Span::styled(
-                            " Power Draw (0.1W) ",
-                            props.palette.dim_style(),
-                        ))
-                        .borders(Borders::TOP)
-                        .border_style(props.palette.divider_style()),
-                )
-                .data(&pwr_data)
-                .style(Style::default().fg(props.palette.accent))
-                .render(spark_rows[0], buf);
-            Sparkline::default()
-                .block(
-                    Block::default()
-                        .title(Span::styled(" RX Download ", props.palette.dim_style()))
-                        .borders(Borders::TOP)
-                        .border_style(props.palette.divider_style()),
-                )
-                .data(&rx_data)
-                .style(Style::default().fg(props.palette.primary))
-                .render(spark_rows[1], buf);
-            Sparkline::default()
-                .block(
-                    Block::default()
-                        .title(Span::styled(" TX Upload ", props.palette.dim_style()))
-                        .borders(Borders::TOP)
-                        .border_style(props.palette.divider_style()),
-                )
-                .data(&tx_data)
-                .style(Style::default().fg(props.palette.secondary))
-                .render(spark_rows[2], buf);
-        } else {
-            let spark_rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(chunks[6]);
-            if spark_rows[0].height >= 2 {
-                Sparkline::default()
-                    .block(
-                        Block::default()
-                            .title(Span::styled(" RX Download ", props.palette.dim_style()))
-                            .borders(Borders::TOP)
-                            .border_style(props.palette.divider_style()),
-                    )
-                    .data(&rx_data)
-                    .style(Style::default().fg(props.palette.primary))
-                    .render(spark_rows[0], buf);
-                Sparkline::default()
-                    .block(
-                        Block::default()
-                            .title(Span::styled(" TX Upload ", props.palette.dim_style()))
-                            .borders(Borders::TOP)
-                            .border_style(props.palette.divider_style()),
-                    )
-                    .data(&tx_data)
-                    .style(Style::default().fg(props.palette.secondary))
-                    .render(spark_rows[1], buf);
-            } else {
-                Sparkline::default()
-                    .data(&rx_data)
-                    .style(Style::default().fg(props.palette.primary))
-                    .render(spark_rows[0], buf);
-                Sparkline::default()
-                    .data(&tx_data)
-                    .style(Style::default().fg(props.palette.secondary))
-                    .render(spark_rows[1], buf);
-            }
+    if show_swap_bar_row {
+        let swap_line = Line::from(vec![
+            Span::styled(" Swap ", props.palette.dim_style()),
+            Span::styled(
+                format!(
+                    "{:.1}/{:.1} GiB ({:.0}%)",
+                    swap_used_g, swap_total_g, props.swap_anim
+                ),
+                props.palette.text_style(),
+            ),
+            Span::styled(
+                format!(" · SwpCache {}M", props.telemetry.mem_detail.swap_cached_mb),
+                props.palette.dim_style(),
+            ),
+            Span::styled("  Up ", props.palette.dim_style()),
+            Span::styled(uptime_str, Style::default().fg(props.palette.accent)),
+        ]);
+        buf.set_line(chunks[3].x, chunks[3].y, &swap_line, chunks[3].width);
+
+        if chunks[4].width > 4 {
+            draw_smooth_bar(
+                buf,
+                Rect::new(
+                    chunks[4].x + 1,
+                    chunks[4].y,
+                    chunks[4].width.saturating_sub(2),
+                    1,
+                ),
+                swap_ratio,
+                props.palette.balanced,
+                props.palette.accent,
+                props.palette.text_dim,
+                panel_bg,
+                swap_shimmer,
+            );
         }
+    } else {
+        let prefix = format!(" Swap {:.1}/{:.1}G ", swap_used_g, swap_total_g);
+        let pct_txt = format!(" {:.0}%", props.swap_anim);
+        let up_prefix = "  Up ";
+        let fixed_w = prefix.chars().count()
+            + pct_txt.chars().count()
+            + up_prefix.chars().count()
+            + uptime_str.chars().count()
+            + 1;
+        let rem_w = (chunks[3].width as usize).saturating_sub(fixed_w);
+        if rem_w >= 4 {
+            let bar_w = rem_w.min(14) as u16;
+            let x0 = chunks[3].x;
+            let y0 = chunks[3].y;
+            let p_len = prefix.chars().count() as u16;
+            buf.set_line(
+                x0,
+                y0,
+                &Line::from(vec![
+                    Span::styled(" Swap ", props.palette.dim_style()),
+                    Span::styled(
+                        format!("{:.1}/{:.1}G ", swap_used_g, swap_total_g),
+                        props.palette.text_style(),
+                    ),
+                ]),
+                p_len,
+            );
+            draw_smooth_bar(
+                buf,
+                Rect::new(x0 + p_len, y0, bar_w, 1),
+                swap_ratio,
+                props.palette.balanced,
+                props.palette.accent,
+                props.palette.text_dim,
+                panel_bg,
+                swap_shimmer,
+            );
+            let after_x = x0 + p_len + bar_w;
+            let after_w = chunks[3].right().saturating_sub(after_x);
+            buf.set_line(
+                after_x,
+                y0,
+                &Line::from(vec![
+                    Span::styled(pct_txt, props.palette.dim_style()),
+                    Span::styled(up_prefix, props.palette.dim_style()),
+                    Span::styled(uptime_str, Style::default().fg(props.palette.accent)),
+                ]),
+                after_w,
+            );
+        } else {
+            let swap_line = Line::from(vec![
+                Span::styled(" Swap ", props.palette.dim_style()),
+                Span::styled(
+                    format!("{:.1}/{:.1}G", swap_used_g, swap_total_g),
+                    props.palette.text_style(),
+                ),
+                Span::styled("  Up ", props.palette.dim_style()),
+                Span::styled(uptime_str, Style::default().fg(props.palette.accent)),
+            ]);
+            buf.set_line(chunks[3].x, chunks[3].y, &swap_line, chunks[3].width);
+        }
+    }
+
+    // Row 5: Power Flight Recorder (accurate AC Guard / Charging / Discharging / RAPL)
+    if show_power_row {
+        let bat = &props.telemetry.battery;
+        let resolved_limit = bat.charge_limit_sysfs.filter(|&l| l > 0).unwrap_or(
+            if props.hardware.charge_limit > 0 {
+                props.hardware.charge_limit
+            } else {
+                100
+            },
+        );
+        let now_w = props.power_anim.max(0.0);
+        let avg_w = props.history.avg_power_watts().unwrap_or(now_w);
+        let step = if props.reduced_motion {
+            1
+        } else {
+            ((props.phase_secs * 3.0).floor() as usize) % 3
+        };
+        let bolt_col = if props.reduced_motion || props.palette.no_color {
+            props.palette.accent
+        } else {
+            pulse_color(
+                props.palette.accent,
+                props.palette.primary,
+                props.phase_secs,
+                1.1,
+            )
+        };
+
+        let pwr_line = if bat.present
+            && bat.ac_online
+            && bat.status.eq_ignore_ascii_case("Charging")
+            && (bat.power_watts > 0.05 || now_w > 0.3)
+        {
+            let flux = if ascii {
+                ["> ", ">>", " >"][step]
+            } else {
+                ["▸ ", "▸▸", " ▸"][step]
+            };
+            let eta = props
+                .tools
+                .upower_extra
+                .as_ref()
+                .and_then(|u| u.time_to_full.clone())
+                .unwrap_or_else(|| {
+                    let limit = resolved_limit as f32 / 100.0;
+                    let target_wh = bat.energy_full_wh * limit;
+                    if avg_w > 0.5 && target_wh > bat.energy_wh {
+                        format_eta_hm((target_wh - bat.energy_wh) / avg_w)
+                    } else {
+                        "--".into()
+                    }
+                });
+            Line::from(vec![
+                Span::styled(" PWR ", props.palette.dim_style()),
+                Span::styled(
+                    format!("{} ", props.icons.bolt),
+                    Style::default().fg(bolt_col),
+                ),
+                Span::styled(
+                    format!("+{:.1}W ", now_w),
+                    Style::default()
+                        .fg(props.palette.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(flux, Style::default().fg(props.palette.success)),
+                Span::styled(
+                    format!(
+                        " · avg {:.1}W · full {} · {}%",
+                        avg_w, eta, bat.capacity_pct
+                    ),
+                    props.palette.dim_style(),
+                ),
+            ])
+        } else if props.telemetry.power_source == PowerSource::BatteryDischarge
+            || (bat.present && !bat.ac_online)
+        {
+            let flux = if ascii {
+                ["< ", "<<", " <"][step]
+            } else {
+                ["◂ ", "◂◂", " ◂"][step]
+            };
+            let eta = props
+                .tools
+                .upower_extra
+                .as_ref()
+                .and_then(|u| u.time_to_empty.clone())
+                .unwrap_or_else(|| {
+                    if avg_w > 0.5 && bat.energy_wh > 0.1 {
+                        format_eta_hm(bat.energy_wh / avg_w)
+                    } else {
+                        "--".into()
+                    }
+                });
+            Line::from(vec![
+                Span::styled(" PWR ", props.palette.dim_style()),
+                Span::styled(
+                    format!("{} ", props.icons.bolt),
+                    Style::default().fg(bolt_col),
+                ),
+                Span::styled(
+                    format!("-{:.1}W ", now_w),
+                    Style::default()
+                        .fg(props.palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(flux, Style::default().fg(props.palette.warning)),
+                Span::styled(
+                    format!(
+                        " · avg {:.1}W · est {} · {}% {:.1}V",
+                        avg_w, eta, bat.capacity_pct, bat.voltage_v
+                    ),
+                    props.palette.dim_style(),
+                ),
+            ])
+        } else if bat.present {
+            let guard_sym = if ascii { "=o=" } else { "━◉━" };
+            let extra_w = if let Some(cw) = props.telemetry.cpu_pkg_power_watts.filter(|&w| w > 0.1)
+            {
+                format!("CPU {:.1}W · ", cw)
+            } else if let Some(gw) = props.tools.gpu.dgpu.power_w.filter(|&w| w > 1.0) {
+                format!("dGPU {:.1}W · ", gw)
+            } else {
+                String::new()
+            };
+            let state_txt = if bat.status.eq_ignore_ascii_case("Full") || bat.capacity_pct >= 99 {
+                format!(
+                    "{}AC Full {}% · {:.1}V · {:.1}Wh",
+                    extra_w, bat.capacity_pct, bat.voltage_v, bat.energy_full_wh
+                )
+            } else {
+                format!(
+                    "{}AC Guard {}%/{}% · {:.1}V · {:.1}/{:.1}Wh",
+                    extra_w,
+                    bat.capacity_pct,
+                    resolved_limit,
+                    bat.voltage_v,
+                    bat.energy_wh,
+                    bat.energy_full_wh
+                )
+            };
+            Line::from(vec![
+                Span::styled(" PWR ", props.palette.dim_style()),
+                Span::styled(
+                    format!("{} ", props.icons.bolt),
+                    Style::default().fg(bolt_col),
+                ),
+                Span::styled(
+                    format!("{guard_sym} "),
+                    Style::default()
+                        .fg(props.palette.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(state_txt, props.palette.text_style()),
+            ])
+        } else {
+            let txt = if let Some(cw) = props.telemetry.cpu_pkg_power_watts.filter(|&w| w > 0.1) {
+                format!("CPU {:.1}W · avg {:.1}W", cw, avg_w)
+            } else if let Some(gw) = props.tools.gpu.dgpu.power_w.filter(|&w| w > 1.0) {
+                format!("dGPU {:.1}W · AC Direct", gw)
+            } else {
+                "AC Direct".into()
+            };
+            Line::from(vec![
+                Span::styled(" PWR ", props.palette.dim_style()),
+                Span::styled(
+                    format!("{} ", props.icons.bolt),
+                    Style::default().fg(bolt_col),
+                ),
+                Span::styled(txt, props.palette.text_style()),
+            ])
+        };
+        buf.set_line(chunks[5].x, chunks[5].y, &pwr_line, chunks[5].width);
+    }
+
+    // Row 6: Network KPI + Interactive Mode/Scale Control Ribbon
+    let row_y = chunks[6].y;
+    let row_w = chunks[6].width;
+    let mode_lbl = format!("[{}]", props.mem_net_mode.short_label());
+    let scale_lbl = (props.mem_net_mode != MemNetGraphMode::PowerRam).then(|| {
+        format!(
+            "[{}]",
+            if props.mem_net_log_scale {
+                "LOG"
+            } else {
+                "LIN"
+            }
+        )
+    });
+    let mode_w = mode_lbl.chars().count() as u16;
+    let scale_w = scale_lbl
+        .as_ref()
+        .map(|s| s.chars().count() as u16)
+        .unwrap_or(0);
+    let chips_w = mode_w + if scale_w > 0 { 1 + scale_w } else { 0 };
+    let show_chips = row_w >= chips_w + 18;
+
+    if show_chips {
+        let mode_x = chunks[6].right().saturating_sub(chips_w + 1);
+        hitboxes.mem_mode_chip_rect = Rect::new(mode_x, row_y, mode_w, 1);
+        buf.set_string(
+            mode_x,
+            row_y,
+            &mode_lbl,
+            props.palette.badge_style(if focused {
+                props.palette.primary
+            } else {
+                props.palette.accent
+            }),
+        );
+        if let Some(sl) = &scale_lbl {
+            let scale_x = mode_x + mode_w + 1;
+            hitboxes.mem_scale_chip_rect = Rect::new(scale_x, row_y, scale_w, 1);
+            buf.set_string(
+                scale_x,
+                row_y,
+                sl,
+                props.palette.badge_style(if props.mem_net_log_scale {
+                    props.palette.primary
+                } else {
+                    props.palette.secondary
+                }),
+            );
+        }
+    }
+
+    let left_avail = row_w.saturating_sub(if show_chips { chips_w + 2 } else { 0 });
+    let iface_name = if props.telemetry.net_iface.is_empty() {
+        "-"
+    } else {
+        &props.telemetry.net_iface
+    };
+    let iface_chip = if props.net_iface_pinned {
+        format!("Net({iface_name}*)")
+    } else {
+        format!("Net({iface_name})")
+    };
+    let iface_len = (iface_chip.chars().count() as u16).min(left_avail.saturating_sub(1));
+    if iface_len > 0 {
+        hitboxes.net_iface_chip_rect = Rect::new(chunks[6].x + 1, row_y, iface_len, 1);
+    }
+
+    let rx_led = if ascii { "v" } else { "▼" };
+    let tx_led = if ascii { "^" } else { "▲" };
+    let rx_led_col = if props.net_rx_anim > 1.0 && !props.reduced_motion && !props.palette.no_color
+    {
+        pulse_color(
+            props.palette.primary,
+            props.palette.accent,
+            props.phase_secs,
+            2.6,
+        )
+    } else if props.net_rx_anim > 0.5 {
+        props.palette.primary
+    } else {
+        props.palette.text_dim
+    };
+    let tx_led_col = if props.net_tx_anim > 1.0 && !props.reduced_motion && !props.palette.no_color
+    {
+        pulse_color(
+            props.palette.secondary,
+            props.palette.warning,
+            props.phase_secs,
+            2.6,
+        )
+    } else if props.net_tx_anim > 0.5 {
+        props.palette.secondary
+    } else {
+        props.palette.text_dim
+    };
+
+    let rx_str = format_rate_kbs(props.net_rx_anim);
+    let tx_str = format_rate_kbs(props.net_tx_anim);
+    let mut net_spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            iface_chip.clone(),
+            if props.net_iface_pinned {
+                props.palette.badge_style(props.palette.primary)
+            } else if focused {
+                Style::default().fg(props.palette.primary)
+            } else {
+                props.palette.dim_style()
+            },
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("{rx_led} "),
+            Style::default().fg(rx_led_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(rx_str.clone(), props.palette.text_style()),
+        Span::styled("  ", props.palette.dim_style()),
+        Span::styled(
+            format!("{tx_led} "),
+            Style::default().fg(tx_led_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(tx_str.clone(), props.palette.text_style()),
+    ];
+
+    let used_chars = 1
+        + iface_chip.chars().count()
+        + 1
+        + 2
+        + rx_str.chars().count()
+        + 2
+        + 2
+        + tx_str.chars().count();
+    let sess_txt = if ascii {
+        format!(
+            "  Sum v{} ^{}",
+            format_bytes_compact(props.net_session_rx_bytes),
+            format_bytes_compact(props.net_session_tx_bytes)
+        )
+    } else {
+        format!(
+            "  Σ↓{} ↑{}",
+            format_bytes_compact(props.net_session_rx_bytes),
+            format_bytes_compact(props.net_session_tx_bytes)
+        )
+    };
+    if used_chars + sess_txt.chars().count() <= left_avail as usize {
+        net_spans.push(Span::styled(sess_txt, props.palette.dim_style()));
+    }
+    buf.set_line(chunks[6].x, row_y, &Line::from(net_spans), left_avail);
+
+    // Row 7 (Zoomed): Analytics Summary Strip
+    if show_analytics_row {
+        let (_, rx_avg, rx_max) =
+            min_avg_max(props.history.net_rx.iter().copied()).unwrap_or((0.0, 0.0, 0.0));
+        let (_, tx_avg, tx_max) =
+            min_avg_max(props.history.net_tx.iter().copied()).unwrap_or((0.0, 0.0, 0.0));
+        let rx_pk = rx_max.max(props.net_session_peak_rx);
+        let tx_pk = tx_max.max(props.net_session_peak_tx);
+        let errs = props
+            .telemetry
+            .net_rx_errors
+            .saturating_add(props.telemetry.net_tx_errors);
+        let link_txt = props
+            .telemetry
+            .net_link_speed_mbps
+            .map(|s| format!(" · {s}Mb"))
+            .unwrap_or_default();
+        let bat = &props.telemetry.battery;
+        let bat_txt = if bat.present {
+            let cyc = bat
+                .cycle_count
+                .map(|c| format!(" {c}cyc"))
+                .unwrap_or_default();
+            format!(" │ Bat {:.0}%{cyc}", bat.health_pct)
+        } else {
+            String::new()
+        };
+        let pwr_pk = props.history.peak_power_watts();
+        let pwr_txt = if pwr_pk > 0.1 {
+            format!(" │ PwrPk {:.1}W", pwr_pk)
+        } else {
+            String::new()
+        };
+        let analytics = Line::from(vec![
+            Span::styled(" Analytics ", props.palette.dim_style()),
+            Span::styled(
+                format!(
+                    "RX avg/pk {}/{}",
+                    format_rate_compact(rx_avg),
+                    format_rate_compact(rx_pk)
+                ),
+                Style::default().fg(props.palette.primary),
+            ),
+            Span::styled(" · ", props.palette.dim_style()),
+            Span::styled(
+                format!(
+                    "TX avg/pk {}/{}",
+                    format_rate_compact(tx_avg),
+                    format_rate_compact(tx_pk)
+                ),
+                Style::default().fg(props.palette.secondary),
+            ),
+            Span::styled(
+                format!(
+                    " · {:.0}/{:.0}pps · err {}{}{}{}",
+                    props.telemetry.net_rx_pps,
+                    props.telemetry.net_tx_pps,
+                    errs,
+                    link_txt,
+                    pwr_txt,
+                    bat_txt
+                ),
+                props.palette.dim_style(),
+            ),
+        ]);
+        buf.set_line(chunks[7].x, chunks[7].y, &analytics, chunks[7].width);
+    }
+
+    // Row 8: Multi-Mode Animated Braille Oscilloscope
+    let scope_area = chunks[8];
+    if scope_area.height >= 2 && scope_area.width >= 10 {
+        render_mem_net_scope(
+            scope_area,
+            buf,
+            &MemNetGraphProps {
+                mem_history: &props.history.mem,
+                swap_history: &props.history.swap,
+                power_history: &props.history.power_w,
+                net_rx_history: &props.history.net_rx,
+                net_tx_history: &props.history.net_tx,
+                mem_live: props.mem_anim,
+                swap_live: props.swap_anim,
+                power_live: props.power_anim,
+                net_rx_live: props.net_rx_anim,
+                net_tx_live: props.net_tx_anim,
+                mode: props.mem_net_mode,
+                log_scale: props.mem_net_log_scale,
+                sample_pulse_age: props.telemetry_pulse_age,
+                scrub_frame,
+                focused,
+                zoomed,
+                phase_secs: props.phase_secs,
+                reduced_motion: props.reduced_motion,
+                glyph_mode: props.glyph_mode,
+                palette: props.palette,
+            },
+        );
     }
 }
 

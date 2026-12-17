@@ -4,7 +4,7 @@ use crate::audio_fft::MprisState;
 use crate::cli_tools::{
     AudioSink, AudioState, AudioStream, BluetoothState, BtDevice, DgpuProcess, DgpuTelemetry,
     GpuState, RfkillDevice, ServiceStatus, ToolAvailability, ToolsState, TunedState,
-    UpowerBatteryInfo, WifiNetwork, WifiState,
+    UpowerBatteryInfo, WifiApSample, WifiNetwork, WifiState,
 };
 use crate::daemon::{
     ArmouryState, AuraLinkMode, AuraMode, AuraSpeed, AuraState, FanCurve, FanPoint,
@@ -12,7 +12,8 @@ use crate::daemon::{
 };
 use crate::processes::{ProcessDetail, ProcessInfo, ProcessSnapshot, ProcessSummary};
 use crate::telemetry::{
-    BatteryTelemetry, FanSensor, TelemetryHistory, TelemetrySnapshot, TempSensor,
+    BatteryTelemetry, FanSensor, MemoryDetail, PowerSource, TelemetryHistory, TelemetrySnapshot,
+    TempSensor,
 };
 use crate::toolbox::{
     DiskUsage, FailedUnit, HealthState, JournalEntry, ListenSocket, NetDiagState, NetIface,
@@ -155,6 +156,24 @@ impl DemoSim {
             .map(|i| 14.0 + ((i as f32 * 0.85).sin() * 0.5 + 0.5) * 32.0)
             .collect();
 
+        let mem_detail = MemoryDetail {
+            used_mb: 11_264,
+            total_mb: 32_768,
+            available_mb: 21_504,
+            free_mb: 4_096,
+            buffers_mb: 256,
+            cached_mb: 15_800,
+            sreclaimable_mb: 1_352,
+            shmem_mb: 640,
+            dirty_mb: 24,
+            active_mb: 9_840,
+            swap_used_mb: 256,
+            swap_total_mb: 8_192,
+            swap_cached_mb: 18,
+            psi_some_avg10: Some(0.08),
+            psi_full_avg10: Some(0.02),
+        };
+
         *telemetry = TelemetrySnapshot {
             cpu_usage_pct: 28.4,
             per_core_pct: per_core,
@@ -166,8 +185,10 @@ impl DemoSim {
             mem_used_mb: 11_264,
             mem_total_mb: 32_768,
             mem_pct: 34.4,
+            mem_detail,
             swap_used_mb: 256,
             swap_total_mb: 8_192,
+            swap_pct: 3.125,
             temps: vec![
                 TempSensor {
                     label: "Package id 0".into(),
@@ -228,12 +249,22 @@ impl DemoSim {
                 cycle_count: Some(42),
                 charge_limit_sysfs: Some(80),
             },
+            cpu_pkg_power_watts: Some(18.4),
+            power_source: PowerSource::BatteryCharge,
             backlight_pct: Some(78),
             kbd_backlight_level: Some(2),
             kbd_backlight_max: 3,
             net_iface: "wlo1".into(),
+            net_ifaces: vec!["wlo1".into(), "enp3s0".into()],
             net_rx_kbs: 1840.0,
             net_tx_kbs: 245.0,
+            net_rx_bytes_total: 1_480_000_000,
+            net_tx_bytes_total: 218_000_000,
+            net_rx_pps: 1420.0,
+            net_tx_pps: 310.0,
+            net_rx_errors: 4,
+            net_tx_errors: 0,
+            net_link_speed_mbps: Some(1200),
             load_avg: (1.42, 1.18, 0.94),
             uptime_secs: 14_820,
             kernel: "6.14.0-zen-demo".into(),
@@ -248,16 +279,21 @@ impl DemoSim {
             let t = i as f32 * 0.25;
             let cpu = (26.0 + (t * 0.7).sin() * 9.0 + (t * 1.9).cos() * 4.0).clamp(6.0, 95.0);
             let temp = (51.0 + (t * 0.45).sin() * 5.0 + cpu * 0.12).clamp(36.0, 92.0);
+            let mem = (37.0 + (t * 0.35).sin() * 3.8 + (t * 0.9).cos() * 1.2).clamp(32.0, 42.0);
+            let swap = (3.5 + (t * 0.3).cos() * 0.9).clamp(2.5, 4.5);
             let rx = (1200.0 + (t * 0.9).sin() * 900.0 + (t * 2.1).cos() * 400.0).max(40.0);
             let tx = (180.0 + (t * 1.1).cos() * 110.0).max(12.0);
             let mut h_snap = telemetry.clone();
             h_snap.cpu_usage_pct = cpu;
+            h_snap.mem_pct = mem;
+            h_snap.swap_pct = swap;
             h_snap.cpu_temp_c = Some(temp);
             h_snap.primary_fan_rpm = (1800.0 + (temp - 45.0) * 65.0) as u32;
             h_snap.net_rx_kbs = rx;
             h_snap.net_tx_kbs = tx;
             h_snap.battery.power_watts =
                 (14.8 + (t * 0.6).sin() * 4.2 + cpu * 0.08).clamp(8.0, 42.0);
+            h_snap.cpu_pkg_power_watts = Some(h_snap.battery.power_watts);
             history.push_snapshot(&h_snap);
         }
 
@@ -367,30 +403,180 @@ impl DemoSim {
                 radio_enabled: true,
                 active_ssid: Some("CyberCafe_5G".into()),
                 active_device: Some("wlo1".into()),
+                ip4_address: Some("192.168.1.42/24".into()),
+                gateway: Some("192.168.1.1".into()),
+                saved_profiles: vec![
+                    "CyberCafe_5G".into(),
+                    "RoninMesh_6E".into(),
+                    "Studio_2G".into(),
+                ],
                 networks: vec![
                     WifiNetwork {
                         in_use: true,
                         ssid: "CyberCafe_5G".into(),
-                        signal: 92,
+                        signal: 88,
                         security: "WPA2".into(),
+                        channel: Some(149),
+                        freq_mhz: Some(5745),
+                        rate_mbps: Some(1200),
+                        bssid: "6C:5A:B0:46:28:72".into(),
+                        saved: true,
+                        ap_count: 2,
                     },
                     WifiNetwork {
                         in_use: false,
                         ssid: "RoninMesh_6E".into(),
                         signal: 78,
                         security: "WPA3".into(),
+                        channel: Some(37),
+                        freq_mhz: Some(6135),
+                        rate_mbps: Some(2400),
+                        bssid: "7A:12:4C:91:08:B4".into(),
+                        saved: true,
+                        ap_count: 1,
                     },
                     WifiNetwork {
                         in_use: false,
-                        ssid: "Studio_Guest".into(),
-                        signal: 56,
+                        ssid: "Studio_2G".into(),
+                        signal: 72,
+                        security: "WPA1 WPA2".into(),
+                        channel: Some(6),
+                        freq_mhz: Some(2437),
+                        rate_mbps: Some(270),
+                        bssid: "6C:5A:B0:46:28:70".into(),
+                        saved: true,
+                        ap_count: 1,
+                    },
+                    WifiNetwork {
+                        in_use: false,
+                        ssid: "NeonLab_5G".into(),
+                        signal: 58,
                         security: "WPA2".into(),
+                        channel: Some(44),
+                        freq_mhz: Some(5220),
+                        rate_mbps: Some(866),
+                        bssid: "3C:64:CF:21:A1:EB".into(),
+                        saved: false,
+                        ap_count: 1,
+                    },
+                    WifiNetwork {
+                        in_use: false,
+                        ssid: "Sumon_2.4G".into(),
+                        signal: 46,
+                        security: "WPA2".into(),
+                        channel: Some(1),
+                        freq_mhz: Some(2412),
+                        rate_mbps: Some(144),
+                        bssid: "AC:15:A2:BA:2F:8A".into(),
+                        saved: false,
+                        ap_count: 1,
                     },
                     WifiNetwork {
                         in_use: false,
                         ssid: "CoffeeSpot".into(),
-                        signal: 34,
+                        signal: 36,
                         security: "--".into(),
+                        channel: Some(11),
+                        freq_mhz: Some(2462),
+                        rate_mbps: Some(130),
+                        bssid: "40:AE:30:F3:AA:C6".into(),
+                        saved: false,
+                        ap_count: 1,
+                    },
+                    WifiNetwork {
+                        in_use: false,
+                        ssid: "ZTE_5G_Mesh".into(),
+                        signal: 28,
+                        security: "WPA2".into(),
+                        channel: Some(64),
+                        freq_mhz: Some(5320),
+                        rate_mbps: Some(540),
+                        bssid: "F4:F6:47:DC:19:FC".into(),
+                        saved: false,
+                        ap_count: 1,
+                    },
+                ],
+                aps: vec![
+                    WifiApSample {
+                        ssid: "CyberCafe_5G".into(),
+                        in_use: true,
+                        signal: 88,
+                        channel: 149,
+                        freq_mhz: 5745,
+                        rate_mbps: 1200,
+                        bssid: "6C:5A:B0:46:28:72".into(),
+                    },
+                    WifiApSample {
+                        ssid: "CyberCafe_5G".into(),
+                        in_use: false,
+                        signal: 52,
+                        channel: 153,
+                        freq_mhz: 5765,
+                        rate_mbps: 866,
+                        bssid: "6C:5A:B0:46:28:74".into(),
+                    },
+                    WifiApSample {
+                        ssid: "RoninMesh_6E".into(),
+                        in_use: false,
+                        signal: 78,
+                        channel: 37,
+                        freq_mhz: 6135,
+                        rate_mbps: 2400,
+                        bssid: "7A:12:4C:91:08:B4".into(),
+                    },
+                    WifiApSample {
+                        ssid: "Studio_2G".into(),
+                        in_use: false,
+                        signal: 72,
+                        channel: 6,
+                        freq_mhz: 2437,
+                        rate_mbps: 270,
+                        bssid: "6C:5A:B0:46:28:70".into(),
+                    },
+                    WifiApSample {
+                        ssid: "NeonLab_5G".into(),
+                        in_use: false,
+                        signal: 58,
+                        channel: 44,
+                        freq_mhz: 5220,
+                        rate_mbps: 866,
+                        bssid: "3C:64:CF:21:A1:EB".into(),
+                    },
+                    WifiApSample {
+                        ssid: "Sumon_2.4G".into(),
+                        in_use: false,
+                        signal: 46,
+                        channel: 1,
+                        freq_mhz: 2412,
+                        rate_mbps: 144,
+                        bssid: "AC:15:A2:BA:2F:8A".into(),
+                    },
+                    WifiApSample {
+                        ssid: "CoffeeSpot".into(),
+                        in_use: false,
+                        signal: 36,
+                        channel: 11,
+                        freq_mhz: 2462,
+                        rate_mbps: 130,
+                        bssid: "40:AE:30:F3:AA:C6".into(),
+                    },
+                    WifiApSample {
+                        ssid: "ZTE_5G_Mesh".into(),
+                        in_use: false,
+                        signal: 28,
+                        channel: 64,
+                        freq_mhz: 5320,
+                        rate_mbps: 540,
+                        bssid: "F4:F6:47:DC:19:FC".into(),
+                    },
+                    WifiApSample {
+                        ssid: "<hidden>".into(),
+                        in_use: false,
+                        signal: 40,
+                        channel: 149,
+                        freq_mhz: 5745,
+                        rate_mbps: 1170,
+                        bssid: "3E:64:CF:71:A1:EB".into(),
                     },
                 ],
             },
@@ -571,15 +757,80 @@ impl DemoSim {
             dgpu.celsius = (44.0 + stress_factor * 24.0 + (t * 0.5).sin() * 2.0).clamp(36.0, 84.0);
         }
 
-        telemetry.battery.power_watts = match state.power_profile {
-            PowerProfile::Quiet => 9.8 + stress_factor * 22.0,
-            PowerProfile::Balanced => 16.5 + stress_factor * 28.0,
-            PowerProfile::Performance => 26.0 + stress_factor * 34.0,
+        let mem_pct = (34.4 + (t * 0.32).sin() * 3.8 + stress_factor * 9.5).clamp(24.0, 88.0);
+        let mem_total = telemetry.mem_total_mb.max(32_768);
+        let mem_used = ((mem_pct / 100.0) * mem_total as f32).round() as u64;
+        let free_mb = (mem_total.saturating_sub(mem_used) / 5).max(512);
+        let avail_mb = mem_total.saturating_sub(mem_used);
+        let swap_pct = (3.2 + (t * 0.25).cos() * 0.8 + stress_factor * 2.2).clamp(1.0, 25.0);
+        let swap_total = telemetry.swap_total_mb.max(8_192);
+        let swap_used = ((swap_pct / 100.0) * swap_total as f32).round() as u64;
+
+        telemetry.mem_used_mb = mem_used;
+        telemetry.mem_total_mb = mem_total;
+        telemetry.mem_pct = mem_pct;
+        telemetry.swap_used_mb = swap_used;
+        telemetry.swap_total_mb = swap_total;
+        telemetry.swap_pct = swap_pct;
+        telemetry.mem_detail = MemoryDetail {
+            used_mb: mem_used,
+            total_mb: mem_total,
+            available_mb: avail_mb,
+            free_mb,
+            buffers_mb: 256,
+            cached_mb: avail_mb.saturating_sub(free_mb + 1_352),
+            sreclaimable_mb: 1_352,
+            shmem_mb: 640,
+            dirty_mb: (18.0 + stress_factor * 42.0).round() as u64,
+            active_mb: (mem_used as f32 * 0.86).round() as u64,
+            swap_used_mb: swap_used,
+            swap_total_mb: swap_total,
+            swap_cached_mb: 18,
+            psi_some_avg10: Some((0.06 + stress_factor * 1.45).max(0.0)),
+            psi_full_avg10: Some((0.01 + stress_factor * 0.35).max(0.0)),
         };
-        telemetry.net_rx_kbs =
-            (1600.0 + (t * 0.85).sin() * 950.0 + (t * 2.4).cos() * 420.0 + stress_factor * 2200.0)
+
+        let pwr = match state.power_profile {
+            PowerProfile::Quiet => 9.8 + (t * 0.6).sin() * 1.4 + stress_factor * 22.0,
+            PowerProfile::Balanced => 16.5 + (t * 0.6).sin() * 2.5 + stress_factor * 28.0,
+            PowerProfile::Performance => 26.0 + (t * 0.6).sin() * 3.8 + stress_factor * 34.0,
+        };
+        telemetry.battery.power_watts = pwr;
+        telemetry.cpu_pkg_power_watts = Some(pwr * 0.72);
+        telemetry.power_source = if telemetry.battery.ac_online {
+            if telemetry.battery.status.eq_ignore_ascii_case("Charging") {
+                PowerSource::BatteryCharge
+            } else {
+                PowerSource::AcBypass
+            }
+        } else {
+            PowerSource::BatteryDischarge
+        };
+
+        let is_wired = telemetry.net_iface == "enp3s0";
+        if is_wired {
+            telemetry.net_rx_kbs = (6400.0
+                + (t * 1.1).sin() * 3200.0
+                + (t * 2.9).cos() * 1400.0
+                + stress_factor * 8000.0)
+                .max(120.0);
+            telemetry.net_tx_kbs = (980.0 + (t * 1.35).cos() * 440.0).max(48.0);
+            telemetry.net_link_speed_mbps = Some(2500);
+        } else {
+            telemetry.net_rx_kbs = (1600.0
+                + (t * 0.85).sin() * 950.0
+                + (t * 2.4).cos() * 420.0
+                + stress_factor * 2200.0)
                 .max(32.0);
-        telemetry.net_tx_kbs = (220.0 + (t * 1.15).cos() * 130.0).max(16.0);
+            telemetry.net_tx_kbs = (220.0 + (t * 1.15).cos() * 130.0).max(16.0);
+            telemetry.net_link_speed_mbps = Some(1200);
+        }
+        let drx_bytes = (telemetry.net_rx_kbs * 1024.0 * step_dt).max(0.0).round() as u64;
+        let dtx_bytes = (telemetry.net_tx_kbs * 1024.0 * step_dt).max(0.0).round() as u64;
+        telemetry.net_rx_bytes_total = telemetry.net_rx_bytes_total.saturating_add(drx_bytes);
+        telemetry.net_tx_bytes_total = telemetry.net_tx_bytes_total.saturating_add(dtx_bytes);
+        telemetry.net_rx_pps = (telemetry.net_rx_kbs * 0.78).max(1.0);
+        telemetry.net_tx_pps = (telemetry.net_tx_kbs * 1.15).max(1.0);
         telemetry.uptime_secs += 1;
 
         for (i, proc_item) in proc_snap.processes.iter_mut().enumerate() {

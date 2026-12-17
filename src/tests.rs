@@ -41,8 +41,9 @@ use crate::processes::{
     ProcessSummary, ProcessViewOptions,
 };
 use crate::telemetry::{
-    parse_proc_meminfo, parse_proc_net_dev, parse_proc_stat, BatteryTelemetry, TelemetryHistory,
-    TelemetrySnapshot,
+    parse_all_proc_net_dev, parse_proc_meminfo, parse_proc_meminfo_detailed, parse_proc_net_dev,
+    parse_proc_pressure, parse_proc_stat, BatteryTelemetry, MemoryDetail, PowerSource,
+    TelemetryHistory, TelemetrySnapshot,
 };
 use crate::toolbox::{
     fetch_disks, fetch_health, fetch_net, fetch_sysinfo, parse_apt_upgradable, parse_checkupdates,
@@ -51,10 +52,14 @@ use crate::toolbox::{
     parse_journal, parse_ping, parse_ss_listen, ListenSocket,
 };
 use crate::ui::animation::{
-    format_rate_kbs, format_uptime, lerp_rgb, rotor_glyph, truncate_chars, SpringValue,
+    format_bytes_compact, format_rate_compact, format_rate_kbs, format_uptime, lerp_rgb,
+    rotor_glyph, truncate_chars, SpringValue,
 };
 use crate::ui::chassis::{ChassisBlueprint, ChassisNode};
 use crate::ui::font_modal::{filter_font_entries, FontFilterTab};
+use crate::ui::mem_net_graph::{
+    invert_rate_norm, map_rate_norm, nice_power_ceiling, nice_rate_ceiling, MemNetGraphMode,
+};
 use crate::ui::telemetry_graph::{compute_ema, MonotoneSpline};
 use crate::ui::theme::{parse_theme_toml, ThemePalette, ThemePreset};
 use crate::ui::views_processes::ProcessModal;
@@ -2571,4 +2576,494 @@ fn test_telemetry_scope_spline_ema_and_render_modes() {
         buf[(cpu_swatch_x, bottom_y)].fg,
         buf[(temp_swatch_x, bottom_y)].fg
     );
+}
+
+#[test]
+fn test_meminfo_detailed_psi_and_all_net_parsers() {
+    let meminfo = "\
+MemTotal:       16384000 kB
+MemFree:         1024000 kB
+MemAvailable:    9216000 kB
+Buffers:          262144 kB
+Cached:          7168000 kB
+SwapCached:        16384 kB
+Active:          4096000 kB
+Shmem:            524288 kB
+Dirty:             32768 kB
+SReclaimable:    1048576 kB
+SwapTotal:       8388608 kB
+SwapFree:        6291456 kB
+";
+    let d = parse_proc_meminfo_detailed(meminfo);
+    assert_eq!(d.total_mb, 16000);
+    assert_eq!(d.available_mb, 9000);
+    assert_eq!(d.used_mb, 7000);
+    assert_eq!(d.free_mb, 1000);
+    assert_eq!(d.buffers_mb, 256);
+    assert_eq!(d.cached_mb, 7000);
+    assert_eq!(d.sreclaimable_mb, 1024);
+    assert_eq!(d.shmem_mb, 512);
+    assert_eq!(d.dirty_mb, 32);
+    assert_eq!(d.active_mb, 4000);
+    assert_eq!(d.swap_total_mb, 8192);
+    assert_eq!(d.swap_used_mb, 2048);
+    assert_eq!(d.swap_cached_mb, 16);
+    assert_eq!(d.cache_reclaimable_mb(), 8000);
+    assert!((d.cache_reclaimable_pct() - 50.0).abs() < 0.01);
+    assert!(d.used_mb + d.cache_reclaimable_mb() + d.free_mb <= d.total_mb);
+
+    // Fallback when MemAvailable is absent
+    let fallback_mem = "MemTotal: 4096000 kB\nMemFree: 1024000 kB\n";
+    let df = parse_proc_meminfo_detailed(fallback_mem);
+    assert_eq!(df.available_mb, 1000);
+    assert_eq!(df.used_mb, 3000);
+    assert_eq!(df.cache_reclaimable_mb(), 0);
+    assert_eq!(parse_proc_meminfo_detailed(""), MemoryDetail::default());
+
+    let psi = "\
+some avg10=0.07 avg60=0.04 avg300=0.00 total=11173393
+full avg10=0.03 avg60=0.02 avg300=0.00 total=10649740
+";
+    assert_eq!(parse_proc_pressure(psi), (Some(0.07), Some(0.03)));
+    assert_eq!(parse_proc_pressure("invalid\n"), (None, None));
+
+    let netdev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999 1000 0 0 0 0 0 0 99999999 1000 0 0 0 0 0 0
+docker0: 50000000 4000 1 2 0 0 0 0 40000000 3000 0 1 0 0 0 0
+  wlo1: 12000000 10000 2 5 0 0 0 0 3000000 4000 1 3 0 0 0 0
+enp3s0: 25000000 20000 0 0 0 0 0 0 8000000 6000 0 0 0 0 0 0
+";
+    let ifaces = parse_all_proc_net_dev(netdev);
+    assert_eq!(ifaces.len(), 3);
+    assert_eq!(ifaces[0].iface, "enp3s0");
+    assert_eq!(ifaces[1].iface, "wlo1");
+    assert_eq!(ifaces[1].rx_packets, 10000);
+    assert_eq!(ifaces[1].rx_errs, 2);
+    assert_eq!(ifaces[1].rx_drop, 5);
+    assert_eq!(ifaces[1].tx_packets, 4000);
+    assert_eq!(ifaces[1].tx_errs, 1);
+    assert_eq!(ifaces[1].tx_drop, 3);
+    assert_eq!(ifaces[2].iface, "docker0");
+}
+
+#[test]
+fn test_mem_net_scaling_math_compact_formatters_and_spline_bounds() {
+    assert_eq!(nice_rate_ceiling(0.0), 4.0);
+    assert_eq!(nice_rate_ceiling(f32::NAN), 4.0);
+    assert_eq!(nice_rate_ceiling(1.0), 4.0);
+    assert_eq!(nice_rate_ceiling(1000.0), 2048.0);
+    assert_eq!(nice_rate_ceiling(1840.0), 5120.0);
+
+    assert_eq!(nice_power_ceiling(0.0), 15.0);
+    assert_eq!(nice_power_ceiling(f32::INFINITY), 15.0);
+    assert_eq!(nice_power_ceiling(12.0), 15.0);
+    assert_eq!(nice_power_ceiling(18.4), 25.0);
+    assert_eq!(nice_power_ceiling(45.0), 65.0);
+
+    for log_scale in [true, false] {
+        for ceil in [64.0f32, 2048.0, 102400.0] {
+            assert_eq!(map_rate_norm(0.0, ceil, log_scale), 0.0);
+            assert!((map_rate_norm(ceil, ceil, log_scale) - 1.0).abs() < 1e-5);
+            let mut prev = -1.0f32;
+            for &v in &[0.5f32, 2.5, 16.0, 48.0, 512.0, 4096.0] {
+                if v <= ceil {
+                    let norm = map_rate_norm(v, ceil, log_scale);
+                    assert!(norm >= prev && norm <= 1.0);
+                    prev = norm;
+                    let back = invert_rate_norm(norm, ceil, log_scale);
+                    assert!(
+                        (back - v).abs() < 0.05,
+                        "round-trip mismatch log={log_scale} ceil={ceil} v={v} back={back}"
+                    );
+                }
+            }
+        }
+    }
+
+    for (kbs, expected) in [
+        (0.0, "0K"),
+        (0.8, "0.8K"),
+        (24.0, "24K"),
+        (1843.2, "1.8M"),
+        (122_880.0, "120M"),
+        (1_258_291.2, "1.2G"),
+    ] {
+        let s = format_rate_compact(kbs);
+        assert_eq!(s, expected);
+        assert!(s.chars().count() <= 5);
+    }
+
+    assert_eq!(format_bytes_compact(0), "0B");
+    assert_eq!(format_bytes_compact(512), "512B");
+    assert_eq!(format_bytes_compact(42 * 1024), "42K");
+    assert_eq!(format_bytes_compact(14_890_000), "14.2M");
+    assert_eq!(format_bytes_compact(1_932_735_283), "1.8G");
+
+    let neg_spline = MonotoneSpline::with_bounds(&[-5.0, 12.0, 2.5], -10.0, 20.0);
+    assert!((neg_spline.eval(0.0) - (-5.0)).abs() < 1e-4);
+    assert!((neg_spline.eval(1.0) - 12.0).abs() < 1e-4);
+    assert!((neg_spline.eval(2.0) - 2.5).abs() < 1e-4);
+    for step in 0..=20 {
+        let v = neg_spline.eval(step as f32 * 0.1);
+        assert!((-10.0..=20.0).contains(&v));
+    }
+}
+
+#[test]
+fn test_mem_net_panel_render_matrix_ac_guard_and_animation() {
+    let make_history = |count: usize, power_val: f32| -> TelemetryHistory {
+        let mut h = TelemetryHistory::new();
+        for i in 0..count {
+            let t = i as f32 * 0.25;
+            let mem = (36.0 + (t * 0.4).sin() * 6.0).clamp(10.0, 92.0);
+            let swap = (18.0 + (t * 0.25).cos() * 4.0).clamp(0.0, 80.0);
+            let rx = (400.0 + (t * 1.1).sin().abs() * 2400.0).max(10.0);
+            let tx = (60.0 + (t * 0.9).cos().abs() * 480.0).max(4.0);
+            let snap = TelemetrySnapshot {
+                cpu_usage_pct: 32.0,
+                mem_pct: mem,
+                swap_pct: swap,
+                cpu_temp_c: Some(55.0),
+                net_rx_kbs: rx,
+                net_tx_kbs: tx,
+                battery: BatteryTelemetry {
+                    power_watts: power_val,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            h.push_snapshot(&snap);
+        }
+        h
+    };
+
+    // 1. Verify AC Guard bug-fix: status="Not charging" & power=0 must show "Guard", never "Charging"
+    let mut app = App::new_detached();
+    app.active_tab = ActiveTab::System;
+    app.panel_focus[ActiveTab::System.index()] = 1;
+    app.telemetry.mem_used_mb = 6144;
+    app.telemetry.mem_total_mb = 16384;
+    app.telemetry.mem_pct = 37.5;
+    app.telemetry.mem_detail = MemoryDetail {
+        used_mb: 6144,
+        total_mb: 16384,
+        available_mb: 10240,
+        free_mb: 1024,
+        cached_mb: 8500,
+        sreclaimable_mb: 716,
+        buffers_mb: 128,
+        shmem_mb: 480,
+        dirty_mb: 16,
+        swap_used_mb: 2662,
+        swap_total_mb: 8192,
+        psi_some_avg10: Some(0.07),
+        psi_full_avg10: Some(0.03),
+        ..Default::default()
+    };
+    app.telemetry.swap_used_mb = 2662;
+    app.telemetry.swap_total_mb = 8192;
+    app.telemetry.swap_pct = 32.5;
+    app.telemetry.battery = BatteryTelemetry {
+        present: true,
+        capacity_pct: 79,
+        status: "Not charging".into(),
+        ac_online: true,
+        power_watts: 0.0,
+        voltage_v: 12.2,
+        energy_wh: 38.2,
+        energy_full_wh: 48.1,
+        energy_design_wh: 56.0,
+        health_pct: 85.9,
+        cycle_count: Some(64),
+        charge_limit_sysfs: Some(80),
+    };
+    app.telemetry.power_source = PowerSource::AcBypass;
+    app.telemetry.net_iface = "wlo1".into();
+    app.telemetry.net_ifaces = vec!["wlo1".into(), "enp3s0".into()];
+    app.history = make_history(45, 0.0);
+    app.springs.mem_pct.snap(37.5);
+    app.springs.swap_pct.snap(32.5);
+    app.springs.mem_cache_pct.snap(56.25);
+
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let mut p1_text = String::new();
+        for y in p1.y..p1.bottom() {
+            for x in p1.x..p1.right() {
+                p1_text.push_str(buf[(x, y)].symbol());
+            }
+            p1_text.push('\n');
+        }
+        assert!(
+            p1_text.contains("Guard"),
+            "Expected AC Guard label in Panel 2, got:\n{p1_text}"
+        );
+        assert!(
+            !p1_text.contains("Charging"),
+            "Did not expect false Charging status in AC Guard mode:\n{p1_text}"
+        );
+    }
+
+    // Check Discharging and Charging labels render accurately
+    app.telemetry.battery.ac_online = false;
+    app.telemetry.battery.status = "Discharging".into();
+    app.telemetry.battery.power_watts = 16.5;
+    app.telemetry.power_source = PowerSource::BatteryDischarge;
+    app.springs.power_watts.snap(16.5);
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let text: String = (p1.y..p1.bottom())
+            .flat_map(|y| (p1.x..p1.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(text.contains("-16.5W"), "Expected discharge wattage");
+    }
+
+    app.telemetry.battery.ac_online = true;
+    app.telemetry.battery.status = "Charging".into();
+    app.telemetry.battery.power_watts = 22.0;
+    app.telemetry.power_source = PowerSource::BatteryCharge;
+    app.springs.power_watts.snap(22.0);
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = app.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let text: String = (p1.y..p1.bottom())
+            .flat_map(|y| (p1.x..p1.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(text.contains("+22.0W"), "Expected charging wattage");
+    }
+
+    // 2. Full render matrix across modes, scales, sizes, themes, and scrub/zoom states
+    for count in [15usize, 90usize] {
+        app.history = make_history(count, 18.4);
+        for mode in [
+            MemNetGraphMode::NetMirror,
+            MemNetGraphMode::PowerRam,
+            MemNetGraphMode::TriSync,
+        ] {
+            app.mem_net_mode = mode;
+            for log_scale in [true, false] {
+                app.mem_net_log_scale = log_scale;
+                for (w, h) in [(140, 42), (82, 24), (40, 12)] {
+                    app.resize(w, h);
+                    for (preset, transparent, no_color, reduced, glyph) in [
+                        (ThemePreset::Ronin, false, false, false, GlyphMode::Nerd),
+                        (
+                            ThemePreset::NativeAnsi,
+                            true,
+                            false,
+                            false,
+                            GlyphMode::Unicode,
+                        ),
+                        (ThemePreset::Ronin, true, false, false, GlyphMode::Ascii),
+                        (ThemePreset::Ronin, false, true, true, GlyphMode::Ascii),
+                    ] {
+                        app.theme = if no_color {
+                            ThemePalette::from_preset(preset).into_monochrome()
+                        } else {
+                            ThemePalette::from_preset(preset).with_transparent(transparent)
+                        };
+                        app.transparent = transparent;
+                        app.no_color = no_color;
+                        app.reduced_motion = reduced;
+                        app.glyph_mode = glyph;
+
+                        let backend = TestBackend::new(w, h);
+                        let mut terminal = Terminal::new(backend).unwrap();
+                        app.zoomed_panel = None;
+                        app.scrub_offset = None;
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = Some(1);
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+
+                        app.zoomed_panel = None;
+                        app.scrub_offset = Some(4);
+                        terminal
+                            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Live animation evolution on Panel 2 + reduced_motion freezes animation
+    let mut anim_app = App::new_detached();
+    if let Some(ref mut amb) = anim_app.ambient {
+        amb.set_mode(AmbientMode::Off);
+    }
+    anim_app.effects.clear();
+    anim_app.theme = ThemePalette::from_preset(ThemePreset::Ronin);
+    anim_app.history = make_history(50, 21.0);
+    anim_app.telemetry.mem_pct = 48.0;
+    anim_app.telemetry.swap_pct = 15.0;
+    anim_app.telemetry.net_rx_kbs = 1800.0;
+    anim_app.telemetry.net_tx_kbs = 320.0;
+    anim_app.telemetry.battery.power_watts = 21.0;
+    anim_app.springs.mem_pct.snap(48.0);
+    anim_app.springs.swap_pct.snap(15.0);
+    anim_app.springs.net_rx_kbs.snap(1800.0);
+    anim_app.springs.net_tx_kbs.snap(320.0);
+    anim_app.springs.power_watts.snap(21.0);
+    anim_app.active_tab = ActiveTab::System;
+    anim_app.panel_focus[ActiveTab::System.index()] = 1;
+    anim_app.mem_net_mode = MemNetGraphMode::TriSync;
+
+    {
+        let backend = TestBackend::new(120, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| anim_app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        anim_app.effects.clear();
+    }
+
+    let capture_p1 = |a: &mut App, phase: f32| {
+        a.phase_secs = phase;
+        let backend = TestBackend::new(120, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| a.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        let p1 = a.hitboxes.panel_rects[1];
+        let buf = terminal.backend().buffer();
+        let mut cells = Vec::new();
+        for y in p1.y..p1.bottom() {
+            for x in p1.x..p1.right() {
+                let c = &buf[(x, y)];
+                cells.push((c.symbol().to_string(), c.fg, c.bg));
+            }
+        }
+        cells
+    };
+
+    let f_a = capture_p1(&mut anim_app, 0.25);
+    let f_b = capture_p1(&mut anim_app, 1.35);
+    assert_ne!(f_a, f_b, "Expected Panel 2 animations to evolve over time");
+
+    anim_app.reduced_motion = true;
+    assert_eq!(anim_app.pacing_mode().0, "IDLE");
+    let r_a = capture_p1(&mut anim_app, 0.25);
+    let r_b = capture_p1(&mut anim_app, 1.35);
+    assert_eq!(
+        r_a, r_b,
+        "Expected reduced_motion to keep Panel 2 frames deterministic"
+    );
+}
+
+#[test]
+fn test_mem_net_panel_keys_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::System;
+    app.panel_focus[ActiveTab::System.index()] = 1;
+
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::NetMirror);
+    assert!(app.mem_net_log_scale);
+
+    let send_key = |a: &mut App, code: KeyCode| {
+        a.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::PowerRam);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::TriSync);
+    send_key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::NetMirror);
+
+    send_key(&mut app, KeyCode::Char('g'));
+    assert!(!app.mem_net_log_scale);
+
+    send_key(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.selected_net_iface.as_deref(), Some("wlo1"));
+    send_key(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.selected_net_iface.as_deref(), Some("enp3s0"));
+    assert_eq!(app.telemetry.net_iface, "enp3s0");
+    send_key(&mut app, KeyCode::Char('i'));
+    assert!(app.selected_net_iface.is_none());
+
+    app.net_session_rx_bytes = 50_000;
+    app.net_session_peak_rx = 900.0;
+    send_key(&mut app, KeyCode::Char('c'));
+    assert_eq!(app.net_session_rx_bytes, 0);
+    assert_eq!(app.net_session_peak_rx, 0.0);
+
+    send_key(&mut app, KeyCode::Left);
+    assert_eq!(app.scrub_offset, Some(1));
+    send_key(&mut app, KeyCode::Left);
+    assert_eq!(app.scrub_offset, Some(2));
+    send_key(&mut app, KeyCode::Right);
+    assert_eq!(app.scrub_offset, Some(1));
+    send_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.scrub_offset, None);
+
+    // Render to populate mouse hitboxes and verify click interaction
+    {
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_rect = app.hitboxes.sys_mem_mode_chip_rect;
+    let scale_rect = app.hitboxes.sys_mem_scale_chip_rect;
+    let iface_rect = app.hitboxes.sys_net_iface_chip_rect;
+    assert!(mode_rect.width >= 5 && scale_rect.width >= 5 && iface_rect.width >= 6);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_rect.x,
+        row: mode_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.mem_net_mode, MemNetGraphMode::PowerRam);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: scale_rect.x,
+        row: scale_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.mem_net_log_scale);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: iface_rect.x,
+        row: iface_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.selected_net_iface.as_deref(), Some("wlo1"));
 }

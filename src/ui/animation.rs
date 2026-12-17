@@ -159,6 +159,70 @@ pub fn format_rate_kbs(kbs: f32) -> String {
     }
 }
 
+/// Format KB/s throughput into <=5 chars for axis ticks & HUD pills (`0K`, `0.8K`, `1.8M`, `1.2G`).
+pub fn format_rate_compact(kbs: f32) -> String {
+    if !kbs.is_finite() || kbs <= 0.0 {
+        return "0K".to_string();
+    }
+    if kbs < 10.0 {
+        let s = format!("{:.1}K", kbs);
+        if s == "0.0K" {
+            return "0K".to_string();
+        }
+        s
+    } else if kbs < 1024.0 {
+        format!("{:.0}K", kbs)
+    } else {
+        let mb = kbs / 1024.0;
+        if mb < 10.0 {
+            format!("{:.1}M", mb)
+        } else if mb < 1024.0 {
+            format!("{:.0}M", mb)
+        } else {
+            let gb = mb / 1024.0;
+            if gb < 10.0 {
+                format!("{:.1}G", gb)
+            } else {
+                format!("{:.0}G", gb)
+            }
+        }
+    }
+}
+
+/// Format total byte count into compact string (`0B`, `512B`, `42K`, `14.2M`, `1.8G`).
+pub fn format_bytes_compact(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{}B", bytes);
+    }
+    let kb = bytes as f64 / 1024.0;
+    if kb < 10.0 {
+        return format!("{:.1}K", kb);
+    }
+    if kb < 1024.0 {
+        return format!("{:.0}K", kb);
+    }
+    let mb = kb / 1024.0;
+    if mb < 100.0 {
+        return format!("{:.1}M", mb);
+    }
+    if mb < 1024.0 {
+        return format!("{:.0}M", mb);
+    }
+    let gb = mb / 1024.0;
+    if gb < 100.0 {
+        return format!("{:.1}G", gb);
+    }
+    if gb < 1024.0 {
+        return format!("{:.0}G", gb);
+    }
+    let tb = gb / 1024.0;
+    if tb < 100.0 {
+        format!("{:.1}T", tb)
+    } else {
+        format!("{:.0}T", tb)
+    }
+}
+
 /// Draw a sub-character smooth horizontal gauge using 1/8th Unicode blocks (`▏▎▍▌▋▊▉█`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_smooth_bar(

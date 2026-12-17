@@ -176,6 +176,9 @@ pub struct LayoutHitboxes {
     pub battery_blade_rect: Rect,
     pub overview_mode_chip_rect: Rect,
     pub hw_sensor_mode_chip_rect: Rect,
+    pub sys_mem_mode_chip_rect: Rect,
+    pub sys_mem_scale_chip_rect: Rect,
+    pub sys_net_iface_chip_rect: Rect,
     pub diag_fix_rect: Rect,
     pub diag_dismiss_rect: Rect,
 }
@@ -566,6 +569,24 @@ pub const COMMANDS: &[CommandEntry] = &[
         category: "UI",
         label: "Open Leader Which-Key Drawer",
         hint: "Press Space anytime",
+    },
+    CommandEntry {
+        id: "mem_net_mode_cycle",
+        category: "SYS",
+        label: "Cycle Memory/Power/Net Scope Mode",
+        hint: "Net Mirror / Power+RAM / Tri-Sync (v)",
+    },
+    CommandEntry {
+        id: "mem_net_scale_toggle",
+        category: "NET",
+        label: "Toggle Network Scope Log / Linear Scale",
+        hint: "Symlog vs Linear auto-scaling (g)",
+    },
+    CommandEntry {
+        id: "net_iface_cycle",
+        category: "NET",
+        label: "Cycle Monitored Network Interface",
+        hint: "Auto / wlo1 / enp* (i)",
     },
 ];
 
@@ -3005,7 +3026,8 @@ impl Widget for HelpPopup<'_> {
                 "Media, Time-Machine & Tools",
                 self.palette.highlight_style(),
             )),
-            self.key_row("←/→ (Tab4 P1)", "Time-Machine history scrub"),
+            self.key_row("←/→ (Tab4 P1/P2)", "Time-Machine history scrub"),
+            self.key_row("v/g/i/c (Tab4 P2)", "Scope mode, Log/Lin, Net, Reset"),
             self.key_row("k / K / y", "Kill culprit/socket · Copy OSC52"),
             self.key_row("p / < / >", "Media Play/Pause & Prev/Next"),
             self.key_row("+ / - / i", "Font Studio size / install"),
