@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
@@ -5,14 +8,20 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use crate::audio_fft::{MprisState, SpectrumState, SPECTRUM_BANDS};
+use crate::audio_fft::{MprisState, SpectrumState};
 use crate::cli_tools::{ToolsState, WifiBand};
 use crate::telemetry::{TelemetryHistory, TelemetrySnapshot};
 use crate::ui::animation::{
-    draw_divider, draw_scrollbar, draw_smooth_bar, format_bytes_compact, format_rate_kbs, lerp_rgb,
-    pulse_color, truncate_chars,
+    draw_divider, draw_scrollbar, format_bytes_compact, format_rate_kbs, lerp_rgb, pulse_color,
+    truncate_chars,
+};
+use crate::ui::audio_viz::{
+    draw_media_timeline_bar, draw_stream_meter_bar, draw_studio_fader_bar, format_db_compact,
+    infer_audio_device_glyph, render_audio_visualizer, volume_pct_to_db, AudioVizMode,
+    AudioVizProps, MediaTimelineProps, StreamMeterProps, StudioFaderProps,
 };
 use crate::ui::icons::{GlyphMode, IconSet};
+use crate::ui::telemetry_graph::can_rgb_blend;
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::{hint_spans, render_panel_block};
 use crate::ui::wifi_graph::{
@@ -23,6 +32,25 @@ use crate::ui::wifi_graph::{
 /// Clickable hitboxes exposed by Tab 3 (Media & Net).
 #[derive(Debug, Clone, Default)]
 pub struct MediaNetHitboxes {
+    // Panel 1: PipeWire Audio & Media
+    pub audio_mode_chip_rect: Rect,
+    pub audio_sub_chip_rect: Rect,
+    pub audio_mpris_prev_rect: Rect,
+    pub audio_mpris_play_rect: Rect,
+    pub audio_mpris_next_rect: Rect,
+    pub audio_mpris_player_rect: Rect,
+    pub audio_mpris_bar_rect: Rect,
+    pub audio_sink_mute_rect: Rect,
+    pub audio_sink_bar_rect: Rect,
+    pub audio_source_mute_rect: Rect,
+    pub audio_source_bar_rect: Rect,
+    pub audio_dev_toggle_rect: Rect,
+    /// `(full_row_rect, inline_bar_rect, stream_index)`
+    pub audio_stream_rects: Vec<(Rect, Rect, usize)>,
+    /// `(full_row_rect, audio_idx)` for currently displayed Output/Input devices
+    pub audio_device_rects: Vec<(Rect, usize)>,
+
+    // Panel 2: Wi-Fi & Network
     pub wifi_mode_chip_rect: Rect,
     pub wifi_sub_chip_rect: Rect,
     pub wifi_filter_chip_rect: Rect,
@@ -45,6 +73,13 @@ pub struct MediaNetViewProps<'a> {
     pub zoomed_panel: Option<usize>,
     pub sink_vol_anim: f32,
     pub source_vol_anim: f32,
+    pub audio_viz_mode: AudioVizMode,
+    pub audio_viz_alt: bool,
+    pub audio_show_sources: bool,
+    pub audio_dragging_sink: bool,
+    pub audio_dragging_source: bool,
+    pub audio_dragging_stream: Option<usize>,
+    pub mpris_dragging_seek: bool,
     pub net_rx_anim: f32,
     pub net_tx_anim: f32,
     pub telemetry_pulse_age: f32,
@@ -82,7 +117,7 @@ pub fn render_media_net_view(
             rects[zoomed] = area;
         }
         match zoomed {
-            0 => render_audio_panel(area, buf, props, true),
+            0 => render_audio_panel(area, buf, props, true, hitboxes),
             1 => render_wifi_panel(area, buf, props, true, hitboxes),
             2 => render_bluetooth_panel(area, buf, props, true),
             _ => {}
@@ -112,36 +147,84 @@ pub fn render_media_net_view(
             .split(area)
     };
 
-    render_audio_panel(cols[0], buf, props, props.focused_panel == 0);
+    render_audio_panel(cols[0], buf, props, props.focused_panel == 0, hitboxes);
     render_wifi_panel(cols[1], buf, props, props.focused_panel == 1, hitboxes);
     render_bluetooth_panel(cols[2], buf, props, props.focused_panel == 2);
 
     vec![cols[0], cols[1], cols[2]]
 }
 
-fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_>, focused: bool) {
-    let hint = focused.then(|| {
-        if props.mpris.active {
-            hint_spans(
-                &[
-                    ("p", "Play"),
-                    ("< >", "Trk"),
-                    ("←/→", "Vol"),
-                    ("Enter", "Mute"),
-                ],
-                props.palette,
-            )
+fn render_audio_panel(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+    focused: bool,
+    hitboxes: &mut MediaNetHitboxes,
+) {
+    let ascii = props.glyph_mode == GlyphMode::Ascii;
+    let swatch = if ascii { "-" } else { "━" };
+    let mut bottom_spans = vec![Span::raw(" ")];
+
+    if focused {
+        if area.width >= 58 {
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scope ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("b", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Style ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Vol ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("0", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Unity ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("i", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Out/In ", props.palette.dim_style()));
+            if props.mpris.active {
+                bottom_spans.push(Span::styled("p", props.palette.keycap_style()));
+                bottom_spans.push(Span::styled(" Play ", props.palette.dim_style()));
+            }
+        } else if area.width >= 38 {
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scope ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Vol ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("i", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Dev ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("Enter", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Mute ", props.palette.dim_style()));
         } else {
-            hint_spans(&[("←/→", "Vol"), ("Enter", "Mute/Sink")], props.palette)
+            bottom_spans.push(Span::styled("v", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Scp ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("←/→", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Vol ", props.palette.dim_style()));
+            bottom_spans.push(Span::styled("Enter", props.palette.keycap_style()));
+            bottom_spans.push(Span::styled(" Mute ", props.palette.dim_style()));
         }
-    });
+    } else {
+        bottom_spans.push(Span::styled(
+            format!("{swatch} "),
+            Style::default()
+                .fg(props.palette.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        bottom_spans.push(Span::styled("Audio", props.palette.dim_style()));
+        bottom_spans.push(Span::styled(
+            format!(" {swatch} "),
+            Style::default()
+                .fg(props.palette.secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        bottom_spans.push(Span::styled(
+            props.audio_viz_mode.short_label(),
+            props.palette.dim_style(),
+        ));
+        bottom_spans.push(Span::raw(" "));
+    }
 
     let title = format!("¹ {} PipeWire Audio & Media", props.icons.audio);
     let inner = render_panel_block(
         buf,
         area,
         &title,
-        hint,
+        Some(Line::from(bottom_spans)),
         focused,
         false,
         props.phase_secs,
@@ -154,222 +237,810 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
 
     let audio = &props.tools.audio;
     let zoomed = props.zoomed_panel == Some(0);
-    let spec_h = if zoomed && inner.height >= 18 {
-        7
-    } else if inner.height >= 14 {
+    let spec_h = if zoomed && inner.height >= 20 {
+        9
+    } else if inner.height >= 21 {
+        6
+    } else if inner.height >= 15 {
         4
-    } else {
+    } else if inner.height >= 9 {
         3
+    } else {
+        2
     };
-    let mpris_h = if props.mpris.active && inner.height >= 10 {
-        3
-    } else {
+    let mpris_h = if !props.mpris.active || inner.height < 9 {
         0
+    } else if inner.height >= 12 {
+        3
+    } else {
+        2
     };
+    let out_h = if zoomed && inner.height >= 26 { 3 } else { 2 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(spec_h),  // Live FFT spectrum visualizer
-            Constraint::Length(mpris_h), // MPRIS2 Now Playing strip
-            Constraint::Length(2),       // Speaker slider
-            Constraint::Length(2),       // Mic slider
-            Constraint::Min(0),          // Per-app streams + Output sinks list
+            Constraint::Length(1),       // 0: Live DSP beacon + Mode/Sub chips
+            Constraint::Length(spec_h),  // 1: 60Hz Multi-Mode Braille Audio Scope
+            Constraint::Length(mpris_h), // 2: MPRIS2 Deck + Acoustic Waveform Timeline
+            Constraint::Length(out_h),   // 3: Studio Master Output Fader (0..150%)
+            Constraint::Length(2),       // 4: Studio Mic Input Fader (0..100%)
+            Constraint::Min(0),          // 5: Streams & Output/Input Routing Matrix
         ])
         .split(inner);
 
-    // 1) Live FFT spectrum visualizer with peak-hold caps
-    render_fft_spectrum(
-        chunks[0],
+    // Row 0: DSP Telemetry Beacon + Mode/Sub Chips
+    let r0 = chunks[0];
+    let mode_lbl = format!("[{}]", props.audio_viz_mode.short_label());
+    let sub_lbl = format!("[{}]", props.audio_viz_mode.sub_label(props.audio_viz_alt));
+    let mode_w = mode_lbl.chars().count() as u16;
+    let sub_w = sub_lbl.chars().count() as u16;
+    let chips_w = mode_w + 1 + sub_w;
+    let show_chips = r0.width >= chips_w + 8;
+
+    let mut left_max = r0.right();
+    if show_chips {
+        let sub_x = r0.right().saturating_sub(sub_w + 1);
+        let mode_x = sub_x.saturating_sub(mode_w + 1);
+        hitboxes.audio_mode_chip_rect = Rect::new(mode_x, r0.y, mode_w, 1);
+        hitboxes.audio_sub_chip_rect = Rect::new(sub_x, r0.y, sub_w, 1);
+        buf.set_string(
+            mode_x,
+            r0.y,
+            &mode_lbl,
+            props.palette.badge_style(props.palette.primary),
+        );
+        buf.set_string(
+            sub_x,
+            r0.y,
+            &sub_lbl,
+            props.palette.badge_style(props.palette.secondary),
+        );
+        left_max = mode_x.saturating_sub(1);
+    }
+
+    let live_sig = props.spectrum.active_signal && !audio.sink_muted;
+    let beacon_sym = if ascii {
+        if audio.sink_muted {
+            "x"
+        } else if live_sig {
+            "*"
+        } else {
+            "o"
+        }
+    } else if audio.sink_muted {
+        "×"
+    } else if live_sig {
+        "◉"
+    } else {
+        "◌"
+    };
+    let beacon_col = if audio.sink_muted {
+        props.palette.danger
+    } else if live_sig {
+        if props.reduced_motion {
+            props.palette.success
+        } else {
+            pulse_color(
+                props.palette.success,
+                props.palette.accent,
+                props.phase_secs,
+                2.0,
+            )
+        }
+    } else {
+        props.palette.text_dim
+    };
+    let src_tag = if audio.sink_muted {
+        "MUTE"
+    } else if props.spectrum.source_label == "LIVE FFT" {
+        "LIVE"
+    } else if props.spectrum.source_label == "DEMO FFT" {
+        "DEMO"
+    } else if props.spectrum.source_label == "SILENT" {
+        "STBY"
+    } else {
+        "IDLE"
+    };
+    let avail_left = left_max.saturating_sub(r0.x + 1) as usize;
+    let db_tag = if avail_left >= 15 && !audio.sink_muted {
+        format!(" {:>3.0}dB", props.spectrum.peak_db)
+    } else {
+        String::new()
+    };
+    let left_line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            format!("{beacon_sym} "),
+            Style::default().fg(beacon_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            src_tag,
+            Style::default().fg(beacon_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(db_tag, props.palette.dim_style()),
+    ]);
+    buf.set_line(r0.x, r0.y, &left_line, left_max.saturating_sub(r0.x));
+
+    // Row 1: 60Hz Multi-Mode Braille Visualizer
+    render_audio_visualizer(
+        chunks[1],
         buf,
-        props.spectrum,
-        audio.sink_muted,
-        props.palette,
+        &AudioVizProps {
+            spectrum: props.spectrum,
+            mode: props.audio_viz_mode,
+            alt_style: props.audio_viz_alt,
+            muted: audio.sink_muted,
+            focused,
+            zoomed,
+            phase_secs: props.phase_secs,
+            reduced_motion: props.reduced_motion,
+            glyph_mode: props.glyph_mode,
+            palette: props.palette,
+        },
     );
 
-    // 2) MPRIS2 Now Playing card
+    // Row 2: MPRIS2 Now Playing Deck + Waveform Scrub Timeline
     if mpris_h > 0 {
-        render_mpris_strip(chunks[1], buf, props.mpris, props.palette);
+        render_mpris_deck(chunks[2], buf, props, hitboxes);
     }
 
-    // 3) Speaker output volume
-    let spk_chunk = chunks[2];
-    let mic_chunk = chunks[3];
-    let sink_area = chunks[4];
-
+    // Row 3: Master Output Studio Fader (0..150% + 100% Unity Detent)
     let panel_bg = props.palette.panel_bg(focused, false);
-    let sel_spk = props.audio_idx == 0;
-    if sel_spk && focused && spk_chunk.height >= 1 {
-        buf.set_style(
-            Rect::new(spk_chunk.x, spk_chunk.y, spk_chunk.width, 1),
-            props.palette.row_highlight_style(),
-        );
+    render_master_output_strip(chunks[3], buf, props, focused, panel_bg, hitboxes);
+
+    // Row 4: Mic Input Studio Fader (0..100%)
+    render_mic_input_strip(chunks[4], buf, props, focused, panel_bg, hitboxes);
+
+    // Row 5: Per-App Streams + Switchable Output/Input Devices Routing Matrix
+    render_audio_routing_matrix(chunks[5], buf, props, focused, panel_bg, hitboxes);
+}
+
+fn fmt_mm_ss(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{:02}:{:02}", mins, rem)
+}
+
+fn render_mpris_deck(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+    hitboxes: &mut MediaNetHitboxes,
+) {
+    if area.height < 2 || area.width < 16 {
+        return;
     }
-    let spk_status = if audio.sink_muted {
-        Span::styled(
-            "MUTED",
-            Style::default()
-                .fg(props.palette.danger)
-                .add_modifier(Modifier::BOLD),
+    let ascii = props.glyph_mode == GlyphMode::Ascii;
+    let mpris = props.mpris;
+    let playing = mpris.status == "Playing";
+    let icon = if ascii {
+        if playing {
+            ">"
+        } else {
+            "||"
+        }
+    } else if playing {
+        "▶"
+    } else {
+        "⏸"
+    };
+    let icon_col = if playing {
+        if props.reduced_motion {
+            props.palette.success
+        } else {
+            pulse_color(
+                props.palette.success,
+                props.palette.accent,
+                props.phase_secs,
+                1.6,
+            )
+        }
+    } else {
+        props.palette.accent
+    };
+
+    // Right-aligned transport pills: [«][▶][»] (2+2+2 = 6 cols)
+    let trans_w = 6u16;
+    let rx = area.right().saturating_sub(trans_w + 1);
+    if area.width >= trans_w + 12 {
+        let prev_sym = if ascii { "< " } else { "« " };
+        let play_sym = if ascii {
+            if playing {
+                "| "
+            } else {
+                "> "
+            }
+        } else if playing {
+            "⏸ "
+        } else {
+            "▶ "
+        };
+        let next_sym = if ascii { "> " } else { "» " };
+
+        hitboxes.audio_mpris_prev_rect = Rect::new(rx, area.y, 2, 1);
+        hitboxes.audio_mpris_play_rect = Rect::new(rx + 2, area.y, 2, 1);
+        hitboxes.audio_mpris_next_rect = Rect::new(rx + 4, area.y, 2, 1);
+
+        buf.set_string(rx, area.y, prev_sym, props.palette.dim_style());
+        buf.set_string(
+            rx + 2,
+            area.y,
+            play_sym,
+            Style::default().fg(icon_col).add_modifier(Modifier::BOLD),
+        );
+        buf.set_string(rx + 4, area.y, next_sym, props.palette.dim_style());
+    }
+
+    let player_txt = if mpris.player_count > 1 {
+        format!(
+            "({}×{})",
+            truncate_chars(&mpris.player_name, 5),
+            mpris.player_count
         )
     } else {
-        Span::styled(
-            format!("{}%", audio.sink_volume),
-            Style::default()
-                .fg(props.palette.primary)
-                .add_modifier(Modifier::BOLD),
-        )
+        format!("({})", truncate_chars(&mpris.player_name, 7))
     };
-    let spk_line = Line::from(vec![
+    let pw = player_txt.chars().count() as u16;
+    let right_limit = if area.width >= trans_w + 12 {
+        rx.saturating_sub(1)
+    } else {
+        area.right().saturating_sub(1)
+    };
+    let show_player = right_limit > area.x + pw + 9;
+    let player_x = right_limit.saturating_sub(pw);
+    if show_player {
+        hitboxes.audio_mpris_player_rect = Rect::new(player_x, area.y, pw, 1);
+        buf.set_string(
+            player_x,
+            area.y,
+            &player_txt,
+            Style::default().fg(if mpris.player_count > 1 {
+                props.palette.secondary
+            } else {
+                props.palette.text_dim
+            }),
+        );
+    }
+
+    let track_label = if mpris.artist.is_empty() {
+        mpris.title.clone()
+    } else {
+        format!("{} — {}", mpris.title, mpris.artist)
+    };
+    let title_limit = if show_player {
+        player_x.saturating_sub(area.x + 5) as usize
+    } else {
+        right_limit.saturating_sub(area.x + 4) as usize
+    };
+    let line0 = Line::from(vec![
+        Span::styled(
+            format!(" {icon} "),
+            Style::default().fg(icon_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            truncate_chars(&track_label, title_limit),
+            props.palette.text_style().add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    buf.set_line(
+        area.x,
+        area.y,
+        &line0,
+        if show_player {
+            player_x.saturating_sub(area.x)
+        } else {
+            right_limit.saturating_sub(area.x)
+        },
+    );
+
+    // Row 1: Symmetrical Braille Acoustic Waveform Scrub Bar + mm:ss
+    let pos = mpris.position_secs;
+    let len = mpris.length_secs.max(1);
+    let ratio = (pos as f32 / len as f32).clamp(0.0, 1.0);
+    let time_str = if area.width >= 36 {
+        format!(" {}/{} ", fmt_mm_ss(pos), fmt_mm_ss(mpris.length_secs))
+    } else {
+        format!(" {}/{}", fmt_mm_ss(pos), fmt_mm_ss(mpris.length_secs))
+    };
+    let tw = time_str.chars().count() as u16;
+    let bar_x = area.x + 1;
+    let bar_w = area.width.saturating_sub(tw + 2);
+    if bar_w >= 6 {
+        let bar_rect = Rect::new(bar_x, area.y + 1, bar_w, 1);
+        hitboxes.audio_mpris_bar_rect = bar_rect;
+
+        let mut hasher = DefaultHasher::new();
+        mpris.title.hash(&mut hasher);
+        mpris.artist.hash(&mut hasher);
+        mpris.length_secs.hash(&mut hasher);
+        let seed = hasher.finish();
+
+        draw_media_timeline_bar(
+            buf,
+            bar_rect,
+            &MediaTimelineProps {
+                seed,
+                progress: ratio,
+                playing,
+                vu_level: props.spectrum.vu_level,
+                beat_pulse: props.spectrum.beat_pulse,
+                dragging: props.mpris_dragging_seek,
+                phase_secs: props.phase_secs,
+                reduced_motion: props.reduced_motion,
+                glyph_mode: props.glyph_mode,
+                palette: props.palette,
+            },
+        );
+        buf.set_string(
+            bar_x + bar_w + 1,
+            area.y + 1,
+            &time_str,
+            props.palette.dim_style(),
+        );
+    } else {
+        buf.set_string(area.x + 1, area.y + 1, &time_str, props.palette.dim_style());
+    }
+
+    if area.height >= 3 {
+        draw_divider(buf, area, area.y + 2, props.palette);
+    }
+}
+
+fn render_master_output_strip(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+    focused: bool,
+    panel_bg: Color,
+    hitboxes: &mut MediaNetHitboxes,
+) {
+    if area.height == 0 || area.width < 12 {
+        return;
+    }
+    let audio = &props.tools.audio;
+    let ascii = props.glyph_mode == GlyphMode::Ascii;
+    let sel_spk = props.audio_idx == 0;
+    let header_rect = Rect::new(area.x, area.y, area.width, 1);
+    if sel_spk && focused {
+        buf.set_style(header_rect, props.palette.row_highlight_style());
+    }
+
+    let mute_icon = if audio.sink_muted {
+        props.icons.cross
+    } else {
+        props.icons.audio
+    };
+    hitboxes.audio_sink_mute_rect = Rect::new(area.x + 2, area.y, 3, 1);
+
+    let pct_val = if props.audio_dragging_sink {
+        audio.sink_volume
+    } else {
+        props.sink_vol_anim.round().clamp(0.0, 150.0) as u8
+    };
+    let db_str = if audio.sink_muted {
+        "MUTED".to_string()
+    } else if area.width >= 28 {
+        format!(
+            "{}% {}",
+            audio.sink_volume,
+            format_db_compact(volume_pct_to_db(pct_val))
+        )
+    } else {
+        format!("{}%", audio.sink_volume)
+    };
+    let status_col = if audio.sink_muted {
+        props.palette.danger
+    } else if audio.sink_volume > 100 {
+        props.palette.warning
+    } else {
+        props.palette.primary
+    };
+
+    let line = Line::from(vec![
         Span::styled(
             if sel_spk && focused {
-                format!(" {} ", props.icons.cursor)
+                format!(" {}", props.icons.cursor)
             } else {
-                "   ".into()
+                "  ".into()
             },
             props.palette.highlight_style(),
         ),
         Span::styled(
-            format!("{} Output  ", props.icons.audio),
+            format!(" {mute_icon} "),
+            Style::default()
+                .fg(if audio.sink_muted {
+                    props.palette.danger
+                } else {
+                    props.palette.primary
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "Output ",
             if sel_spk {
                 props.palette.text_style().add_modifier(Modifier::BOLD)
             } else {
                 props.palette.dim_style()
             },
         ),
-        spk_status,
+        Span::styled(
+            db_str,
+            Style::default().fg(status_col).add_modifier(Modifier::BOLD),
+        ),
     ]);
-    buf.set_line(spk_chunk.x, spk_chunk.y, &spk_line, spk_chunk.width);
-    if spk_chunk.height >= 2 && spk_chunk.width > 5 {
-        let bar = Rect::new(
-            spk_chunk.x + 3,
-            spk_chunk.y + 1,
-            spk_chunk.width.saturating_sub(5),
-            1,
-        );
-        draw_smooth_bar(
+    buf.set_line(area.x, area.y, &line, area.width);
+
+    // Live micro-VU burst on right of header row when wide
+    if area.width >= 28 && !audio.sink_muted && !ascii {
+        const PIPS: [&str; 4] = ["·", "▁", "▃", "▆"];
+        let vu = props.spectrum.vu_level.clamp(0.0, 1.0);
+        let vx = area.right().saturating_sub(4);
+        for k in 0..3usize {
+            let thr = (k as f32 + 0.5) / 3.0;
+            let idx = if vu >= thr {
+                3
+            } else if vu >= thr - 0.25 {
+                2
+            } else if vu >= thr - 0.45 {
+                1
+            } else {
+                0
+            };
+            let pcol = if idx == 0 {
+                props.palette.border
+            } else if k == 2 {
+                props.palette.accent
+            } else {
+                props.palette.primary
+            };
+            buf.set_string(vx + k as u16, area.y, PIPS[idx], Style::default().fg(pcol));
+        }
+    }
+
+    if area.height >= 2 && area.width > 5 {
+        let bar = Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(3), 1);
+        hitboxes.audio_sink_bar_rect = bar;
+        draw_studio_fader_bar(
             buf,
             bar,
-            if audio.sink_muted {
-                0.0
-            } else {
-                (props.sink_vol_anim / 100.0).clamp(0.0, 1.0)
+            &StudioFaderProps {
+                value: if props.audio_dragging_sink {
+                    audio.sink_volume as f32
+                } else {
+                    props.sink_vol_anim
+                },
+                max_val: 150.0,
+                unity_pct: Some(100.0),
+                muted: audio.sink_muted,
+                focused: sel_spk && focused,
+                dragging: props.audio_dragging_sink,
+                vu_level: props.spectrum.vu_level,
+                beat_pulse: props.spectrum.beat_pulse,
+                start_color: props.palette.primary,
+                mid_color: props.palette.secondary,
+                end_color: props.palette.accent,
+                bg_color: panel_bg,
+                phase_secs: props.phase_secs,
+                reduced_motion: props.reduced_motion,
+                glyph_mode: props.glyph_mode,
+                palette: props.palette,
             },
-            props.palette.primary,
-            props.palette.secondary,
-            props.palette.text_dim,
-            panel_bg,
-            None,
         );
     }
 
-    // 4) Mic input volume
+    if area.height >= 3 && area.width >= 26 {
+        let ry = area.y + 2;
+        let bx = area.x + 3;
+        let bw = area.width.saturating_sub(5);
+        buf.set_string(bx, ry, "0%", props.palette.dim_style());
+        let u_pos = bx + ((bw as f32 * (100.0 / 150.0)).round() as u16).saturating_sub(2);
+        if u_pos > bx + 3 && u_pos + 5 < bx + bw {
+            buf.set_string(
+                u_pos,
+                ry,
+                "100%┆",
+                Style::default().fg(props.palette.warning),
+            );
+        }
+        buf.set_string(
+            bx + bw.saturating_sub(4),
+            ry,
+            "150%",
+            Style::default().fg(props.palette.danger),
+        );
+    }
+}
+
+fn render_mic_input_strip(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+    focused: bool,
+    panel_bg: Color,
+    hitboxes: &mut MediaNetHitboxes,
+) {
+    if area.height == 0 || area.width < 12 {
+        return;
+    }
+    let audio = &props.tools.audio;
     let sel_mic = props.audio_idx == 1;
-    if sel_mic && focused && mic_chunk.height >= 1 {
+    if sel_mic && focused {
         buf.set_style(
-            Rect::new(mic_chunk.x, mic_chunk.y, mic_chunk.width, 1),
+            Rect::new(area.x, area.y, area.width, 1),
             props.palette.row_highlight_style(),
         );
     }
-    let mic_status = if audio.source_muted {
-        Span::styled(
-            "MUTED",
-            Style::default()
-                .fg(props.palette.warning)
-                .add_modifier(Modifier::BOLD),
+
+    let mute_icon = if audio.source_muted {
+        props.icons.cross
+    } else {
+        props.icons.mic
+    };
+    hitboxes.audio_source_mute_rect = Rect::new(area.x + 2, area.y, 3, 1);
+
+    let db_str = if audio.source_muted {
+        "MUTED".to_string()
+    } else if area.width >= 28 {
+        format!(
+            "{}% {}",
+            audio.source_volume,
+            format_db_compact(volume_pct_to_db(audio.source_volume))
         )
     } else {
-        Span::styled(
-            format!("{}%", audio.source_volume),
-            Style::default()
-                .fg(props.palette.success)
-                .add_modifier(Modifier::BOLD),
-        )
+        format!("{}%", audio.source_volume)
     };
-    let mic_line = Line::from(vec![
+    let status_col = if audio.source_muted {
+        props.palette.warning
+    } else {
+        props.palette.success
+    };
+
+    let mut spans = vec![
         Span::styled(
             if sel_mic && focused {
-                format!(" {} ", props.icons.cursor)
+                format!(" {}", props.icons.cursor)
             } else {
-                "   ".into()
+                "  ".into()
             },
             props.palette.highlight_style(),
         ),
         Span::styled(
-            format!("{} Mic     ", props.icons.mic),
+            format!(" {mute_icon} "),
+            Style::default().fg(status_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "Mic    ",
             if sel_mic {
                 props.palette.text_style().add_modifier(Modifier::BOLD)
             } else {
                 props.palette.dim_style()
             },
         ),
-        mic_status,
-    ]);
-    buf.set_line(mic_chunk.x, mic_chunk.y, &mic_line, mic_chunk.width);
-    if mic_chunk.height >= 2 && mic_chunk.width > 5 {
-        let bar = Rect::new(
-            mic_chunk.x + 3,
-            mic_chunk.y + 1,
-            mic_chunk.width.saturating_sub(5),
-            1,
-        );
-        draw_smooth_bar(
-            buf,
-            bar,
-            if audio.source_muted {
-                0.0
-            } else {
-                (props.source_vol_anim / 100.0).clamp(0.0, 1.0)
-            },
-            props.palette.success,
-            props.palette.primary,
-            props.palette.text_dim,
-            panel_bg,
-            None,
-        );
+        Span::styled(
+            db_str,
+            Style::default().fg(status_col).add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    if area.width >= 44 && !audio.source_name.is_empty() {
+        spans.push(Span::styled(
+            format!(
+                " · {}",
+                truncate_chars(&audio.source_name, area.width.saturating_sub(30) as usize)
+            ),
+            props.palette.dim_style(),
+        ));
     }
 
-    // 5) Per-app audio streams + Output devices
-    if sink_area.height >= 2 {
-        draw_divider(buf, sink_area, sink_area.y, props.palette);
-        let mut y = sink_area.y + 1;
-        let streams_len = audio.streams.len();
+    buf.set_line(area.x, area.y, &Line::from(spans), area.width);
 
-        if streams_len > 0 && y < sink_area.bottom() {
-            buf.set_string(
-                sink_area.x + 1,
-                y,
-                "App Streams:",
-                props.palette.dim_style(),
-            );
-            y += 1;
-            for (i, stream) in audio.streams.iter().enumerate() {
-                if y >= sink_area.bottom() {
-                    break;
-                }
-                let idx = 2 + i;
-                let is_sel = props.audio_idx == idx;
-                if is_sel && focused {
-                    buf.set_style(
-                        Rect::new(sink_area.x, y, sink_area.width, 1),
-                        props.palette.row_highlight_style(),
+    if area.height >= 2 && area.width > 5 {
+        let bar = Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(3), 1);
+        hitboxes.audio_source_bar_rect = bar;
+        draw_studio_fader_bar(
+            buf,
+            bar,
+            &StudioFaderProps {
+                value: if props.audio_dragging_source {
+                    audio.source_volume as f32
+                } else {
+                    props.source_vol_anim
+                },
+                max_val: 100.0,
+                unity_pct: None,
+                muted: audio.source_muted,
+                focused: sel_mic && focused,
+                dragging: props.audio_dragging_source,
+                vu_level: if audio.source_muted {
+                    0.0
+                } else {
+                    (props.source_vol_anim / 100.0) * 0.35
+                },
+                beat_pulse: 0.0,
+                start_color: props.palette.success,
+                mid_color: props.palette.primary,
+                end_color: props.palette.accent,
+                bg_color: panel_bg,
+                phase_secs: props.phase_secs,
+                reduced_motion: props.reduced_motion,
+                glyph_mode: props.glyph_mode,
+                palette: props.palette,
+            },
+        );
+    }
+}
+
+enum AudioMatrixRow {
+    StreamsHeader,
+    Stream(usize),
+    DevicesHeader,
+    Device(usize),
+}
+
+fn render_audio_routing_matrix(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &MediaNetViewProps<'_>,
+    focused: bool,
+    panel_bg: Color,
+    hitboxes: &mut MediaNetHitboxes,
+) {
+    if area.height < 2 {
+        return;
+    }
+    draw_divider(buf, area, area.y, props.palette);
+    let list_area = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    if list_area.height == 0 {
+        return;
+    }
+
+    let audio = &props.tools.audio;
+    let ascii = props.glyph_mode == GlyphMode::Ascii;
+    let rgb = can_rgb_blend(props.palette, panel_bg);
+    let streams_len = audio.streams.len();
+    let dev_count = if props.audio_show_sources {
+        audio.sources.len()
+    } else {
+        audio.sinks.len()
+    };
+
+    let mut rows: Vec<AudioMatrixRow> = Vec::new();
+    let mut selected_row_pos: Option<usize> = None;
+
+    if streams_len > 0 {
+        rows.push(AudioMatrixRow::StreamsHeader);
+        for i in 0..streams_len {
+            if props.audio_idx == 2 + i {
+                selected_row_pos = Some(rows.len());
+            }
+            rows.push(AudioMatrixRow::Stream(i));
+        }
+    }
+    rows.push(AudioMatrixRow::DevicesHeader);
+    for d in 0..dev_count {
+        let idx = 2 + streams_len + d;
+        if props.audio_idx == idx {
+            selected_row_pos = Some(rows.len());
+        }
+        rows.push(AudioMatrixRow::Device(d));
+    }
+
+    let visible = list_area.height as usize;
+    let total_rows = rows.len();
+    let mut scroll = 0usize;
+    if let Some(sel_pos) = selected_row_pos {
+        if sel_pos >= visible {
+            scroll = sel_pos + 1 - visible;
+        }
+    }
+    let has_scroll = total_rows > visible;
+    let row_w = if has_scroll {
+        list_area.width.saturating_sub(1)
+    } else {
+        list_area.width
+    };
+    let toggle_lbl = if props.audio_show_sources {
+        format!("[In:{}]", audio.sources.len())
+    } else {
+        format!("[Out:{}]", audio.sinks.len())
+    };
+    let toggle_w = toggle_lbl.chars().count() as u16;
+    let toggle_on_streams_header = streams_len > 0 && scroll == 0;
+
+    for (vis_idx, row_item) in rows.iter().skip(scroll).take(visible).enumerate() {
+        let y = list_area.y + vis_idx as u16;
+        match row_item {
+            AudioMatrixRow::StreamsHeader => {
+                buf.set_string(
+                    list_area.x + 1,
+                    y,
+                    format!("Streams ({})", streams_len),
+                    props.palette.dim_style(),
+                );
+                if toggle_on_streams_header && row_w >= toggle_w + 13 {
+                    let tx = list_area.x + row_w.saturating_sub(toggle_w + 1);
+                    hitboxes.audio_dev_toggle_rect = Rect::new(tx, y, toggle_w, 1);
+                    buf.set_string(
+                        tx,
+                        y,
+                        &toggle_lbl,
+                        props.palette.badge_style(if props.audio_show_sources {
+                            props.palette.success
+                        } else {
+                            props.palette.primary
+                        }),
                     );
                 }
-                let vol_badge = if stream.muted {
-                    Span::styled(
-                        "MUTE",
-                        Style::default()
-                            .fg(props.palette.danger)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    Span::styled(
-                        format!("{:>3}%", stream.volume),
-                        Style::default().fg(props.palette.accent),
-                    )
+            }
+            AudioMatrixRow::Stream(i) => {
+                let Some(stream) = audio.streams.get(*i) else {
+                    continue;
                 };
-                let max_name = sink_area.width.saturating_sub(14) as usize;
-                let row = Line::from(vec![
+                let idx = 2 + *i;
+                let is_sel = props.audio_idx == idx;
+                let is_drag = props.audio_dragging_stream == Some(*i);
+                let row_rect = Rect::new(list_area.x, y, row_w, 1);
+                if (is_sel && focused) || is_drag {
+                    buf.set_style(row_rect, props.palette.row_highlight_style());
+                }
+
+                let active_stream = !stream.muted && !audio.sink_muted;
+                let eq_sym = if ascii {
+                    if active_stream {
+                        "~"
+                    } else {
+                        "x"
+                    }
+                } else if !active_stream {
+                    "×"
+                } else if props.reduced_motion {
+                    "♫"
+                } else {
+                    const BARS: [&str; 4] = ["▁", "▃", "▆", "▄"];
+                    let ph = ((props.phase_secs * 9.0 + *i as f32 * 1.3) as usize) % 4;
+                    BARS[ph]
+                };
+                let eq_col = if stream.muted {
+                    props.palette.danger
+                } else if active_stream {
+                    props.palette.secondary
+                } else {
+                    props.palette.text_dim
+                };
+
+                let badge_txt = if stream.muted {
+                    "MUTE".to_string()
+                } else {
+                    format!("{:>3}%", stream.volume)
+                };
+                let badge_col = if stream.muted {
+                    props.palette.danger
+                } else if stream.volume > 100 {
+                    props.palette.warning
+                } else {
+                    props.palette.accent
+                };
+
+                let inline_bar_w: u16 = if row_w >= 34 {
+                    8
+                } else if row_w >= 26 {
+                    6
+                } else {
+                    0
+                };
+                let fixed_left = 5u16; // " c eq "
+                let fixed_right = 1 + badge_txt.len() as u16 + 1;
+                let name_w = row_w
+                    .saturating_sub(fixed_left + inline_bar_w + fixed_right + 1)
+                    .max(5) as usize;
+
+                let row_line = Line::from(vec![
                     Span::styled(
                         if is_sel && focused {
                             format!(" {} ", props.icons.cursor)
@@ -378,12 +1049,12 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
                         },
                         props.palette.highlight_style(),
                     ),
-                    Span::styled("♫ ", Style::default().fg(props.palette.secondary)),
+                    Span::styled(format!("{eq_sym} "), Style::default().fg(eq_col)),
                     Span::styled(
                         format!(
                             "{:<w$} ",
-                            truncate_chars(&stream.app_name, max_name),
-                            w = max_name.max(6)
+                            truncate_chars(&stream.app_name, name_w),
+                            w = name_w
                         ),
                         if is_sel {
                             props.palette.text_style().add_modifier(Modifier::BOLD)
@@ -391,32 +1062,119 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
                             props.palette.text_style()
                         },
                     ),
-                    vol_badge,
                 ]);
-                buf.set_line(sink_area.x, y, &row, sink_area.width);
-                y += 1;
-            }
-        }
+                buf.set_line(list_area.x, y, &row_line, row_w);
 
-        if y < sink_area.bottom() {
-            buf.set_string(
-                sink_area.x + 1,
-                y,
-                "Output Devices:",
-                props.palette.dim_style(),
-            );
-            y += 1;
-            for (i, sink) in audio.sinks.iter().enumerate() {
-                if y >= sink_area.bottom() {
-                    break;
-                }
-                let is_sel = props.audio_idx == 2 + streams_len + i;
-                if is_sel && focused {
-                    buf.set_style(
-                        Rect::new(sink_area.x, y, sink_area.width, 1),
-                        props.palette.row_highlight_style(),
+                let bar_rect = if inline_bar_w >= 4 {
+                    let bx = list_area.x + fixed_left + name_w as u16 + 1;
+                    let r = Rect::new(bx, y, inline_bar_w, 1);
+                    let act = if active_stream && !props.reduced_motion {
+                        props.spectrum.vu_level * 0.7 + props.spectrum.beat_pulse * 0.3
+                    } else {
+                        0.0
+                    };
+                    draw_stream_meter_bar(
+                        buf,
+                        r,
+                        &StreamMeterProps {
+                            value: stream.volume as f32,
+                            max_val: 150.0,
+                            muted: stream.muted,
+                            selected: is_sel && focused,
+                            dragging: is_drag,
+                            activity_pulse: act,
+                            bg_color: if is_sel && focused && rgb {
+                                lerp_rgb(panel_bg, props.palette.primary, 0.14)
+                            } else {
+                                panel_bg
+                            },
+                            glyph_mode: props.glyph_mode,
+                            palette: props.palette,
+                        },
+                    );
+                    r
+                } else {
+                    Rect::ZERO
+                };
+
+                let bx = list_area.x + row_w.saturating_sub(badge_txt.len() as u16 + 1);
+                buf.set_string(
+                    bx,
+                    y,
+                    &badge_txt,
+                    Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+                );
+                hitboxes.audio_stream_rects.push((row_rect, bar_rect, *i));
+            }
+            AudioMatrixRow::DevicesHeader => {
+                let hdr = if props.audio_show_sources {
+                    "Input Devices"
+                } else {
+                    "Output Devices"
+                };
+                buf.set_string(list_area.x + 1, y, hdr, props.palette.dim_style());
+                if (!toggle_on_streams_header || hitboxes.audio_dev_toggle_rect.width == 0)
+                    && row_w >= toggle_w + 15
+                {
+                    let tx = list_area.x + row_w.saturating_sub(toggle_w + 1);
+                    hitboxes.audio_dev_toggle_rect = Rect::new(tx, y, toggle_w, 1);
+                    buf.set_string(
+                        tx,
+                        y,
+                        &toggle_lbl,
+                        props.palette.badge_style(if props.audio_show_sources {
+                            props.palette.success
+                        } else {
+                            props.palette.primary
+                        }),
                     );
                 }
+            }
+            AudioMatrixRow::Device(d) => {
+                let (name, is_default) = if props.audio_show_sources {
+                    match audio.sources.get(*d) {
+                        Some(s) => (s.name.as_str(), s.is_default),
+                        None => continue,
+                    }
+                } else {
+                    match audio.sinks.get(*d) {
+                        Some(s) => (s.name.as_str(), s.is_default),
+                        None => continue,
+                    }
+                };
+                let item_idx = 2 + streams_len + *d;
+                let is_sel = props.audio_idx == item_idx;
+                let row_rect = Rect::new(list_area.x, y, row_w, 1);
+                if is_sel && focused {
+                    buf.set_style(row_rect, props.palette.row_highlight_style());
+                }
+                let hw_glyph = infer_audio_device_glyph(name, props.audio_show_sources, ascii);
+                let dot_sym = if ascii {
+                    if is_default {
+                        "*"
+                    } else {
+                        "-"
+                    }
+                } else if is_default {
+                    "◉"
+                } else {
+                    "○"
+                };
+                let dot_col = if is_default {
+                    if !props.reduced_motion {
+                        pulse_color(
+                            props.palette.success,
+                            props.palette.accent,
+                            props.phase_secs,
+                            1.5,
+                        )
+                    } else {
+                        props.palette.success
+                    }
+                } else {
+                    props.palette.text_dim
+                };
+                let max_name = row_w.saturating_sub(10) as usize;
                 let line = Line::from(vec![
                     Span::styled(
                         if is_sel && focused {
@@ -426,195 +1184,38 @@ fn render_audio_panel(area: Rect, buf: &mut Buffer, props: &MediaNetViewProps<'_
                         },
                         props.palette.highlight_style(),
                     ),
+                    Span::styled(format!("{dot_sym} "), Style::default().fg(dot_col)),
                     Span::styled(
-                        format!(
-                            "{} ",
-                            if sink.is_default {
-                                props.icons.active_dot
-                            } else {
-                                props.icons.inactive_dot
-                            }
-                        ),
-                        Style::default().fg(if sink.is_default {
-                            props.palette.success
+                        format!("{hw_glyph} "),
+                        Style::default().fg(if is_default {
+                            props.palette.primary
                         } else {
                             props.palette.text_dim
                         }),
                     ),
                     Span::styled(
-                        truncate_chars(&sink.name, sink_area.width.saturating_sub(7) as usize),
-                        if sink.is_default || is_sel {
+                        truncate_chars(name, max_name),
+                        if is_default || is_sel {
                             props.palette.text_style().add_modifier(Modifier::BOLD)
                         } else {
                             props.palette.dim_style()
                         },
                     ),
                 ]);
-                buf.set_line(sink_area.x, y, &line, sink_area.width);
-                y += 1;
-            }
-        }
-    }
-}
-
-fn fmt_mm_ss(secs: u64) -> String {
-    let mins = secs / 60;
-    let rem = secs % 60;
-    format!("{:02}:{:02}", mins, rem)
-}
-
-fn render_mpris_strip(area: Rect, buf: &mut Buffer, mpris: &MprisState, palette: &ThemePalette) {
-    if area.height < 2 || area.width < 16 {
-        return;
-    }
-    let playing = mpris.status == "Playing";
-    let icon = if playing { "▶" } else { "⏸" };
-    let icon_col = if playing {
-        palette.success
-    } else {
-        palette.accent
-    };
-    let track_label = if mpris.artist.is_empty() {
-        mpris.title.clone()
-    } else {
-        format!("{} — {}", mpris.title, mpris.artist)
-    };
-    let max_title = area.width.saturating_sub(14) as usize;
-    let player_tag = truncate_chars(&mpris.player_name, 10);
-    let line0 = Line::from(vec![
-        Span::styled(
-            format!(" {} ", icon),
-            Style::default().fg(icon_col).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            truncate_chars(&track_label, max_title),
-            palette.text_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" ({})", player_tag), palette.dim_style()),
-    ]);
-    buf.set_line(area.x, area.y, &line0, area.width);
-
-    if area.height >= 2 {
-        let pos = mpris.position_secs;
-        let len = mpris.length_secs.max(1);
-        let ratio = (pos as f32 / len as f32).clamp(0.0, 1.0);
-        let time_str = format!(" {} / {} ", fmt_mm_ss(pos), fmt_mm_ss(mpris.length_secs));
-        let bar_x = area.x + 1;
-        let bar_w = area
-            .width
-            .saturating_sub(time_str.chars().count() as u16 + 3);
-        if bar_w >= 6 {
-            draw_smooth_bar(
-                buf,
-                Rect::new(bar_x, area.y + 1, bar_w, 1),
-                ratio,
-                palette.secondary,
-                palette.primary,
-                palette.text_dim,
-                palette.surface,
-                None,
-            );
-            buf.set_string(
-                bar_x + bar_w + 1,
-                area.y + 1,
-                &time_str,
-                palette.dim_style(),
-            );
-        } else {
-            buf.set_string(area.x + 1, area.y + 1, &time_str, palette.dim_style());
-        }
-    }
-    if area.height >= 3 {
-        draw_divider(buf, area, area.y + 2, palette);
-    }
-}
-
-fn render_fft_spectrum(
-    area: Rect,
-    buf: &mut Buffer,
-    spectrum: &SpectrumState,
-    muted: bool,
-    palette: &ThemePalette,
-) {
-    if area.width < 8 || area.height < 2 {
-        return;
-    }
-    const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-    let cols = ((area.width.saturating_sub(2)) / 2).clamp(4, SPECTRUM_BANDS as u16) as usize;
-    let rows = area.height as usize;
-
-    for i in 0..cols {
-        let band_idx = (i * SPECTRUM_BANDS) / cols.max(1);
-        let u = i as f32 / cols.max(1) as f32;
-        let level = if muted {
-            0.0
-        } else {
-            spectrum.bands[band_idx].clamp(0.0, 1.0)
-        };
-        let peak = if muted {
-            0.0
-        } else {
-            spectrum.peaks[band_idx].clamp(level, 1.0)
-        };
-
-        let col_color = if muted {
-            palette.text_dim
-        } else {
-            lerp_rgb(palette.primary, palette.secondary, u)
-        };
-
-        let total_units = (level * rows as f32 * 8.0).round() as usize;
-        let peak_row_from_bottom =
-            ((peak * rows as f32).floor() as usize).min(rows.saturating_sub(1));
-        let x = area.x + 1 + (i as u16) * 2;
-        for r in 0..rows {
-            let row_from_bottom = rows - 1 - r;
-            let row_base = row_from_bottom * 8;
-            let y = area.y + r as u16;
-            let (sym, style) = if total_units >= row_base + 8 {
-                ("█", Style::default().fg(col_color))
-            } else if total_units > row_base {
-                (
-                    BARS[(total_units - row_base).saturating_sub(1).min(7)],
-                    Style::default().fg(col_color),
-                )
-            } else if !muted && peak > 0.08 && row_from_bottom == peak_row_from_bottom {
-                ("▔", Style::default().fg(palette.accent))
-            } else {
-                (" ", Style::default().fg(col_color))
-            };
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.set_symbol(sym).set_style(style);
-            }
-            if r + 1 == rows && x + 1 < area.right() {
-                if let Some(gap_cell) = buf.cell_mut((x + 1, y)) {
-                    gap_cell.set_symbol("─").set_style(palette.divider_style());
-                }
+                buf.set_line(list_area.x, y, &line, row_w);
+                hitboxes.audio_device_rects.push((row_rect, item_idx));
             }
         }
     }
 
-    let tag = if muted {
-        "MUTED"
-    } else {
-        spectrum.source_label
-    };
-    let tag_w = tag.chars().count() as u16 + 2;
-    if area.width >= tag_w + 10 {
-        let tx = area.right().saturating_sub(tag_w);
-        let tag_col = if muted {
-            palette.danger
-        } else if spectrum.active_signal {
-            palette.accent
-        } else {
-            palette.text_dim
-        };
-        buf.set_string(
-            tx,
-            area.y,
-            format!(" {} ", tag),
-            Style::default().fg(tag_col),
+    if has_scroll {
+        let sb_rect = Rect::new(
+            list_area.right().saturating_sub(1),
+            list_area.y,
+            1,
+            list_area.height,
         );
+        draw_scrollbar(buf, sb_rect, total_rows, visible, scroll, props.palette);
     }
 }
 

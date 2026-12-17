@@ -1,4 +1,5 @@
 pub mod animation;
+pub mod audio_viz;
 pub mod chassis;
 pub mod effects;
 pub mod font_modal;
@@ -15,6 +16,7 @@ pub mod views_toolbox;
 pub mod widgets;
 pub mod wifi_graph;
 
+pub use audio_viz::AudioVizMode;
 pub use chassis::{ChassisBlueprint, ChassisNode};
 pub use effects::{AmbientEngine, AmbientMode, EffectManager};
 pub use font_modal::{FontFilterTab, FontModalState, FontStudioPopup};

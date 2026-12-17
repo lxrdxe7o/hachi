@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 
 use crate::audio_fft::MprisState;
 use crate::cli_tools::{
-    AudioSink, AudioState, AudioStream, BluetoothState, BtDevice, DgpuProcess, DgpuTelemetry,
-    GpuState, RfkillDevice, ServiceStatus, ToolAvailability, ToolsState, TunedState,
+    AudioSink, AudioSource, AudioState, AudioStream, BluetoothState, BtDevice, DgpuProcess,
+    DgpuTelemetry, GpuState, RfkillDevice, ServiceStatus, ToolAvailability, ToolsState, TunedState,
     UpowerBatteryInfo, WifiApSample, WifiNetwork, WifiState,
 };
 use crate::daemon::{
@@ -61,11 +61,17 @@ impl DemoSim {
             bus_name: "org.mpris.MediaPlayer2.spotify".into(),
             title: "Nightcall".into(),
             artist: "Kavinsky · Ronin FM".into(),
+            album: "OutRun".into(),
             status: "Playing".into(),
             position_secs: 74,
             length_secs: 258,
+            player_count: 2,
             active: true,
         }
+    }
+
+    pub fn demo_players() -> [&'static str; 2] {
+        ["spotify", "chromium"]
     }
 
     pub fn demo_tracks() -> [(&'static str, &'static str, u64); 3] {
@@ -361,6 +367,7 @@ impl DemoSim {
                 sink_name: "ROG Zephyrus Analog Stereo".into(),
                 source_volume: 75,
                 source_muted: false,
+                source_name: "Built-in Dual-Array Mic".into(),
                 sinks: vec![
                     AudioSink {
                         id: 54,
@@ -375,6 +382,18 @@ impl DemoSim {
                     AudioSink {
                         id: 68,
                         name: "HDMI / DisplayPort 2 Audio".into(),
+                        is_default: false,
+                    },
+                ],
+                sources: vec![
+                    AudioSource {
+                        id: 55,
+                        name: "Built-in Dual-Array Mic".into(),
+                        is_default: true,
+                    },
+                    AudioSource {
+                        id: 71,
+                        name: "Shure MV7 USB Podcast Mic".into(),
                         is_default: false,
                     },
                 ],

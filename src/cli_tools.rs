@@ -148,6 +148,13 @@ pub struct AudioSink {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSource {
+    pub id: u32,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStream {
     pub id: u32,
     pub app_name: String,
@@ -162,7 +169,9 @@ pub struct AudioState {
     pub sink_name: String,
     pub source_volume: u8,
     pub source_muted: bool,
+    pub source_name: String,
     pub sinks: Vec<AudioSink>,
+    pub sources: Vec<AudioSource>,
     pub streams: Vec<AudioStream>,
 }
 
@@ -342,11 +351,15 @@ pub enum ToolIntent {
     RefreshTuned,
     RefreshServices,
     AudioSinkVolumeDelta(i8),
+    AudioSinkSetVolume(u8),
     AudioSinkToggleMute,
     AudioSourceVolumeDelta(i8),
+    AudioSourceSetVolume(u8),
     AudioSourceToggleMute,
     AudioSetDefaultSink(u32),
+    AudioSetDefaultSource(u32),
     AudioStreamVolumeDelta { id: u32, delta: i8 },
+    AudioStreamSetVolume { id: u32, volume: u8 },
     AudioStreamToggleMute(u32),
     WifiToggleRadio(bool),
     WifiRescan,
@@ -392,41 +405,41 @@ pub(crate) fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     Some((pct, muted))
 }
 
-/// Parse PipeWire sinks from `wpctl status` output.
-pub(crate) fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
-    let mut sinks = Vec::new();
+fn parse_wpctl_section(output: &str, section_header: &str) -> Vec<(u32, String, bool)> {
+    let mut items = Vec::new();
     let mut in_audio = false;
-    let mut in_sinks = false;
+    let mut in_section = false;
 
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed == "Audio" {
             in_audio = true;
-            in_sinks = false;
+            in_section = false;
             continue;
         }
         if trimmed == "Video" || trimmed == "Settings" {
             in_audio = false;
-            in_sinks = false;
+            in_section = false;
             continue;
         }
         if !in_audio {
             continue;
         }
 
-        if trimmed.contains("Sinks:") {
-            in_sinks = true;
+        if trimmed.contains(section_header) {
+            in_section = true;
             continue;
         }
-        if in_sinks
-            && (trimmed.contains("Sources:")
+        if in_section
+            && (trimmed.contains("Sinks:")
+                || trimmed.contains("Sources:")
                 || trimmed.contains("Filters:")
                 || trimmed.contains("Streams:")
                 || trimmed.contains("Devices:"))
         {
             break;
         }
-        if !in_sinks {
+        if !in_section {
             continue;
         }
 
@@ -450,15 +463,35 @@ pub(crate) fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
             .trim()
             .to_string();
         if !name.is_empty() {
-            sinks.push(AudioSink {
-                id,
-                name,
-                is_default,
-            });
+            items.push((id, name, is_default));
         }
     }
 
-    sinks
+    items
+}
+
+/// Parse PipeWire sinks from `wpctl status` output.
+pub(crate) fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
+    parse_wpctl_section(output, "Sinks:")
+        .into_iter()
+        .map(|(id, name, is_default)| AudioSink {
+            id,
+            name,
+            is_default,
+        })
+        .collect()
+}
+
+/// Parse PipeWire sources (microphones/inputs) from `wpctl status` output.
+pub(crate) fn parse_wpctl_sources(output: &str) -> Vec<AudioSource> {
+    parse_wpctl_section(output, "Sources:")
+        .into_iter()
+        .map(|(id, name, is_default)| AudioSource {
+            id,
+            name,
+            is_default,
+        })
+        .collect()
 }
 
 /// Parse `pactl list sink-inputs` output into per-application audio streams.
@@ -1227,12 +1260,18 @@ impl CliToolsActor {
                             let _ = self.update_tx.send(ToolUpdate::ServicesUpdated(services));
                         }
                         ToolIntent::AudioSinkVolumeDelta(delta) => self.adjust_audio_volume("@DEFAULT_AUDIO_SINK@", delta, "1.5").await,
+                        ToolIntent::AudioSinkSetVolume(vol) => self.set_audio_volume("@DEFAULT_AUDIO_SINK@", vol, 150, "1.5").await,
                         ToolIntent::AudioSinkToggleMute => self.toggle_audio_mute("@DEFAULT_AUDIO_SINK@", "Speaker").await,
                         ToolIntent::AudioSourceVolumeDelta(delta) => self.adjust_audio_volume("@DEFAULT_AUDIO_SOURCE@", delta, "1.0").await,
+                        ToolIntent::AudioSourceSetVolume(vol) => self.set_audio_volume("@DEFAULT_AUDIO_SOURCE@", vol, 100, "1.0").await,
                         ToolIntent::AudioSourceToggleMute => self.toggle_audio_mute("@DEFAULT_AUDIO_SOURCE@", "Mic").await,
-                        ToolIntent::AudioSetDefaultSink(id) => self.set_default_sink(id).await,
+                        ToolIntent::AudioSetDefaultSink(id) => self.set_default_audio_device(id, false).await,
+                        ToolIntent::AudioSetDefaultSource(id) => self.set_default_audio_device(id, true).await,
                         ToolIntent::AudioStreamVolumeDelta { id, delta } => {
                             self.adjust_stream_volume(id, delta).await
+                        }
+                        ToolIntent::AudioStreamSetVolume { id, volume } => {
+                            self.set_stream_volume(id, volume).await
                         }
                         ToolIntent::AudioStreamToggleMute(id) => self.toggle_stream_mute(id).await,
                         ToolIntent::WifiToggleRadio(enable) => self.toggle_wifi_radio(enable).await,
@@ -1447,10 +1486,9 @@ impl CliToolsActor {
             .ok()
             .and_then(|s| parse_wpctl_volume(&s))
             .unwrap_or((0, true));
-        let sinks = status_res
-            .ok()
-            .map(|s| parse_wpctl_sinks(&s))
-            .unwrap_or_default();
+        let status_str = status_res.ok().unwrap_or_default();
+        let sinks = parse_wpctl_sinks(&status_str);
+        let sources = parse_wpctl_sources(&status_str);
         let streams = streams_res
             .ok()
             .map(|s| parse_pactl_sink_inputs(&s))
@@ -1461,6 +1499,11 @@ impl CliToolsActor {
             .find(|s| s.is_default)
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Default Sink".into());
+        let source_name = sources
+            .iter()
+            .find(|s| s.is_default)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Default Mic".into());
 
         AudioState {
             sink_volume,
@@ -1468,7 +1511,9 @@ impl CliToolsActor {
             sink_name,
             source_volume,
             source_muted,
+            source_name,
             sinks,
+            sources,
             streams,
         }
     }
@@ -1643,6 +1688,21 @@ impl CliToolsActor {
         }
     }
 
+    async fn set_audio_volume(&self, target: &str, volume: u8, max_pct: u8, max_limit: &str) {
+        if !self.avail.wpctl {
+            self.toast("wpctl not found", true);
+            return;
+        }
+        let arg = format!("{}%", volume.min(max_pct));
+        match run_tool("wpctl", &["set-volume", "-l", max_limit, target, &arg], 2).await {
+            Ok(_) => {
+                let audio = self.fetch_audio().await;
+                let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
+            }
+            Err(e) => self.toast(format!("Audio error: {}", e), true),
+        }
+    }
+
     async fn toggle_audio_mute(&self, target: &str, label: &str) {
         if !self.avail.wpctl {
             self.toast("wpctl not found", true);
@@ -1666,7 +1726,7 @@ impl CliToolsActor {
         }
     }
 
-    async fn set_default_sink(&self, id: u32) {
+    async fn set_default_audio_device(&self, id: u32, is_source: bool) {
         if !self.avail.wpctl {
             return;
         }
@@ -1674,11 +1734,22 @@ impl CliToolsActor {
         match run_tool("wpctl", &["set-default", &id_str], 2).await {
             Ok(_) => {
                 let audio = self.fetch_audio().await;
-                let sink_name = audio.sink_name.clone();
+                let dev_name = if is_source {
+                    audio.source_name.clone()
+                } else {
+                    audio.sink_name.clone()
+                };
                 let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
-                self.toast(format!("Default audio output: {}", sink_name), false);
+                self.toast(
+                    format!(
+                        "Default audio {}: {}",
+                        if is_source { "input" } else { "output" },
+                        dev_name
+                    ),
+                    false,
+                );
             }
-            Err(e) => self.toast(format!("Switch sink failed: {}", e), true),
+            Err(e) => self.toast(format!("Switch audio device failed: {}", e), true),
         }
     }
 
@@ -1692,6 +1763,20 @@ impl CliToolsActor {
         } else {
             format!("{}%", delta)
         };
+        if let Err(e) = run_tool("pactl", &["set-sink-input-volume", &id_str, &arg], 2).await {
+            self.toast(format!("Stream volume failed: {}", e), true);
+            return;
+        }
+        let audio = self.fetch_audio().await;
+        let _ = self.update_tx.send(ToolUpdate::AudioUpdated(audio));
+    }
+
+    async fn set_stream_volume(&self, id: u32, volume: u8) {
+        if !self.avail.pactl {
+            return;
+        }
+        let id_str = id.to_string();
+        let arg = format!("{}%", volume.min(150));
         if let Err(e) = run_tool("pactl", &["set-sink-input-volume", &id_str, &arg], 2).await {
             self.toast(format!("Stream volume failed: {}", e), true);
             return;

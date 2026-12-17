@@ -7,7 +7,9 @@ use ratatui::{
     widgets::Widget,
 };
 
-use crate::audio_fft::{AudioFftHandle, MprisCommand, MprisState, SpectrumState, SPECTRUM_BANDS};
+use crate::audio_fft::{
+    AudioFftHandle, MprisCommand, MprisState, SpectrumState, SPECTRUM_BANDS, WAVEFORM_SAMPLES,
+};
 use crate::cli::LaunchOverrides;
 use crate::cli_tools::{CliToolsHandle, ToolIntent, ToolUpdate, ToolsState};
 use crate::config::{load_config, save_config, HachiConfig};
@@ -31,6 +33,7 @@ use crate::processes::{
 use crate::telemetry::{TelemetryHandle, TelemetryHistory, TelemetrySnapshot};
 use crate::toolbox::{ToolboxHandle, ToolboxIntent, ToolboxState, ToolboxUpdate};
 use crate::ui::animation::SpringValue;
+use crate::ui::audio_viz::{map_pos_to_audio_volume, map_pos_to_mpris_secs};
 use crate::ui::font_modal::filter_font_entries;
 use crate::ui::theme::{load_custom_themes, CustomTheme, ThemePalette, ThemePreset};
 use crate::ui::views_hardware::{render_hardware_view, HardwareViewProps};
@@ -49,9 +52,9 @@ use crate::ui::widgets::{
 };
 use crate::ui::wifi_graph::filtered_wifi_indices;
 use crate::ui::{
-    AmbientEngine, AmbientMode, ChassisBlueprint, ChassisNode, EffectManager, FontFilterTab,
-    FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet, MemNetGraphMode,
-    UiDensity, WifiFilterMode, WifiRfBandView, WifiScopeMode, WifiSortMode,
+    AmbientEngine, AmbientMode, AudioVizMode, ChassisBlueprint, ChassisNode, EffectManager,
+    FontFilterTab, FontModalState, FontStudioPopup, GlyphMode, HeaderLogoStyle, IconSet,
+    MemNetGraphMode, UiDensity, WifiFilterMode, WifiRfBandView, WifiScopeMode, WifiSortMode,
 };
 
 /// Legacy focus enum kept for compatibility
@@ -79,6 +82,12 @@ pub enum DragTarget {
         index: usize,
     },
     BatteryGuard,
+    AudioSinkFader,
+    AudioSourceFader,
+    AudioStreamFader {
+        index: usize,
+    },
+    MprisSeekBar,
 }
 
 /// Command palette state
@@ -343,9 +352,14 @@ pub struct App {
     pub spectrum: SpectrumState,
     pub mpris: MprisState,
     latest_fft_bands: [f32; SPECTRUM_BANDS],
+    latest_fft_waveform: [f32; WAVEFORM_SAMPLES],
+    latest_fft_rms: f32,
+    latest_fft_peak: f32,
     latest_fft_live: bool,
     demo_track_idx: usize,
+    demo_player_idx: usize,
     demo_mpris_accum: f32,
+    mpris_seek_origin_secs: u64,
 
     pub active_tab: ActiveTab,
     pub panel_focus: [usize; TAB_COUNT],
@@ -360,6 +374,9 @@ pub struct App {
     pub tuned_idx: usize,
     pub sensor_scroll: usize,
     pub audio_idx: usize,
+    pub audio_viz_mode: AudioVizMode,
+    pub audio_viz_alt: bool,
+    pub audio_show_sources: bool,
     pub wifi_idx: usize,
     pub bt_idx: usize,
     pub action_idx: usize,
@@ -564,9 +581,14 @@ impl App {
             spectrum: SpectrumState::default(),
             mpris: MprisState::default(),
             latest_fft_bands: [0.0; SPECTRUM_BANDS],
+            latest_fft_waveform: [0.0; WAVEFORM_SAMPLES],
+            latest_fft_rms: 0.0,
+            latest_fft_peak: 0.0,
             latest_fft_live: false,
             demo_track_idx: 0,
+            demo_player_idx: 0,
             demo_mpris_accum: 0.0,
+            mpris_seek_origin_secs: 0,
             active_tab: ActiveTab::Overview,
             panel_focus: [0; TAB_COUNT],
             selected_profile: 1,
@@ -578,6 +600,9 @@ impl App {
             tuned_idx: 0,
             sensor_scroll: 0,
             audio_idx: 0,
+            audio_viz_mode: AudioVizMode::HarmonicSpectrum,
+            audio_viz_alt: false,
+            audio_show_sources: false,
             wifi_idx: 0,
             bt_idx: 0,
             action_idx: 0,
@@ -1077,6 +1102,9 @@ impl App {
         while let Some(snap) = self.audio_fft.try_recv() {
             changed = true;
             self.latest_fft_bands = snap.bands;
+            self.latest_fft_waveform = snap.waveform;
+            self.latest_fft_rms = snap.rms;
+            self.latest_fft_peak = snap.peak;
             self.latest_fft_live = snap.capture_live;
             if self.demo.is_none() {
                 self.mpris = snap.mpris;
@@ -1254,6 +1282,14 @@ impl App {
                 dt,
                 self.reduced_motion,
                 self.latest_fft_live,
+            );
+            self.spectrum.update_pcm_telemetry(
+                &self.latest_fft_waveform,
+                self.latest_fft_rms,
+                self.latest_fft_peak,
+                dt,
+                self.reduced_motion,
+                self.tools.audio.sink_muted,
             );
         }
         self.proc_tab
@@ -2342,8 +2378,8 @@ impl App {
         let panel = self.current_panel();
         match panel {
             0 => {
-                let streams_len = self.tools.audio.streams.len();
-                let max_idx = 1 + streams_len + self.tools.audio.sinks.len();
+                self.clamp_audio_idx();
+                let max_idx = self.audio_max_idx();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.audio_idx = self.audio_idx.saturating_sub(1);
@@ -2351,8 +2387,14 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         self.audio_idx = (self.audio_idx + 1).min(max_idx);
                     }
+                    KeyCode::Char('v') => self.cycle_audio_viz_mode(),
+                    KeyCode::Char('b') => self.toggle_audio_viz_alt(),
+                    KeyCode::Char('i') => self.toggle_audio_device_view(),
                     KeyCode::Char('p') => {
                         self.trigger_mpris(MprisCommand::PlayPause);
+                    }
+                    KeyCode::Char('P') => {
+                        self.trigger_mpris(MprisCommand::CyclePlayer);
                     }
                     KeyCode::Char('<') | KeyCode::Char(',') => {
                         self.trigger_mpris(MprisCommand::Previous);
@@ -2360,97 +2402,35 @@ impl App {
                     KeyCode::Char('>') | KeyCode::Char('.') => {
                         self.trigger_mpris(MprisCommand::Next);
                     }
+                    KeyCode::Char('{') => {
+                        self.trigger_mpris(MprisCommand::SeekBySecs(-10));
+                    }
+                    KeyCode::Char('}') => {
+                        self.trigger_mpris(MprisCommand::SeekBySecs(10));
+                    }
                     KeyCode::Left | KeyCode::Char('h') => {
-                        if self.demo.is_some() {
-                            if self.audio_idx == 0 {
-                                self.tools.audio.sink_volume =
-                                    self.tools.audio.sink_volume.saturating_sub(5);
-                                self.sync_springs();
-                            } else if self.audio_idx == 1 {
-                                self.tools.audio.source_volume =
-                                    self.tools.audio.source_volume.saturating_sub(5);
-                                self.sync_springs();
-                            } else if let Some(s) =
-                                self.tools.audio.streams.get_mut(self.audio_idx - 2)
-                            {
-                                s.volume = s.volume.saturating_sub(5);
-                            }
-                        } else if self.audio_idx == 0 {
-                            self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
-                        } else if self.audio_idx == 1 {
-                            self.cli_tools.send(ToolIntent::AudioSourceVolumeDelta(-5));
-                        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
-                            self.cli_tools.send(ToolIntent::AudioStreamVolumeDelta {
-                                id: s.id,
-                                delta: -5,
-                            });
-                        }
+                        self.adjust_selected_audio_delta(-5);
                     }
                     KeyCode::Right | KeyCode::Char('l') => {
-                        if self.demo.is_some() {
-                            if self.audio_idx == 0 {
-                                self.tools.audio.sink_volume =
-                                    (self.tools.audio.sink_volume + 5).min(150);
-                                self.sync_springs();
-                            } else if self.audio_idx == 1 {
-                                self.tools.audio.source_volume =
-                                    (self.tools.audio.source_volume + 5).min(150);
-                                self.sync_springs();
-                            } else if let Some(s) =
-                                self.tools.audio.streams.get_mut(self.audio_idx - 2)
-                            {
-                                s.volume = (s.volume + 5).min(150);
-                            }
-                        } else if self.audio_idx == 0 {
-                            self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
-                        } else if self.audio_idx == 1 {
-                            self.cli_tools.send(ToolIntent::AudioSourceVolumeDelta(5));
-                        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
-                            self.cli_tools
-                                .send(ToolIntent::AudioStreamVolumeDelta { id: s.id, delta: 5 });
-                        }
+                        self.adjust_selected_audio_delta(5);
+                    }
+                    KeyCode::Char('-') => {
+                        self.adjust_selected_audio_delta(-1);
+                    }
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        self.adjust_selected_audio_delta(1);
+                    }
+                    KeyCode::Char('0') => {
+                        self.set_selected_audio_exact(100);
+                    }
+                    KeyCode::Char('M') => {
+                        self.toggle_sink_mute();
+                    }
+                    KeyCode::Char('u') => {
+                        self.toggle_source_mute();
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        if self.demo.is_some() {
-                            if self.audio_idx == 0 {
-                                self.tools.audio.sink_muted = !self.tools.audio.sink_muted;
-                            } else if self.audio_idx == 1 {
-                                self.tools.audio.source_muted = !self.tools.audio.source_muted;
-                            } else if self.audio_idx < 2 + streams_len {
-                                if let Some(s) =
-                                    self.tools.audio.streams.get_mut(self.audio_idx - 2)
-                                {
-                                    s.muted = !s.muted;
-                                }
-                            } else {
-                                let target_idx = self.audio_idx - 2 - streams_len;
-                                if target_idx < self.tools.audio.sinks.len() {
-                                    for (i, s) in self.tools.audio.sinks.iter_mut().enumerate() {
-                                        s.is_default = i == target_idx;
-                                        if s.is_default {
-                                            self.tools.audio.sink_name = s.name.clone();
-                                        }
-                                    }
-                                    self.set_toast(
-                                        format!("Demo Sink -> {}", self.tools.audio.sink_name),
-                                        false,
-                                    );
-                                }
-                            }
-                        } else if self.audio_idx == 0 {
-                            self.cli_tools.send(ToolIntent::AudioSinkToggleMute);
-                        } else if self.audio_idx == 1 {
-                            self.cli_tools.send(ToolIntent::AudioSourceToggleMute);
-                        } else if self.audio_idx < 2 + streams_len {
-                            if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
-                                self.cli_tools.send(ToolIntent::AudioStreamToggleMute(s.id));
-                            }
-                        } else if let Some(sink) =
-                            self.tools.audio.sinks.get(self.audio_idx - 2 - streams_len)
-                        {
-                            self.cli_tools
-                                .send(ToolIntent::AudioSetDefaultSink(sink.id));
-                        }
+                        self.toggle_selected_audio_or_activate();
                     }
                     _ => {}
                 }
@@ -3682,6 +3662,104 @@ impl App {
                     return;
                 }
                 if self.active_tab == ActiveTab::MediaNet {
+                    if self.hitboxes.audio_mode_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.cycle_audio_viz_mode();
+                        return;
+                    }
+                    if self.hitboxes.audio_sub_chip_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.toggle_audio_viz_alt();
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_prev_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::Previous);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_play_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::PlayPause);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_next_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::Next);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_player_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.trigger_mpris(MprisCommand::CyclePlayer);
+                        return;
+                    }
+                    if self.hitboxes.audio_mpris_bar_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.mpris_seek_origin_secs = self.mpris.position_secs;
+                        self.drag_target = DragTarget::MprisSeekBar;
+                        self.apply_active_drag(pos);
+                        return;
+                    }
+                    if self.hitboxes.audio_sink_mute_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 0;
+                        self.toggle_sink_mute();
+                        return;
+                    }
+                    if self.hitboxes.audio_sink_bar_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 0;
+                        self.drag_target = DragTarget::AudioSinkFader;
+                        self.apply_active_drag(pos);
+                        return;
+                    }
+                    if self.hitboxes.audio_source_mute_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 1;
+                        self.toggle_source_mute();
+                        return;
+                    }
+                    if self.hitboxes.audio_source_bar_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 1;
+                        self.drag_target = DragTarget::AudioSourceFader;
+                        self.apply_active_drag(pos);
+                        return;
+                    }
+                    if self.hitboxes.audio_dev_toggle_rect.contains(pos) {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.toggle_audio_device_view();
+                        return;
+                    }
+                    if let Some(&(_, bar_rect, s_idx)) = self
+                        .hitboxes
+                        .audio_stream_rects
+                        .iter()
+                        .find(|(row_rect, _, _)| row_rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        self.audio_idx = 2 + s_idx;
+                        if bar_rect.width >= 4 && bar_rect.contains(pos) {
+                            self.drag_target = DragTarget::AudioStreamFader { index: s_idx };
+                            self.apply_active_drag(pos);
+                        } else {
+                            self.toggle_stream_mute(s_idx);
+                        }
+                        return;
+                    }
+                    if let Some(&(_, item_idx)) = self
+                        .hitboxes
+                        .audio_device_rects
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                        if self.audio_idx == item_idx {
+                            self.toggle_selected_audio_or_activate();
+                        } else {
+                            self.audio_idx = item_idx;
+                        }
+                        return;
+                    }
                     if self.hitboxes.wifi_mode_chip_rect.contains(pos) {
                         self.panel_focus[ActiveTab::MediaNet.index()] = 1;
                         self.wifi_scope_mode = self.wifi_scope_mode.next();
@@ -3896,7 +3974,11 @@ impl App {
                     }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
-                    self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(5));
+                    if self.audio_idx <= 1 + self.tools.audio.streams.len() {
+                        self.adjust_selected_audio_delta(5);
+                    } else {
+                        self.audio_idx = self.audio_idx.saturating_sub(1);
+                    }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 1 => {
                     self.wifi_idx = self.wifi_idx.saturating_sub(1);
@@ -3935,7 +4017,12 @@ impl App {
                     }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 0 => {
-                    self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(-5));
+                    if self.audio_idx <= 1 + self.tools.audio.streams.len() {
+                        self.adjust_selected_audio_delta(-5);
+                    } else {
+                        let max_idx = self.audio_max_idx();
+                        self.audio_idx = (self.audio_idx + 1).min(max_idx);
+                    }
                 }
                 ActiveTab::MediaNet if self.current_panel() == 1 => {
                     let max_idx =
@@ -4434,6 +4521,26 @@ impl App {
                 self.panel_focus[ActiveTab::System.index()] = 1;
                 self.cycle_net_iface();
             }
+            "audio_viz_mode_cycle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.cycle_audio_viz_mode();
+            }
+            "audio_viz_style_toggle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.toggle_audio_viz_alt();
+            }
+            "audio_devices_toggle" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.toggle_audio_device_view();
+            }
+            "audio_unity_gain" => {
+                self.switch_tab(ActiveTab::MediaNet);
+                self.panel_focus[ActiveTab::MediaNet.index()] = 0;
+                self.set_selected_audio_exact(100);
+            }
             _ => {}
         }
     }
@@ -4455,6 +4562,20 @@ impl App {
         self.hitboxes.sys_mem_mode_chip_rect = Rect::ZERO;
         self.hitboxes.sys_mem_scale_chip_rect = Rect::ZERO;
         self.hitboxes.sys_net_iface_chip_rect = Rect::ZERO;
+        self.hitboxes.audio_mode_chip_rect = Rect::ZERO;
+        self.hitboxes.audio_sub_chip_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_prev_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_play_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_next_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_player_rect = Rect::ZERO;
+        self.hitboxes.audio_mpris_bar_rect = Rect::ZERO;
+        self.hitboxes.audio_sink_mute_rect = Rect::ZERO;
+        self.hitboxes.audio_sink_bar_rect = Rect::ZERO;
+        self.hitboxes.audio_source_mute_rect = Rect::ZERO;
+        self.hitboxes.audio_source_bar_rect = Rect::ZERO;
+        self.hitboxes.audio_dev_toggle_rect = Rect::ZERO;
+        self.hitboxes.audio_stream_rects.clear();
+        self.hitboxes.audio_device_rects.clear();
         self.hitboxes.wifi_mode_chip_rect = Rect::ZERO;
         self.hitboxes.wifi_sub_chip_rect = Rect::ZERO;
         self.hitboxes.wifi_filter_chip_rect = Rect::ZERO;
@@ -4633,6 +4754,16 @@ impl App {
                         zoomed_panel: self.zoomed_panel,
                         sink_vol_anim: self.springs.audio_sink_vol.value(),
                         source_vol_anim: self.springs.audio_source_vol.value(),
+                        audio_viz_mode: self.audio_viz_mode,
+                        audio_viz_alt: self.audio_viz_alt,
+                        audio_show_sources: self.audio_show_sources,
+                        audio_dragging_sink: self.drag_target == DragTarget::AudioSinkFader,
+                        audio_dragging_source: self.drag_target == DragTarget::AudioSourceFader,
+                        audio_dragging_stream: match self.drag_target {
+                            DragTarget::AudioStreamFader { index } => Some(index),
+                            _ => None,
+                        },
+                        mpris_dragging_seek: self.drag_target == DragTarget::MprisSeekBar,
                         net_rx_anim: self.springs.net_rx_kbs.value(),
                         net_tx_anim: self.springs.net_tx_kbs.value(),
                         telemetry_pulse_age: self.telemetry_pulse_age,
@@ -4654,6 +4785,20 @@ impl App {
                     },
                     &mut mn_hits,
                 );
+                self.hitboxes.audio_mode_chip_rect = mn_hits.audio_mode_chip_rect;
+                self.hitboxes.audio_sub_chip_rect = mn_hits.audio_sub_chip_rect;
+                self.hitboxes.audio_mpris_prev_rect = mn_hits.audio_mpris_prev_rect;
+                self.hitboxes.audio_mpris_play_rect = mn_hits.audio_mpris_play_rect;
+                self.hitboxes.audio_mpris_next_rect = mn_hits.audio_mpris_next_rect;
+                self.hitboxes.audio_mpris_player_rect = mn_hits.audio_mpris_player_rect;
+                self.hitboxes.audio_mpris_bar_rect = mn_hits.audio_mpris_bar_rect;
+                self.hitboxes.audio_sink_mute_rect = mn_hits.audio_sink_mute_rect;
+                self.hitboxes.audio_sink_bar_rect = mn_hits.audio_sink_bar_rect;
+                self.hitboxes.audio_source_mute_rect = mn_hits.audio_source_mute_rect;
+                self.hitboxes.audio_source_bar_rect = mn_hits.audio_source_bar_rect;
+                self.hitboxes.audio_dev_toggle_rect = mn_hits.audio_dev_toggle_rect;
+                self.hitboxes.audio_stream_rects = mn_hits.audio_stream_rects;
+                self.hitboxes.audio_device_rects = mn_hits.audio_device_rects;
                 self.hitboxes.wifi_mode_chip_rect = mn_hits.wifi_mode_chip_rect;
                 self.hitboxes.wifi_sub_chip_rect = mn_hits.wifi_sub_chip_rect;
                 self.hitboxes.wifi_filter_chip_rect = mn_hits.wifi_filter_chip_rect;
@@ -5135,10 +5280,210 @@ impl App {
                     self.mpris.position_secs = 0;
                     self.mpris.status = "Playing".into();
                 }
+                MprisCommand::SeekBySecs(delta) => {
+                    let cur = self.mpris.position_secs as i64;
+                    let max_s = self.mpris.length_secs as i64;
+                    self.mpris.position_secs = (cur + delta).clamp(0, max_s) as u64;
+                }
+                MprisCommand::CyclePlayer => {
+                    let players = DemoSim::demo_players();
+                    self.demo_player_idx = (self.demo_player_idx + 1) % players.len();
+                    let name = players[self.demo_player_idx];
+                    self.mpris.player_name = name.into();
+                    self.mpris.bus_name = format!("org.mpris.MediaPlayer2.{}", name);
+                    self.set_toast(format!("MPRIS Player -> {}", name), false);
+                }
             }
             return;
         }
         self.audio_fft.send_mpris(cmd);
+    }
+
+    fn audio_max_idx(&self) -> usize {
+        let streams_len = self.tools.audio.streams.len();
+        let devs_len = if self.audio_show_sources {
+            self.tools.audio.sources.len()
+        } else {
+            self.tools.audio.sinks.len()
+        };
+        1 + streams_len + devs_len
+    }
+
+    fn clamp_audio_idx(&mut self) {
+        self.audio_idx = self.audio_idx.min(self.audio_max_idx());
+    }
+
+    fn cycle_audio_viz_mode(&mut self) {
+        self.audio_viz_mode = self.audio_viz_mode.next();
+        if let Some(&r) = self.hitboxes.panel_rects.first() {
+            self.effects.trigger_focus_glint(r, self.theme.primary);
+        }
+        self.set_toast(
+            format!("Audio Scope -> {}", self.audio_viz_mode.name()),
+            false,
+        );
+    }
+
+    fn toggle_audio_viz_alt(&mut self) {
+        self.audio_viz_alt = !self.audio_viz_alt;
+        self.set_toast(
+            format!(
+                "Audio Style -> {}",
+                self.audio_viz_mode.sub_label(self.audio_viz_alt)
+            ),
+            false,
+        );
+    }
+
+    fn toggle_audio_device_view(&mut self) {
+        self.audio_show_sources = !self.audio_show_sources;
+        self.clamp_audio_idx();
+        self.set_toast(
+            if self.audio_show_sources {
+                "Audio Devices -> Input Mics"
+            } else {
+                "Audio Devices -> Output Sinks"
+            },
+            false,
+        );
+    }
+
+    fn adjust_selected_audio_delta(&mut self, delta: i8) {
+        if self.demo.is_some() {
+            if self.audio_idx == 0 {
+                let next = (self.tools.audio.sink_volume as i16 + delta as i16).clamp(0, 150) as u8;
+                self.tools.audio.sink_volume = next;
+                self.sync_springs();
+            } else if self.audio_idx == 1 {
+                let next =
+                    (self.tools.audio.source_volume as i16 + delta as i16).clamp(0, 100) as u8;
+                self.tools.audio.source_volume = next;
+                self.sync_springs();
+            } else if let Some(s) = self.tools.audio.streams.get_mut(self.audio_idx - 2) {
+                s.volume = (s.volume as i16 + delta as i16).clamp(0, 150) as u8;
+            }
+        } else if self.audio_idx == 0 {
+            self.cli_tools.send(ToolIntent::AudioSinkVolumeDelta(delta));
+        } else if self.audio_idx == 1 {
+            self.cli_tools
+                .send(ToolIntent::AudioSourceVolumeDelta(delta));
+        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
+            self.cli_tools
+                .send(ToolIntent::AudioStreamVolumeDelta { id: s.id, delta });
+        }
+    }
+
+    fn set_selected_audio_exact(&mut self, volume: u8) {
+        let sink_vol = volume.min(150);
+        let src_vol = volume.min(100);
+        if self.demo.is_some() {
+            if self.audio_idx == 0 {
+                self.tools.audio.sink_volume = sink_vol;
+                self.sync_springs();
+            } else if self.audio_idx == 1 {
+                self.tools.audio.source_volume = src_vol;
+                self.sync_springs();
+            } else if let Some(s) = self.tools.audio.streams.get_mut(self.audio_idx - 2) {
+                s.volume = sink_vol;
+            }
+        } else if self.audio_idx == 0 {
+            self.cli_tools
+                .send(ToolIntent::AudioSinkSetVolume(sink_vol));
+        } else if self.audio_idx == 1 {
+            self.cli_tools
+                .send(ToolIntent::AudioSourceSetVolume(src_vol));
+        } else if let Some(s) = self.tools.audio.streams.get(self.audio_idx - 2) {
+            self.cli_tools.send(ToolIntent::AudioStreamSetVolume {
+                id: s.id,
+                volume: sink_vol,
+            });
+        }
+        self.set_toast(
+            format!(
+                "Gain -> {}%{}",
+                if self.audio_idx == 1 {
+                    src_vol
+                } else {
+                    sink_vol
+                },
+                if volume == 100 { " (Unity 0.0dB)" } else { "" }
+            ),
+            false,
+        );
+    }
+
+    fn toggle_sink_mute(&mut self) {
+        if self.demo.is_some() {
+            self.tools.audio.sink_muted = !self.tools.audio.sink_muted;
+        } else {
+            self.cli_tools.send(ToolIntent::AudioSinkToggleMute);
+        }
+    }
+
+    fn toggle_source_mute(&mut self) {
+        if self.demo.is_some() {
+            self.tools.audio.source_muted = !self.tools.audio.source_muted;
+        } else {
+            self.cli_tools.send(ToolIntent::AudioSourceToggleMute);
+        }
+    }
+
+    fn toggle_stream_mute(&mut self, stream_idx: usize) {
+        if self.demo.is_some() {
+            if let Some(s) = self.tools.audio.streams.get_mut(stream_idx) {
+                s.muted = !s.muted;
+            }
+        } else if let Some(s) = self.tools.audio.streams.get(stream_idx) {
+            self.cli_tools.send(ToolIntent::AudioStreamToggleMute(s.id));
+        }
+    }
+
+    fn toggle_selected_audio_or_activate(&mut self) {
+        let streams_len = self.tools.audio.streams.len();
+        if self.audio_idx == 0 {
+            self.toggle_sink_mute();
+        } else if self.audio_idx == 1 {
+            self.toggle_source_mute();
+        } else if self.audio_idx < 2 + streams_len {
+            self.toggle_stream_mute(self.audio_idx - 2);
+        } else {
+            let dev_idx = self.audio_idx - 2 - streams_len;
+            if self.audio_show_sources {
+                if self.demo.is_some() {
+                    if dev_idx < self.tools.audio.sources.len() {
+                        for (i, s) in self.tools.audio.sources.iter_mut().enumerate() {
+                            s.is_default = i == dev_idx;
+                            if s.is_default {
+                                self.tools.audio.source_name = s.name.clone();
+                            }
+                        }
+                        self.set_toast(
+                            format!("Demo Mic -> {}", self.tools.audio.source_name),
+                            false,
+                        );
+                    }
+                } else if let Some(src) = self.tools.audio.sources.get(dev_idx) {
+                    self.cli_tools
+                        .send(ToolIntent::AudioSetDefaultSource(src.id));
+                }
+            } else if self.demo.is_some() {
+                if dev_idx < self.tools.audio.sinks.len() {
+                    for (i, s) in self.tools.audio.sinks.iter_mut().enumerate() {
+                        s.is_default = i == dev_idx;
+                        if s.is_default {
+                            self.tools.audio.sink_name = s.name.clone();
+                        }
+                    }
+                    self.set_toast(
+                        format!("Demo Sink -> {}", self.tools.audio.sink_name),
+                        false,
+                    );
+                }
+            } else if let Some(sink) = self.tools.audio.sinks.get(dev_idx) {
+                self.cli_tools
+                    .send(ToolIntent::AudioSetDefaultSink(sink.id));
+            }
+        }
     }
 
     fn start_fan_curve_drag(&mut self, pos: ratatui::layout::Position) {
@@ -5201,6 +5546,37 @@ impl App {
                 self.state.charge_limit = limit;
                 self.springs.battery_limit.set_target(limit as f32);
             }
+            DragTarget::AudioSinkFader => {
+                let vol = map_pos_to_audio_volume(self.hitboxes.audio_sink_bar_rect, pos.x, 150);
+                self.tools.audio.sink_volume = vol;
+                self.springs.audio_sink_vol.snap(vol as f32);
+            }
+            DragTarget::AudioSourceFader => {
+                let vol = map_pos_to_audio_volume(self.hitboxes.audio_source_bar_rect, pos.x, 100);
+                self.tools.audio.source_volume = vol;
+                self.springs.audio_source_vol.snap(vol as f32);
+            }
+            DragTarget::AudioStreamFader { index } => {
+                if let Some(&(_, bar_rect, _)) = self
+                    .hitboxes
+                    .audio_stream_rects
+                    .iter()
+                    .find(|(_, _, idx)| *idx == index)
+                {
+                    let vol = map_pos_to_audio_volume(bar_rect, pos.x, 150);
+                    if let Some(stream) = self.tools.audio.streams.get_mut(index) {
+                        stream.volume = vol;
+                    }
+                }
+            }
+            DragTarget::MprisSeekBar => {
+                let target_secs = map_pos_to_mpris_secs(
+                    self.hitboxes.audio_mpris_bar_rect,
+                    pos.x,
+                    self.mpris.length_secs,
+                );
+                self.mpris.position_secs = target_secs;
+            }
         }
     }
 
@@ -5232,6 +5608,40 @@ impl App {
                 }
                 if let Some(&r) = self.hitboxes.panel_rects.get(1) {
                     self.effects.trigger_action_pulse(r, self.theme.success);
+                }
+            }
+            DragTarget::AudioSinkFader => {
+                let vol = self.tools.audio.sink_volume;
+                if self.demo.is_none() {
+                    self.cli_tools.send(ToolIntent::AudioSinkSetVolume(vol));
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.first() {
+                    self.effects.trigger_action_pulse(r, self.theme.primary);
+                }
+            }
+            DragTarget::AudioSourceFader => {
+                let vol = self.tools.audio.source_volume;
+                if self.demo.is_none() {
+                    self.cli_tools.send(ToolIntent::AudioSourceSetVolume(vol));
+                }
+                if let Some(&r) = self.hitboxes.panel_rects.first() {
+                    self.effects.trigger_action_pulse(r, self.theme.success);
+                }
+            }
+            DragTarget::AudioStreamFader { index } => {
+                if let Some(stream) = self.tools.audio.streams.get(index) {
+                    let id = stream.id;
+                    let volume = stream.volume;
+                    if self.demo.is_none() {
+                        self.cli_tools
+                            .send(ToolIntent::AudioStreamSetVolume { id, volume });
+                    }
+                }
+            }
+            DragTarget::MprisSeekBar => {
+                let delta = self.mpris.position_secs as i64 - self.mpris_seek_origin_secs as i64;
+                if self.demo.is_none() && delta != 0 {
+                    self.audio_fft.send_mpris(MprisCommand::SeekBySecs(delta));
                 }
             }
         }

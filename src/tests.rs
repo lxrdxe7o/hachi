@@ -5,7 +5,8 @@ use ratatui::{backend::TestBackend, Terminal};
 
 use crate::app::{update_fan_point_monotonic, App, DragTarget, EditMode};
 use crate::audio_fft::{
-    compute_fft_bands, pcm_s16le_to_f32, SpectrumState, FFT_SIZE, SPECTRUM_BANDS,
+    compute_fft_bands, extract_triggered_waveform, pcm_s16le_to_f32, SpectrumState, FFT_SIZE,
+    SPECTRUM_BANDS, WATERFALL_HISTORY, WAVEFORM_SAMPLES,
 };
 use crate::cli::{
     format_status_json, format_status_plain, format_status_tmux, format_status_waybar,
@@ -17,8 +18,8 @@ use crate::cli_tools::{
     parse_nmcli_dev_ip, parse_nmcli_saved_wifi, parse_nmcli_wifi_aps, parse_nmcli_wifi_list,
     parse_nvidia_smi_apps, parse_nvidia_smi_query, parse_pactl_sink_inputs, parse_rfkill_list,
     parse_supergfx_modes, parse_tuned_list, parse_upower_info, parse_wpctl_sinks,
-    parse_wpctl_volume, split_nmcli_terse_fields, AudioSink, AudioStream, ToolAvailability,
-    WifiBand, WifiNetwork, WifiState,
+    parse_wpctl_sources, parse_wpctl_volume, split_nmcli_terse_fields, AudioSink, AudioSource,
+    AudioStream, ToolAvailability, WifiBand, WifiNetwork, WifiState,
 };
 use crate::config::{parse_config, serialize_config, HachiConfig};
 use crate::daemon::{
@@ -57,6 +58,10 @@ use crate::ui::animation::{
     format_bytes_compact, format_rate_compact, format_rate_kbs, format_uptime, lerp_rgb,
     rotor_glyph, truncate_chars, SpringValue,
 };
+use crate::ui::audio_viz::{
+    format_db_compact, infer_audio_device_glyph, map_pos_to_audio_volume, map_pos_to_mpris_secs,
+    track_waveform_envelope, volume_pct_to_db,
+};
 use crate::ui::chassis::{ChassisBlueprint, ChassisNode};
 use crate::ui::font_modal::{filter_font_entries, FontFilterTab};
 use crate::ui::mem_net_graph::{
@@ -70,8 +75,8 @@ use crate::ui::wifi_graph::{
     ap_azimuth_rad, filtered_wifi_indices, rf_channel_envelope, signal_to_dbm,
 };
 use crate::ui::{
-    AmbientMode, GlyphMode, HeaderLogoStyle, IconSet, UiDensity, WifiFilterMode, WifiRfBandView,
-    WifiScopeMode, WifiSortMode,
+    AmbientMode, AudioVizMode, GlyphMode, HeaderLogoStyle, IconSet, UiDensity, WifiFilterMode,
+    WifiRfBandView, WifiScopeMode, WifiSortMode,
 };
 
 #[test]
@@ -3543,4 +3548,436 @@ fn test_wifi_panel_keys_passphrase_and_mouse_hitboxes() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(app.wifi_idx, target_idx);
+}
+
+#[test]
+fn test_wpctl_sources_and_audio_dsp_waveform() {
+    let wpctl_out = "\
+Audio
+ ├─ Sinks:
+ │  *   54. Built-in Audio Analog Stereo        [vol: 0.64]
+ │      62. Sony WH-1000XM5 (LDAC)              [vol: 0.80]
+ ├─ Sources:
+ │  *   55. Built-in Dual-Array Mic             [vol: 0.75]
+ │      71. Shure MV7 USB Podcast Mic           [vol: 0.90 MUTED]
+ └─ Streams:
+";
+    let sources = parse_wpctl_sources(wpctl_out);
+    assert_eq!(
+        sources,
+        vec![
+            AudioSource {
+                id: 55,
+                name: "Built-in Dual-Array Mic".into(),
+                is_default: true,
+            },
+            AudioSource {
+                id: 71,
+                name: "Shure MV7 USB Podcast Mic".into(),
+                is_default: false,
+            },
+        ]
+    );
+
+    // Rising zero-crossing triggered waveform extraction
+    let (empty_wf, empty_rms, empty_peak) = extract_triggered_waveform(&[]);
+    assert_eq!(empty_wf, [0.0; WAVEFORM_SAMPLES]);
+    assert_eq!(empty_rms, 0.0);
+    assert_eq!(empty_peak, 0.0);
+
+    let mut samples = vec![0.0f32; 256];
+    for (i, s) in samples.iter_mut().enumerate() {
+        *s = 0.8 * (i as f32 / 256.0 * std::f32::consts::TAU * 4.0).sin();
+    }
+    let (wf, rms, peak) = extract_triggered_waveform(&samples);
+    assert!(wf[0] >= 0.0);
+    assert!(wf.iter().all(|&v| (-1.0..=1.0).contains(&v)));
+    assert!(rms > 0.45 && rms < 0.70);
+    assert!(peak > 0.75);
+
+    // SpectrumState DSP beat_pulse, energy bands, VU & waterfall ring buffer
+    let mut spec = SpectrumState::default();
+    let mut low_heavy = [0.1f32; SPECTRUM_BANDS];
+    low_heavy[0..4].fill(0.85);
+    spec.update_from_target(&low_heavy, 0.05, false, true);
+    assert!(spec.bass_energy > spec.mid_energy);
+    assert!(spec.beat_pulse > 0.0);
+    assert!(!spec.waterfall.is_empty());
+
+    for _ in 0..(WATERFALL_HISTORY + 6) {
+        spec.update_from_target(&low_heavy, 0.05, false, true);
+    }
+    assert_eq!(spec.waterfall.len(), WATERFALL_HISTORY);
+
+    spec.update_pcm_telemetry(&wf, rms, peak, 0.02, false, false);
+    assert!(spec.rms_db > -20.0 && spec.rms_db <= 0.0);
+    assert!(spec.peak_db >= spec.rms_db);
+    assert!(spec.vu_level > 0.2);
+
+    spec.update_pcm_telemetry(&wf, rms, peak, 0.02, false, true);
+    assert_eq!(spec.rms_db, -60.0);
+    assert_eq!(spec.vu_level, 0.0);
+}
+
+#[test]
+fn test_audio_bar_math_and_db_conversions() {
+    assert_eq!(volume_pct_to_db(0), None);
+    assert_eq!(format_db_compact(volume_pct_to_db(0)), "-∞dB");
+
+    let unity = volume_pct_to_db(100).unwrap();
+    assert!(unity.abs() < 1e-4);
+    assert_eq!(format_db_compact(Some(unity)), "0.0dB");
+
+    let boost = volume_pct_to_db(150).unwrap();
+    assert!(boost > 10.0 && boost < 11.0);
+    assert!(format_db_compact(Some(boost)).starts_with('+'));
+
+    let bar = ratatui::layout::Rect::new(10, 4, 30, 1);
+    assert_eq!(map_pos_to_audio_volume(bar, 11, 150), 0);
+    assert_eq!(map_pos_to_audio_volume(bar, 38, 150), 150);
+    let mid_v = map_pos_to_audio_volume(bar, 24, 150);
+    assert!((65..=85).contains(&mid_v));
+
+    let tl = ratatui::layout::Rect::new(4, 2, 21, 1);
+    assert_eq!(map_pos_to_mpris_secs(tl, 4, 200), 0);
+    assert_eq!(map_pos_to_mpris_secs(tl, 14, 200), 100);
+    assert_eq!(map_pos_to_mpris_secs(tl, 24, 200), 200);
+
+    let e0 = track_waveform_envelope(12345, 7, 40);
+    let e1 = track_waveform_envelope(12345, 7, 40);
+    assert_eq!(e0, e1);
+    assert!((0.18..=1.0).contains(&e0));
+
+    assert_eq!(
+        infer_audio_device_glyph("Sony WH-1000XM5 (LDAC)", false, false),
+        "☊"
+    );
+    assert_eq!(
+        infer_audio_device_glyph("Sony WH-1000XM5 (LDAC)", false, true),
+        "[H]"
+    );
+    assert_eq!(
+        infer_audio_device_glyph("HDMI / DisplayPort 2 Audio", false, false),
+        "▣"
+    );
+    assert_eq!(
+        infer_audio_device_glyph("Shure MV7 USB Podcast Mic", true, false),
+        "◈"
+    );
+}
+
+#[test]
+fn test_audio_panel_render_matrix_and_animations() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 0;
+
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        app.effects.clear();
+    }
+
+    let modes = [
+        AudioVizMode::HarmonicSpectrum,
+        AudioVizMode::Oscilloscope,
+        AudioVizMode::Waterfall,
+    ];
+    for &mode in &modes {
+        for &alt in &[false, true] {
+            for &zoom in &[None, Some(0)] {
+                app.audio_viz_mode = mode;
+                app.audio_viz_alt = alt;
+                app.zoomed_panel = zoom;
+                app.phase_secs = if alt { 2.4 } else { 1.1 };
+                app.spectrum
+                    .step_demo(app.phase_secs, 0.9, false, 0.05, false);
+
+                let backend = TestBackend::new(110, 34);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+                    .unwrap();
+                let rendered: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(rendered.contains("PipeWire Audio & Media"));
+                assert!(rendered.contains(mode.short_label()));
+            }
+        }
+    }
+
+    // Muted + overdrive + ASCII + NativeAnsi + no_color + tiny terminal guard
+    app.zoomed_panel = None;
+    app.audio_viz_mode = AudioVizMode::HarmonicSpectrum;
+    app.audio_viz_alt = false;
+    app.tools.audio.sink_volume = 135;
+    app.tools.audio.sink_muted = false;
+    for &(no_color, transparent, glyph_mode, w, h) in &[
+        (false, false, GlyphMode::Ascii, 110u16, 34u16),
+        (true, true, GlyphMode::Unicode, 100, 30),
+        (false, false, GlyphMode::Nerd, 40, 12),
+    ] {
+        app.no_color = no_color;
+        app.transparent = transparent;
+        app.glyph_mode = glyph_mode;
+        let base_theme =
+            ThemePalette::from_preset(ThemePreset::NativeAnsi).with_transparent(transparent);
+        app.theme = if no_color {
+            base_theme.into_monochrome()
+        } else {
+            base_theme
+        };
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    // Animation advancement vs reduced_motion determinism
+    app.no_color = false;
+    app.transparent = false;
+    app.glyph_mode = GlyphMode::Nerd;
+    app.theme = ThemePalette::from_preset(ThemePreset::Ronin);
+    app.tools.audio.sink_muted = false;
+    app.reduced_motion = false;
+
+    let draw_panel_text = |app_ref: &mut App| -> String {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app_ref.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    };
+
+    app.phase_secs = 0.2;
+    app.spectrum.step_demo(0.2, 0.85, false, 0.05, false);
+    let f0 = draw_panel_text(&mut app);
+    app.phase_secs = 1.9;
+    app.spectrum.step_demo(1.9, 0.85, false, 0.05, false);
+    let f1 = draw_panel_text(&mut app);
+    assert_ne!(f0, f1);
+
+    app.reduced_motion = true;
+    app.effects.clear();
+    app.spectrum.step_demo(1.9, 0.85, false, 0.05, true);
+    let r0 = draw_panel_text(&mut app);
+    let r1 = draw_panel_text(&mut app);
+    assert_eq!(r0, r1);
+}
+
+#[test]
+fn test_audio_panel_keys_drag_seek_and_mouse_hitboxes() {
+    let mut app = App::new_demo(HachiConfig::default(), LaunchOverrides::default());
+    app.active_tab = ActiveTab::MediaNet;
+    app.panel_focus[ActiveTab::MediaNet.index()] = 0;
+
+    let press = |app_ref: &mut App, code: KeyCode| {
+        app_ref.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+
+    // Visualizer & device mode cycling keys
+    assert_eq!(app.audio_viz_mode, AudioVizMode::HarmonicSpectrum);
+    press(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.audio_viz_mode, AudioVizMode::Oscilloscope);
+    press(&mut app, KeyCode::Char('b'));
+    assert!(app.audio_viz_alt);
+    press(&mut app, KeyCode::Char('i'));
+    assert!(app.audio_show_sources);
+
+    // MPRIS controls: play/pause, cycle player, seek +/- 10s, track next
+    let orig_status = app.mpris.status.clone();
+    press(&mut app, KeyCode::Char('p'));
+    assert_ne!(app.mpris.status, orig_status);
+    let orig_player = app.mpris.player_name.clone();
+    press(&mut app, KeyCode::Char('P'));
+    assert_ne!(app.mpris.player_name, orig_player);
+
+    app.mpris.position_secs = 50;
+    press(&mut app, KeyCode::Char('}'));
+    assert_eq!(app.mpris.position_secs, 60);
+    press(&mut app, KeyCode::Char('{'));
+    assert_eq!(app.mpris.position_secs, 50);
+
+    // Volume fine/coarse/unity & quick mutes
+    app.audio_idx = 0;
+    app.tools.audio.sink_volume = 64;
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.tools.audio.sink_volume, 69);
+    press(&mut app, KeyCode::Char('-'));
+    assert_eq!(app.tools.audio.sink_volume, 68);
+    press(&mut app, KeyCode::Char('='));
+    assert_eq!(app.tools.audio.sink_volume, 69);
+    press(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.tools.audio.sink_volume, 100);
+    press(&mut app, KeyCode::Char('M'));
+    assert!(app.tools.audio.sink_muted);
+    press(&mut app, KeyCode::Char('M'));
+    assert!(!app.tools.audio.sink_muted);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.tools.audio.source_muted);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(!app.tools.audio.source_muted);
+
+    // Reset back for hitbox render check
+    app.audio_viz_mode = AudioVizMode::HarmonicSpectrum;
+    app.audio_viz_alt = false;
+    app.audio_show_sources = false;
+    {
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| app.render_with_delta(f, Duration::from_millis(16)))
+            .unwrap();
+    }
+
+    let mode_r = app.hitboxes.audio_mode_chip_rect;
+    let sub_r = app.hitboxes.audio_sub_chip_rect;
+    let prev_r = app.hitboxes.audio_mpris_prev_rect;
+    let play_r = app.hitboxes.audio_mpris_play_rect;
+    let next_r = app.hitboxes.audio_mpris_next_rect;
+    let player_r = app.hitboxes.audio_mpris_player_rect;
+    let mpris_bar = app.hitboxes.audio_mpris_bar_rect;
+    let sink_mute = app.hitboxes.audio_sink_mute_rect;
+    let sink_bar = app.hitboxes.audio_sink_bar_rect;
+    let src_mute = app.hitboxes.audio_source_mute_rect;
+    let src_bar = app.hitboxes.audio_source_bar_rect;
+    let dev_toggle = app.hitboxes.audio_dev_toggle_rect;
+
+    assert!(mode_r.width >= 5 && sub_r.width >= 5);
+    assert!(prev_r.width >= 2 && play_r.width >= 2 && next_r.width >= 2 && player_r.width >= 4);
+    assert!(mpris_bar.width >= 6 && sink_bar.width >= 10 && src_bar.width >= 10);
+    assert!(sink_mute.width >= 2 && src_mute.width >= 2 && dev_toggle.width >= 5);
+    assert!(!app.hitboxes.audio_stream_rects.is_empty());
+    assert!(!app.hitboxes.audio_device_rects.is_empty());
+
+    // Click mode, sub, dev toggle, and mute hitboxes
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_r.x,
+        row: mode_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.audio_viz_mode, AudioVizMode::Oscilloscope);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sub_r.x,
+        row: sub_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.audio_viz_alt);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dev_toggle.x,
+        row: dev_toggle.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.audio_show_sources);
+
+    // Drag Master Output fader near right endcap -> near 150%
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sink_bar.x + 2,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::AudioSinkFader);
+    let low_vol = app.tools.audio.sink_volume;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: sink_bar.right() - 2,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.tools.audio.sink_volume > low_vol);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: sink_bar.right() - 2,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::None);
+
+    // Drag Mic fader & MPRIS waveform seek bar
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: src_bar.x + src_bar.width / 2,
+        row: src_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::AudioSourceFader);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: src_bar.x + 3,
+        row: src_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.tools.audio.source_volume < 50);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mpris_bar.x + mpris_bar.width / 2,
+        row: mpris_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::MprisSeekBar);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: mpris_bar.right() - 1,
+        row: mpris_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.drag_target, DragTarget::None);
+    assert_eq!(app.mpris.position_secs, app.mpris.length_secs);
+
+    // Drag inline app stream micro-fader
+    let (_, sbar, sidx) = app.hitboxes.audio_stream_rects[0];
+    if sbar.width >= 4 {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sbar.x + 1,
+            row: sbar.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.drag_target,
+            DragTarget::AudioStreamFader { index: sidx }
+        );
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sbar.right() - 2,
+            row: sbar.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.drag_target, DragTarget::None);
+        assert!(app.tools.audio.streams[sidx].volume >= 100);
+    }
+
+    // Scroll wheel up/down adjusts selected channel in demo mode
+    app.audio_idx = 0;
+    app.tools.audio.sink_volume = 50;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: sink_bar.x + 4,
+        row: sink_bar.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.tools.audio.sink_volume, 55);
 }
